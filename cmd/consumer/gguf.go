@@ -40,7 +40,8 @@ func load(path, modelID string, serveFiles, seed bool, o ggml.Options) (loaded, 
 		modelID = filepath.Base(filepath.Dir(f.Path))
 	}
 	l := loaded{maxPos: o.MaxPos, info: wire.Info{Model: modelID, ConfigHash: f.ConfigHash(), Layers: wire.Range{Layer0: o.Layer0, Layer1: o.Layer1},
-		NLayers: f.NLayers, Hidden: f.Hidden, Vocab: f.Vocab, HasEmbed: o.Layer0 == 0, HasHead: o.Layer1 == f.NLayers}}
+		NLayers: f.NLayers, Hidden: f.Hidden, Vocab: f.Vocab, HasEmbed: o.Layer0 == 0, HasHead: o.Layer1 == f.NLayers,
+		Arch: f.Arch, Context: f.Context, Experts: f.Experts, ExpertsUsed: f.ExpertsUsed}}
 	if !seed {
 		if l.eng, l.maxPos, l.maxRows, err = loadEngine(f.Path, f.Hidden, o); err != nil {
 			f.Close()

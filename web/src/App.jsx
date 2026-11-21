@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useReducer, useState } from 'react'
-import Chat from './Chat.jsx'
-import Downloads from './Downloads.jsx'
-import Pipeline from './Pipeline.jsx'
-import Requests from './Requests.jsx'
-import Stats from './Stats.jsx'
+import ChatScreen from './ChatScreen.jsx'
+import ConnectScreen from './ConnectScreen.jsx'
+import MoEScreen from './MoEScreen.jsx'
+import NetworkScreen from './NetworkScreen.jsx'
 import { getHealth, getJSON, subscribeEvents, tokenStore } from './api.js'
 import { sum } from './format.js'
 import { layoutGraph } from './layout.js'
 import { applyEvent, initialLive, needsRefetch } from './network.js'
+import { useChat } from './useChat.js'
 
 const POLL_MS = 5000, REFETCH_MS = 250
+const SCREENS = [['chat', 'Chat'], ['network', 'Network'], ['moe', 'MoE'], ['connect', 'Connect']]
+
+// screenOf is the screen the address names (#/network, #/moe, #/connect); anything else is the chat.
+function screenOf() {
+  const s = location.hash.replace(/^#\/?/, '')
+  return SCREENS.some(([k]) => k === s) ? s : 'chat'
+}
 
 // headline sums up the server and its model's composition for the page header.
 function headline(health, model) {
@@ -21,19 +28,30 @@ function headline(health, model) {
 }
 
 /**
- * App owns what the panels share: the server's health, the bridge composition, the live state folded from the event
- * stream, the admin token and the trace of the chat request in flight. It polls /health and /v1/network every 5 s,
- * and 250 ms after an event that changes the composition.
+ * App is the shell: the header with the four screens' links, and the screen the address names. It owns what the
+ * screens share and what must outlive them: the server's health, the bridge composition, the live state folded from
+ * the event stream, the admin token, and the chat session with the trace of its latest answer. It polls /health and
+ * /v1/network every 5 s, and 250 ms after an event that changes the composition. The chat screen stays mounted
+ * (hidden) under the others, so its draft and scroll position are kept.
  */
 export default function App() {
+  const [screen, setScreen] = useState(screenOf)
   const [token, setToken] = useState(tokenStore.get)
   const [rejected, setRejected] = useState(false)
   const [health, setHealth] = useState(null)
   const [network, setNetwork] = useState(null)
   const [netError, setNetError] = useState('')
   const [live, dispatch] = useReducer(applyEvent, initialLive)
-  const [steps, setSteps] = useState([])
   const [rev, setRev] = useState(0) // counts refreshes; the request list reloads on each
+  const [asked, setAsked] = useState(false) // a machine asked to join since Connect was last open
+  const chat = useChat(health)
+
+  useEffect(() => {
+    const f = () => setScreen(screenOf())
+    addEventListener('hashchange', f)
+    return () => removeEventListener('hashchange', f)
+  }, [])
+  useEffect(() => { if (screen === 'connect') setAsked(false) }, [screen, asked])
 
   const saveToken = useCallback(t => { tokenStore.set(t); setToken(t); setRejected(false) }, [])
   const rejectToken = useCallback(() => { tokenStore.set(''); setToken(''); setRejected(true) }, [])
@@ -69,6 +87,7 @@ export default function App() {
       token, signal: ac.signal,
       onEvent: ev => {
         dispatch(ev)
+        if (ev.kind === 'request_pending') setAsked(true)
         if (needsRefetch(ev) && !timer) timer = setTimeout(() => { timer = null; refresh() }, REFETCH_MS)
       },
     })
@@ -79,17 +98,29 @@ export default function App() {
   const graph = layoutGraph(network, network?.self?.model ?? health?.model, rows.filter(d => d.state === 'active'))
   return (
     <div className="app">
-      <header>splitmeshai <small>· {headline(health, graph.model)}</small></header>
-      <main className="cols">
-        <Chat health={health} setSteps={setSteps} />
-        <section className="side">
-          <Pipeline graph={graph} error={netError} serverHost={network?.self?.host ?? health?.host} steps={steps}
-            live={live.downloads} />
-          <Downloads rows={rows} />
-          <Requests token={token} rejected={rejected} onToken={saveToken} onRejected={rejectToken} rev={rev} />
-          <Stats steps={steps} />
-        </section>
-      </main>
+      <header>
+        <b>splitmeshai</b>
+        <nav aria-label="Screens">
+          {SCREENS.map(([k, label]) => (
+            <a key={k} href={`#/${k}`} aria-current={screen === k ? 'page' : undefined}>
+              {label}{k === 'connect' && asked && <i className="badge" role="img" aria-label="a machine asks to join" />}
+            </a>
+          ))}
+        </nav>
+        <small>{headline(health, graph.model)}</small>
+      </header>
+      <ChatScreen hidden={screen !== 'chat'} chat={chat} health={health} model={graph.model} />
+      {screen === 'network' && (
+        <NetworkScreen graph={graph} error={netError} serverHost={network?.self?.host ?? health?.host} peers={network?.peers}
+          steps={chat.steps} live={live.downloads} rows={rows} />
+      )}
+      {screen === 'moe' && (
+        <MoEScreen modelId={health?.model} arch={graph.model?.arch} token={token} rejected={rejected} onToken={saveToken} onRejected={rejectToken} />
+      )}
+      {screen === 'connect' && (
+        <ConnectScreen bridgeAddr={health?.bridge ?? network?.self?.bridge} model={graph.model} modelId={health?.model}
+          token={token} rejected={rejected} onToken={saveToken} onRejected={rejectToken} rev={rev} />
+      )}
     </div>
   )
 }

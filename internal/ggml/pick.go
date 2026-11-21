@@ -7,7 +7,20 @@ import "math"
 // of their own logit. On equal scores the larger logit wins, then the lower id; a NaN logit never wins. The weights w
 // are the router's own probabilities of the picked, over their sum, as the graph computes them without a bias: the
 // sum counts as no less than 2^-14, and scale multiplies the result unless it is 0 or 1.
-func pickRow(logits []float32, resident func(e int) bool, bias float32, scale float32, ids []int32, w []float32) {
+//
+// off, when not nil, steers the router: off[e] is added to expert e's logit before anything else, so it moves both
+// which experts are picked and what they weigh, as if the router had scored them so. The bias only chooses.
+func pickRow(logits []float32, resident func(e int) bool, bias float32, off []float32, scale float32, ids []int32, w []float32) {
+	at := func(e int) float32 { // expert e's logit as steered
+		l := logits[e]
+		if l != l {
+			return -math.MaxFloat32
+		}
+		if off != nil {
+			l += off[e]
+		}
+		return l
+	}
 	k := len(ids)
 	type cand struct {
 		key, logit float32
@@ -24,10 +37,8 @@ func pickRow(logits []float32, resident func(e int) bool, bias float32, scale fl
 	}
 	top := make([]cand, 0, k)
 	best := float32(-math.MaxFloat32) // the largest logit of all, for the weights
-	for e, l := range logits {
-		if l != l {
-			l = -math.MaxFloat32
-		}
+	for e := range logits {
+		l := at(e)
 		best = max(best, l)
 		c := cand{l, l, int32(e)}
 		if bias != 0 && resident(e) {
@@ -64,9 +75,9 @@ func pickRow(logits []float32, resident func(e int) bool, bias float32, scale fl
 	div := sum
 	if sum < floor*float64(len(logits)) {
 		var z float64
-		for _, l := range logits {
+		for e, l := range logits {
 			if l == l {
-				z += math.Exp(float64(l - best))
+				z += math.Exp(float64(at(e) - best))
 			}
 		}
 		div = max(sum, floor*z)

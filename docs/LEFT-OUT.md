@@ -16,7 +16,7 @@ Dropped on purpose. The code is still in `~/splitnet`.
 | `consumer -prefill fp16` and `-kv fp16` | Options of the dropped engine. ggml keeps the KV cache as it does |
 | Built-in web search (`web_search_options`, `-search-key`, `-tool-rounds`) and the capture of the model's tool calls | You chose to leave it out. `tools` in a request is a 400, a `tool` message is refused, and `/health` has no `features` |
 | The bridge driving every hop (`Consumer.Forward`) and sampling | Replaced by the ring: consumers hand frames to each other and the head samples. `sample_ns` and `round` are gone from the trace |
-| The bridge's `-ping` loop | Every connection now carries heartbeats both ways (5 s idle, dead after 20 s of silence) |
+| The bridge's `-ping` loop | Every connection now carries heartbeats both ways (5 s idle, dead after 20 s of silence). The bridge also probes each of its consumers and peers every 5 s for the round trip (`wire.Conn.Ping`), which `/v1/network` shows as `rtt_ns` |
 | `bridge -batch` | Renamed `-pass` (prompt tokens per pass) |
 | A session being evicted when a consumer is over `-max-sessions` | A consumer now refuses one more session, and the bridge routes around it |
 | Rerunning a lost request only when nothing was sent yet | A lost session is now replayed from its tokens at any point, up to three times |
@@ -35,7 +35,7 @@ round trip to the consumer; it is now the time the frame spent at the stage, and
 | The delay-based transfer window (its LEDBAT-like pacing of block requests) | A frame on a link is at most 64 blocks, all sent at once, so there is nothing to pace. Anything larger takes the relay |
 | Rounds, epochs and re-splitting the model among the peers present | Here a consumer hosts the layer range it was started with, as in splitnet |
 | The JSON-lines control plane and its telemetry events | The consumer's one TLS connection to its bridge carries the control messages |
-| Ping and pong datagrams | A message's acknowledgement gives the round trip |
+| Ping and pong datagrams | A message's acknowledgement gives the round trip, which a consumer tells its bridge every 2 s (`wire.Links`). A link that carries no frames has none |
 | The QEMU NAT lab | Not ported. The tests force the NAT kinds on loopback instead, and one run crossed two real NATs |
 
 ## 3. Planned, not built
@@ -47,7 +47,9 @@ From your note for later:
 | Prefetching and overlapping hops (hiding network latency) | One frame is under way per session today. A stage's loop in `internal/consumer/stage.go` and the position check are what would change |
 | Speculative decoding (using results locally before they are confirmed) | The head samples in `stage.close`; a draft model would sit next to it |
 | FP4 or binary compression of what goes between stages | A frame has an encoding byte (`wire.EncRaw` is the only value). Hidden states go as float32 |
-| Manual steering of the routers | The host-side pick (`internal/ggml/pick.go`, `Chunk.pickOnHost`) is the place: it sees every router's scores before the experts run |
+
+Manual steering of the routers, the fourth of that note, is built: `Chunk.Steer` and the offsets of `pickRow`, set
+through `POST /v1/moe/steer`. What it leaves out is in the next list.
 
 Found while building, and left for later:
 
@@ -56,7 +58,14 @@ Found while building, and left for later:
 | Large frames over direct links (the passes of a prompt, chunk downloads) | They take the relay. It needs a real congestion window |
 | Pulling a chunk from a consumer of another bridge | Refused with a message naming that bridge: pull from it |
 | Routing between bridges that do not peer, beyond a session's home | Two bridges reach each other only directly or through the home of the session. Nothing is advertised onward |
-| Choosing a path by network distance | The bridge picks the fewest hops and the least busy consumer. It does not know which consumers are near each other |
+| Choosing a path by network distance | The bridge picks the fewest hops and the least busy consumer. It knows round trips now (its consumers', their links') and does not route by them |
+| Steering one request | Steering is a consumer's: it holds for every session through it, a peer bridge's too. A request's own offsets would travel in `Assign` to every stage and apply per row in `Chunk.pickOnHost` |
+| Steering a consumer with every expert on the GPU | Its routers pick in the graph, and `Chunk.Steer` refuses. `-gpu-weights` under the weights' size is the way today; picking on the host without paging needs the per-layer weight table that only a paged layer has |
+| Reports and steering of a peer bridge's consumers | `Bridge.MoE` asks its own consumers and lists a peer's with that bridge's name. A federated model is steered bridge by bridge, each through its own server |
+| Steering that outlives a consumer | It is in the consumer's memory: one that restarts, and a new one for the same layers, starts from its `-expert-bias` alone |
+| Picks and loads per token in the trace | `GET /v1/moe` gives a consumer's totals. A hop record has no room for more without a new frame version |
+| Tokens per second of the whole network | The web UI shows the speed of its own chat, from its trace. Nothing counts the tokens of all sessions |
+| Chats kept anywhere but the browser | The web UI keeps them in localStorage, as one entry: when it is full the oldest chats go |
 | IPv6 for direct links | STUN, NAT-PMP and the links are IPv4. A consumer that reaches its bridge over IPv6 only stays on the relay |
 | New keys for a long-lived link | A link stops carrying messages after 2^30 data datagrams (days of full load); they take the relay until a consumer restarts |
 | Link keys vouched for by the consumers' own keys | The bridge passes the X25519 keys on and is trusted not to swap them |
@@ -89,6 +98,9 @@ The smaller shortcuts are marked `ponytail:` in the code, each with its ceiling 
 | `deploy.sh` on a real server | It ran against a systemd host in a container: a first install, an update under running consumers, a taken port. `package.sh`'s images ran its recipe on Docker Desktop for macOS, arm64 only |
 | Long runs | Nothing ran for hours: NAT mappings kept alive by the 20 s announcements, reconnects after long outages, memory over time |
 | A security review | None. The mesh tests cover tampered, forged and replayed datagrams; nobody attacked it |
+| Steering beyond one expert on one Mac | On an M1 Pro, through a real bridge and server: of the 35B-A3B's layer 1 the most picked expert was muted and never picked again, a rarely picked one boosted and picked by every token, the text changed, and with the steering taken back the same prompt gave the same text as before it. `TestSteer` checks the same on the tiny models. Nothing ran on CUDA, nobody looked at what many offsets or large ones do to a text, and a layer range with two consumers was never steered |
+| The web UI's screens on a real network | The four screens ran in one browser against one machine's network: the tiny model, and the 35B-A3B with half its experts on the GPU (chat with thinking, the times chart, the heat map of 40 layers by 256 experts, a steering from the screen, a connection request approved from Connect). Not against a remote bridge, a peered one, a model with a missing range, or more than two consumers |
+| Round trips between machines | The bridge's probes and the links' reports ran on loopback only (tests, `run.sh`), where both are under a millisecond. A probe waits behind the frames its connection relays, so under load it says more than the network's latency |
 
 On CUDA the host-side pick and the device's own top-k disagree where two experts' scores are closer than the
 rounding of their softmax: on the 35B-A3B in 2 of 10000 picks. The outputs then differ like those of two pass sizes

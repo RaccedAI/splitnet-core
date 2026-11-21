@@ -55,6 +55,9 @@ func main() {
 	bias := flag.Float64("expert-bias", 0, "-gpu-weights: added to the router's score (log probability) of the experts that are on the GPU, "+
 		"e.g. 0.5, so that tokens pick fewer experts that must be loaded; 100 loads none. A token's output then depends on which experts "+
 		"were there (default 0: the router's own picks)")
+	flag.BoolVar(&o.Watch, "expert-stats", false, "count every router pick for the web UI's MoE screen also when every routed expert is on "+
+		"the GPU: each layer's picks are then read back from it, which costs about as much per token as -gpu-weights' own stops do (with "+
+		"-gpu-weights the picks are counted anyway)")
 	flag.Parse()
 	var err error
 	if o.Layer0, o.Layer1, err = parseLayers(*layers); err != nil {
@@ -64,8 +67,8 @@ func main() {
 	switch {
 	case *model == "":
 		log.Fatal("-model is required")
-	case o.WeightsMem > 0 && *seedOnly:
-		log.Fatal("-gpu-weights applies to consumers that load their weights")
+	case (o.WeightsMem > 0 || o.Watch) && *seedOnly:
+		log.Fatal("-gpu-weights and -expert-stats apply to consumers that load their weights")
 	case !(*bias >= 0 && *bias <= 100), (*bias != 0 || o.SlotProfile != "") && o.WeightsMem == 0: // not NaN either
 		log.Fatal("-expert-bias takes 0 to 100; it and -slot-profile apply with -gpu-weights")
 	case *batch < 1 || *batch > maxBatch, *maxSessions < 1, o.MaxPos < 1:

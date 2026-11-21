@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { downloadFlights, stepFlights } from './flights.js'
+import { fmtMs } from './format.js'
 import { RING_X } from './layout.js'
 import { activePath, rangeLabel, ringEdges } from './network.js'
 
@@ -7,10 +8,11 @@ const LOOPBACK = ['localhost', '127.0.0.1', '[::1]']
 const ROLE = { browser: 'React · SSE', server: 'tokenizer', bridge: 'router · relay', peer: 'peer bridge', pull: 'downloads' }
 
 // lines gives a node's title and its text lines; place is where it runs. A consumer shows its own part of its id
-// (the rest names its bridge) and how its peers reach it over UDP.
+// (the rest names its bridge), how its peers reach it over UDP and its round trip to its bridge.
 function lines(n, place) {
   const layers = n.layers && `layers ${rangeLabel(n.layers)}${n.embed ? ' · embed' : ''}${n.head ? ' · head' : ''}`
-  if (n.kind === 'consumer') return [n.id.split(':').pop(), layers, n.seed ? 'seeds files only' : n.nat ? `udp ${n.nat}` : 'relay only', place]
+  const ping = n.rtt_ns > 0 ? ` · ping ${fmtMs(n.rtt_ns)} ms` : ''
+  if (n.kind === 'consumer') return [n.id.split(':').pop(), layers, (n.seed ? 'seeds files only' : n.nat ? `udp ${n.nat}` : 'relay only') + ping, place]
   if (n.kind === 'missing') return ['missing', layers, 'no consumer']
   return [n.kind === 'peer' ? 'bridge' : n.kind, ROLE[n.kind], place]
 }

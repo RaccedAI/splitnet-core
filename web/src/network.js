@@ -83,6 +83,19 @@ export function ringEdges(step) {
   return [...edges.values()]
 }
 
+/**
+ * bridgeFor is the bridge address to put into the commands a visitor copies: the server's own, with the page's host in
+ * place of a loopback one when the page itself was opened from elsewhere ("localhost:7100" means nothing over there).
+ */
+export function bridgeFor(addr, pageHost) {
+  const m = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.exec(addr ?? '')
+  if (!m || !pageHost || ['localhost', '127.0.0.1', '[::1]'].includes(pageHost)) return addr ?? ''
+  return pageHost + (m[2] ?? '')
+}
+
+/** sh quotes s for a POSIX shell unless it is plainly safe: model ids come from consumers, and the commands are pasted. */
+export const sh = s => (/^[\w.,:/@=+-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`)
+
 /** rangeLabel prints the half-open layer range [a,b) the way the UI numbers layers: "8–15", or "8" for one layer. */
 export const rangeLabel = r => (r.layer1 - r.layer0 === 1 ? `${r.layer0}` : `${r.layer0}–${r.layer1 - 1}`)
 

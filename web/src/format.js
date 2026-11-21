@@ -10,5 +10,10 @@ export const fmtB = n =>
 /** fmtMs formats nanoseconds as milliseconds, with two decimals below 10 ms. */
 export const fmtMs = ns => { const v = ns / 1e6; return v < 10 ? v.toFixed(2) : v.toFixed(1) }
 
+const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 })
+
+/** fmtN formats a count compactly: "912", "1.2K", "3.4M". */
+export const fmtN = n => compact.format(n)
+
 /** sum adds f(x) over xs. */
 export const sum = (xs, f) => xs.reduce((a, x) => a + f(x), 0)

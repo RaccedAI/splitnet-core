@@ -38,6 +38,8 @@ const (
 	ErrNoModel = "no such model"
 	// ErrTwin: a bridge refuses a peer's connection because the two keep the one that the other of them dialed.
 	ErrTwin = "twin connection"
+	// ErrSteer: a steering that its consumer cannot take, or a consumer that cannot be steered; the caller's mistake.
+	ErrSteer = "bad steering"
 )
 
 // Empty is the argument or reply of methods that carry nothing.
@@ -58,7 +60,10 @@ func (r Range) Valid(n int) bool { return 0 <= r.Layer0 && r.Layer0 < r.Layer1 &
 // Info describes what a consumer process hosts. The consumer fills everything but ID, Key and Addr, which its bridge
 // sets from the connection: ID is the node id, "<bridge fingerprint>:<key fingerprint>-<n>", which names the consumer
 // to every bridge of the network. Vocab is the model's vocab_size on every consumer, head or not. A seeder (Seed)
-// only serves the chunk's files to pull clients: it loaded no weights and takes no sessions.
+// only serves the chunk's files to pull clients: it loaded no weights and takes no sessions. Arch, Context, Experts
+// and ExpertsUsed describe the model for whoever looks at the network: its architecture, its context length, and the
+// routed experts of each layer with how many a token runs (0 for a dense model, and from a consumer older than
+// these fields, which says none of the four).
 type Info struct {
 	ID          string `json:"id"`
 	Key         string `json:"key,omitempty"`
@@ -75,6 +80,10 @@ type Info struct {
 	MaxSessions int    `json:"max_sessions"`
 	ServesFiles bool   `json:"serves_files"`
 	Seed        bool   `json:"seed,omitempty"`
+	Arch        string `json:"arch,omitempty"`
+	Context     int    `json:"context,omitempty"`
+	Experts     int    `json:"experts,omitempty"`
+	ExpertsUsed int    `json:"experts_used,omitempty"`
 }
 
 // FileInfo describes one file a consumer serves.

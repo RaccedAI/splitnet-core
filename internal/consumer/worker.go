@@ -24,10 +24,12 @@ type pass struct {
 	maxToken int32
 }
 
-// job is one call queued for the worker: a pass, or (free) the release of pass.session.
+// job is one call queued for the worker: a pass, (free) the release of pass.session, or (call) something else to do
+// on the worker's goroutine between two passes, the only place the engine may be used.
 type job struct {
 	pass pass
 	free bool
+	call func()
 	done chan result // buffered: the worker never waits for the caller
 }
 
@@ -121,7 +123,12 @@ func (w *worker) run(batch []*job) {
 		return
 	}
 	w.tab.sweep()
-	if j := batch[0]; j.free {
+	switch j := batch[0]; {
+	case j.call != nil:
+		j.call()
+		j.done <- result{}
+		return
+	case j.free:
 		w.tab.drop(j.pass.session)
 		j.done <- result{}
 		return

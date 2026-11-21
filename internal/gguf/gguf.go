@@ -36,6 +36,9 @@ type File struct {
 	Model          string // a chunk file's model id, else ""
 	PLE            int    // the layer with the PLE n-gram embedding (it reads token ids), -1 if none
 	Tied           bool   // there is no output.weight: the head reads token_embd.weight
+	Context        int    // context_length, 0 if the file does not say
+	Experts        int    // routed experts of each layer (expert_count), 0 for a dense model
+	ExpertsUsed    int    // how many of them a token runs (expert_used_count)
 
 	version uint32
 	align   int
@@ -159,6 +162,8 @@ func (f *File) readModel(h *header) error {
 	}
 	f.NLayers = blocks - nextn
 	f.Hidden = h.u32(f.Arch+".embedding_length") * max(1, h.u32(f.Arch+".hyper_connection.count")) // as ggml.Chunk.Hidden computes it
+	f.Context = max(h.u32(f.Arch+".context_length"), 0)                                            // u32 is -1 for a key the file lacks
+	f.Experts, f.ExpertsUsed = max(h.u32(f.Arch+".expert_count"), 0), max(h.u32(f.Arch+".expert_used_count"), 0)
 	if layers := h.ints(f.Arch + ".ple.layers"); len(layers) > 0 {
 		f.PLE = layers[0]
 	}

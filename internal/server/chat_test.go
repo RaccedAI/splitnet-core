@@ -76,7 +76,7 @@ func TestChatStream(t *testing.T) {
 	fb.script = encode(t, "Hi there.<|im_end|>")
 	// two stages on one clock: 2 ms at each, 1 ms between them, and a token every 10 ms on the head's clock
 	fb.hops = []wire.Hop{{Index: 0, Consumer: "c0", Layers: wire.Range{Layer1: 12}, Recv: 1e6, Start: 2e6, Send: 3e6, OutBytes: 4096},
-		{Index: 1, Consumer: "c1", Layers: wire.Range{Layer0: 12, Layer1: 24}, Recv: 4e6, Start: 5e6, Send: 6e6, Direct: true}}
+		{Index: 1, Consumer: "c1", Layers: wire.Range{Layer0: 12, Layer1: 24}, Recv: 4e6, Start: 5e6, Send: 6e6, Direct: true, Ping: 3e6}}
 	_, ts := newTest(t, fb, nil)
 	code, _, chunks, done := postChat(t, ts.URL, chatBody("Hi", map[string]any{"stream": true, "trace": true}))
 	runs, _, given := fb.recorded()
@@ -114,7 +114,7 @@ func TestChatStream(t *testing.T) {
 		}
 		h0, h1 := tr.Hops[0], tr.Hops[1]
 		if h0.Consumer != "c0" || h0.NS != 2e6 || h0.ComputeNS != 1e6 || h0.OutBytes != 4096 || h0.Direct ||
-			h1.Consumer != "c1" || h1.Layers.Layer0 != 12 || h1.NS != 2e6 || h1.LinkNS != 1e6 || !h1.Direct {
+			h1.Consumer != "c1" || h1.Layers.Layer0 != 12 || h1.NS != 2e6 || h1.LinkNS != 1e6 || !h1.Direct || h0.PingNS != 0 || h1.PingNS != 3e6 {
 			t.Errorf("trace %d hops: %+v", i, tr.Hops)
 		}
 	}

@@ -1,5 +1,4 @@
 import { memo, useEffect, useRef, useState } from 'react'
-import { streamChat } from './api.js'
 import { renderMarkdown } from './markdown.js'
 import { missingLabel } from './network.js'
 
@@ -21,74 +20,89 @@ function unavailable(health) {
   }
 }
 
+// Elapsed counts the seconds since a performance.now() time. It ticks by itself, so nothing round it re-renders.
+function Elapsed({ since }) {
+  const [, tick] = useState(0)
+  useEffect(() => {
+    const t = setInterval(() => tick(n => n + 1), 1000)
+    return () => clearInterval(t)
+  }, [])
+  return <span aria-hidden="true">{Math.max(0, Math.floor((performance.now() - since) / 1000))} s</span>
+}
+
+const seconds = s => (s < 10 ? s.toFixed(1) : Math.round(s))
+
 /**
- * Chat is the conversation: it streams answers with their thinking, reports the pipeline trace through setSteps, and
- * stays disabled while the pipeline is incomplete or the bridge is unavailable.
+ * Chat is the conversation of the open chat: it streams the answer with its thinking (open while the model thinks,
+ * folded to "Thought for N s" once it answers), shows what it waits for (the server, the first token), and stays
+ * disabled while the pipeline is incomplete or the bridge is unavailable. The answering itself lives in useChat, so
+ * it goes on when this is hidden; active says this screen is the one shown. onPanel opens a side column on a narrow
+ * screen.
  */
-export default function Chat({ health, setSteps }) {
-  const [msgs, setMsgs] = useState([])
+export default function Chat({ health, chat, active, onPanel }) {
   const [input, setInput] = useState('')
-  const [busy, setBusy] = useState(false)
   const [thinking, setThinking] = useState(false)
   const [temp, setTemp] = useState(0.7)
   const [maxTokens, setMaxTokens] = useState(512)
-  const abortRef = useRef(null)
-  const endRef = useRef(null)
-  useEffect(() => { endRef.current?.scrollIntoView({ block: 'end' }) }, [msgs])
+  const boxRef = useRef(null)
+  const stick = useRef(true) // the view follows the answer for as long as it is at its end
+  const { msgs, busy, timing } = chat
+  const here = busy !== null && busy === chat.id
+
+  useEffect(() => { stick.current = true }, [chat.id, active]) // another chat, or back on this screen: at its end
+  useEffect(() => {
+    const el = boxRef.current
+    if (stick.current) el.scrollTop = el.scrollHeight
+  }, [msgs, chat.id, active])
 
   const down = unavailable(health)
-  const patchLast = fn => setMsgs(m => [...m.slice(0, -1), fn(m.at(-1))])
 
-  async function send(e) {
+  function send(e) {
     e.preventDefault()
     const text = input.trim()
     if (!text || busy || down) return
-    const history = [...msgs, { role: 'user', content: text }]
-    setMsgs([...history, { role: 'assistant', content: '', reasoning: '' }])
-    setInput(''); setSteps([]); setBusy(true)
-    const ac = new AbortController()
-    abortRef.current = ac
-    const t0 = performance.now()
-    try {
-      await streamChat({
-        model: health?.model, temperature: temp, max_tokens: maxTokens,
-        chat_template_kwargs: { enable_thinking: thinking },
-        messages: history.map(m => (m.reasoning
-          ? { role: m.role, content: m.content, reasoning_content: m.reasoning }
-          : { role: m.role, content: m.content })),
-      }, {
-        signal: ac.signal,
-        onDelta: d => patchLast(m => ({ ...m, content: m.content + (d.content ?? ''), reasoning: m.reasoning + (d.reasoning_content ?? '') })),
-        onTrace: st => setSteps(s => [...s, st]), // a replay (attempt above 1) goes on in the same log
-        onUsage: (u, finish) => {
-          const sec = (performance.now() - t0) / 1000, n = u.completion_tokens
-          patchLast(m => ({ ...m, meta: `${finish} · ${n} tokens in ${sec.toFixed(1)} s · ${(n / sec).toFixed(1)} tok/s` }))
-        },
-      })
-    } catch (err) {
-      const stopped = err.name === 'AbortError'
-      patchLast(m => ({ ...m, meta: stopped ? 'stopped' : err.message, failed: !stopped }))
-    } finally {
-      setBusy(false)
-      abortRef.current = null
-    }
+    setInput('')
+    stick.current = true
+    chat.send(text, { thinking, temperature: temp, maxTokens })
   }
 
   return (
     <section className="chat">
+      <div className="chatbar">
+        <button type="button" className="secondary" onClick={() => onPanel('history')}>Chats</button>
+        <button type="button" className="secondary" onClick={() => onPanel('info')}>Model and network</button>
+      </div>
       {down && <div className="banner" role="status">{down}</div>}
-      <div className="msgs">
-        {msgs.map((m, i) => (
-          <div key={i} className={`msg ${m.role}`}>
-            {m.reasoning && <details className="think"><summary>thinking</summary>{m.reasoning}</details>}
-            {m.role === 'assistant' ? <Markdown text={m.content || (busy && i === msgs.length - 1 ? '…' : '')} /> : m.content}
-            {m.meta && <div className={m.failed ? 'meta error' : 'meta'}>{m.meta}</div>}
-          </div>
-        ))}
-        <div ref={endRef} />
+      <div className="msgs" ref={boxRef}
+        onScroll={e => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60 }}>
+        {!msgs.length && (health
+          ? <p className="empty">Ask {health.model ?? 'the model'} something. Your chats are kept in this browser only.</p>
+          : <div className="skeleton" aria-hidden="true"><i /><i /><i /></div>)}
+        {msgs.map((m, i) => {
+          const live = here && i === msgs.length - 1 && m.role === 'assistant'
+          return (
+            <div key={i} className={`msg ${m.role}${live ? ' live' : ''}`}>
+              {m.reasoning && (live && !m.content
+                ? <div className="think now"><b role="status">Thinking… <Elapsed since={timing.first} /></b>{m.reasoning}</div>
+                : (
+                  <details className="think">
+                    <summary>{m.thought != null ? `Thought for ${seconds(m.thought)} s` : 'Thinking'}</summary>{m.reasoning}
+                  </details>
+                ))}
+              {m.role !== 'assistant' ? m.content
+                : m.content ? <Markdown text={m.content} />
+                : live && !m.reasoning && (
+                  <div className="waiting" role="status">
+                    <span className="typing" aria-hidden="true"><i /><i /><i /></span> Waiting for the first token <Elapsed since={timing.t0} />
+                  </div>
+                )}
+              {m.meta && <div className={m.failed ? 'meta error' : 'meta'}>{m.meta}</div>}
+            </div>
+          )
+        })}
       </div>
       <form className="composer" onSubmit={send}>
-        <textarea rows={2} value={input} placeholder="Ask something… (Enter to send, Shift+Enter for a newline)"
+        <textarea rows={2} value={input} aria-label="Message" placeholder="Ask something… (Enter to send, Shift+Enter for a newline)"
           onChange={e => setInput(e.target.value)}
           onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form.requestSubmit() } }} />
         <div className="row">
@@ -99,7 +113,7 @@ export default function Chat({ health, setSteps }) {
               onChange={e => setMaxTokens(+e.target.value)} />
           </label>
           {busy
-            ? <button type="button" onClick={() => abortRef.current?.abort()}>Stop</button>
+            ? <button type="button" onClick={chat.stop}>{here ? 'Stop' : 'Stop the other chat'}</button>
             : <button type="submit" disabled={!input.trim() || !!down}>Send</button>}
         </div>
       </form>

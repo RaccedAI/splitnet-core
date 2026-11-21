@@ -10,6 +10,7 @@ import (
 
 // The random tiny qwen4exp of internal/ggml/testdata/tiny_qwen4exp.py and its split copy (see internal/ggml's tests).
 const (
+	dense     = "../../models/Qwen3.5-0.8B-Q4_K_M/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
 	tiny      = "../../models/tiny-qwen4exp/tiny-qwen4exp.gguf"
 	tinySplit = "../../models/tiny-qwen4exp-split/tiny-qwen4exp-00003-of-00004.gguf"
 )
@@ -30,6 +31,15 @@ func TestChunk(t *testing.T) {
 	if f.Arch != "qwen4exp" || f.NLayers != 8 || f.Hidden != 4*128 || f.PLE != 1 || f.Tied || f.Layer0 != 0 || f.Layer1 != 8 || f.Model != "" {
 		t.Fatalf("read %+v", *f)
 	}
+	if f.Experts != 8 || f.ExpertsUsed != 2 || f.Context <= 0 {
+		t.Errorf("read %d experts, %d per token, a context of %d: want 8, 2 and a positive one", f.Experts, f.ExpertsUsed, f.Context)
+	}
+	if d, err := Open(dense); err == nil { // a dense model has no routed experts: 0, not the -1 of a missing key
+		if d.Arch != "qwen35" || d.Experts != 0 || d.ExpertsUsed != 0 || d.Context <= 0 {
+			t.Errorf("%s read as %s with %d experts, %d per token, a context of %d", dense, d.Arch, d.Experts, d.ExpertsUsed, d.Context)
+		}
+		d.Close()
+	}
 	if err := f.CheckRange(1, 4); err == nil {
 		t.Error("a chunk without layer 0 holding the PLE layer 1 was accepted")
 	}
@@ -48,6 +58,9 @@ func TestChunk(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
+		if c.Arch != f.Arch || c.Experts != f.Experts || c.ExpertsUsed != f.ExpertsUsed || c.Context != f.Context {
+			t.Errorf("chunk %v read as %s with %d experts, %d per token, a context of %d: not its source's", r, c.Arch, c.Experts, c.ExpertsUsed, c.Context)
+		}
 		if c.Layer0 != r[0] || c.Layer1 != r[1] || c.Model != "tiny" || c.Vocab != f.Vocab || c.NLayers != 8 || c.Hidden != f.Hidden || c.ConfigHash() != f.ConfigHash() {
 			t.Errorf("chunk %v read as layers [%d,%d) of %d, model %q, vocab %d (want %d), hidden %d (want %d), same hash %v", r, c.Layer0, c.Layer1,
 				c.NLayers, c.Model, c.Vocab, f.Vocab, c.Hidden, f.Hidden, c.ConfigHash() == f.ConfigHash())

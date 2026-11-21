@@ -27,7 +27,9 @@ type sink struct {
 // traceHop is one stage's part in a step, as the stream's trace chunks report it. NS is the time the frame spent at
 // the stage, from its arrival to the result's hand-off, and ComputeNS the engine pass in it; both are that consumer's
 // own measurements. LinkNS is the time from the stage before handing its frame off to this one receiving it, between
-// two machines' clocks: it is as good as their clocks agree, and only its sum round the ring is exact.
+// two machines' clocks: it is as good as their clocks agree, and only its sum round the ring is exact. PingNS is the
+// round trip between the two stages by the way the frame came, as the bridge knows it (wire.Hop.Ping), left out when
+// it does not.
 type traceHop struct {
 	Chunk     int        `json:"chunk"`
 	Consumer  string     `json:"consumer"`
@@ -39,6 +41,7 @@ type traceHop struct {
 	NS        int64      `json:"ns"`
 	ComputeNS int64      `json:"compute_ns"`
 	LinkNS    int64      `json:"link_ns"`
+	PingNS    int64      `json:"ping_ns,omitempty"`
 	Direct    bool       `json:"direct"`
 }
 
@@ -165,8 +168,8 @@ func traceHops(hops []wire.Hop, prev int64) (out []traceHop, step, send int64) {
 	for _, h := range hops {
 		th := traceHop{Chunk: h.Index, Consumer: h.Consumer, Layers: h.Layers, Pos: h.Pos, T: h.T, InBytes: h.InBytes, OutBytes: h.OutBytes,
 			NS: h.Send - h.Recv, ComputeNS: h.Send - h.Start, Direct: h.Direct}
-		if last != 0 {
-			th.LinkNS = max(h.Recv-last, 0)
+		if last != 0 { // a session's first frame comes from its bridge, not from a stage
+			th.LinkNS, th.PingNS = max(h.Recv-last, 0), h.Ping
 		}
 		out, last = append(out, th), h.Send
 	}

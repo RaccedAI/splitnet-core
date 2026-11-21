@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"splitmeshai/internal/wire"
 )
 
 // paged loads the whole model with room for slots of each layer's routed experts on the device.
@@ -130,6 +132,153 @@ func TestHostRouting(t *testing.T) {
 		t.Logf("%d of %d experts per layer on the device: %d experts loaded with the graph routing, %d with the host", slots, E, byGraph.Loads, host.Stats.Loads)
 		if d := host.Stats.Loads - byGraph.Loads; max(d, -d) > slack*byGraph.Loads/100 || host.Stats.Loads == 0 || host.Stats.Picks != byGraph.Picks {
 			t.Errorf("the host loaded %d experts for %d picks, the graph %d for %d", host.Stats.Loads, host.Stats.Picks, byGraph.Loads, byGraph.Picks)
+		}
+	})
+}
+
+// TestBiasOff checks that a chunk that routed on the host goes back to the graph's routing whole. With all but one of
+// each layer's experts on the device, most stops load nothing, and a stop that loads nothing leaves the device's slot
+// table as it is: so the table must already say where the host put the experts it loaded while it routed. The chunk
+// runs the prompts with a bias too small to move a pick, then without one, and must then give the whole model's
+// logits bit for bit, as a chunk that never had a bias does (TestPaged).
+func TestBiasOff(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		whole := load(t, path, -1, -1)
+		E, K := whole.hp.nExpert, whole.hp.nExpertUsed
+		if E == 0 {
+			t.Skip("no routed experts")
+		}
+		slots := max(K, E-1)
+		cut := func(rc refCase) int { return min(rc.Pass, slots/K) }
+		want := make([][]float32, len(refs))
+		for i, rc := range refs {
+			want[i] = run(t, []*Chunk{whole}, rc.Tokens, cut(rc))
+		}
+		whole.Close()
+		c := paged(t, path, slots, Options{})
+		c.SetExpertBias(1e-6)
+		for _, rc := range refs {
+			run(t, []*Chunk{c}, rc.Tokens, cut(rc))
+		}
+		byHost := c.Stats.Loads
+		c.SetExpertBias(0)
+		for i, rc := range refs {
+			if got := run(t, []*Chunk{c}, rc.Tokens, cut(rc)); !slices.Equal(got, want[i]) {
+				t.Errorf("%s: after a bias and back, paged and whole differ (argmax %d and %d)", rc.Name, argmax(got), argmax(want[i]))
+			}
+		}
+		if byHost == 0 {
+			t.Error("the host loaded no expert, so the test checked nothing")
+		}
+	})
+}
+
+// TestSteer steers a chunk with half of each layer's experts on the device, and reads its report. The counts add up
+// to the stops' own; a muted expert is not picked again, and a boosted one by every token; a steering the chunk
+// cannot take changes nothing; and with the steering taken back the chunk gives the whole model's logits again, bit
+// for bit. A chunk with every expert on the device reports what it has, counts nothing and takes no steering.
+func TestSteer(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		whole := load(t, path, -1, -1)
+		E, K, n := whole.hp.nExpert, whole.hp.nExpertUsed, whole.NLayers()
+		if E == 0 {
+			t.Skip("no routed experts")
+		}
+		if m := whole.MoE(); m.Paged || m.Counted || m.Experts != E || m.Used != K || m.Usage != nil || m.Resident != nil {
+			t.Errorf("a chunk with every expert on the device reports %+v", m)
+		}
+		if whole.Steer(wire.Steer{Bias: 1}) == nil || whole.Steer(wire.Steer{Offsets: []wire.Offset{{Delta: 1}}}) == nil || whole.Steer(wire.Steer{}) != nil {
+			t.Error("a chunk with every expert on the device takes no steering, and no steering is none")
+		}
+		slots := max(K, E/2)
+		cut := func(rc refCase) int { return min(rc.Pass, slots/K) }
+		want := make([][]float32, len(refs))
+		for i, rc := range refs {
+			want[i] = run(t, []*Chunk{whole}, rc.Tokens, cut(rc))
+		}
+		whole.Close()
+
+		c := paged(t, path, slots, Options{})
+		prompts := func() {
+			for _, rc := range refs {
+				for _, x := range run(t, []*Chunk{c}, rc.Tokens, cut(rc)) {
+					if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+						t.Fatalf("%s: a logit is %g", rc.Name, x)
+					}
+				}
+			}
+		}
+		prompts()
+		m, row := c.MoE(), (E+7)/8
+		var picks uint64
+		var loads int64
+		for _, u := range m.Usage {
+			picks += u
+		}
+		for _, l := range m.LayerLoads {
+			loads += l
+		}
+		if !m.Paged || !m.Counted || len(m.Usage) != n*E || int64(picks) != m.Picks || m.Picks != c.Stats.Picks || loads != m.Loads || m.Loads == 0 ||
+			m.Passes != c.Stats.Passes || len(m.Slots) != n || len(m.Resident) != n*row || m.Bias != 0 || m.Offsets != nil {
+			t.Fatalf("the report: %d picks counted of %d, %d loads by layer of %d, %+v", picks, m.Picks, loads, m.Loads, m)
+		}
+		for l := range n { // as many experts on the device as the layer has slots
+			there := 0
+			for e := range E {
+				there += int(m.Resident[l*row+e/8] >> (e % 8) & 1)
+			}
+			if there != m.Slots[l] {
+				t.Errorf("layer %d: %d experts on the device, %d slots", l, there, m.Slots[l])
+			}
+		}
+		// A layer in the middle: every row of a pass routes there (the last layer of a pass for logits routes one).
+		layer := n / 2
+		use := func(m wire.MoE) []uint64 { return m.Usage[layer*E : (layer+1)*E] }
+		most, least := 0, 0
+		for e, u := range use(m) {
+			if u > use(m)[most] {
+				most = e
+			}
+			if u < use(m)[least] {
+				least = e
+			}
+		}
+		nan := float32(math.NaN())
+		for _, bad := range []wire.Steer{{Bias: 101}, {Bias: nan}, {Offsets: []wire.Offset{{Layer: layer, Expert: E, Delta: 1}}},
+			{Offsets: []wire.Offset{{Layer: n, Delta: 1}}}, {Bias: 1, Offsets: []wire.Offset{{Layer: layer, Delta: nan}}}} {
+			if err := c.Steer(bad); err == nil {
+				t.Errorf("the steering %+v was taken", bad)
+			}
+		}
+		if c.hostRouted() || c.bias != 0 {
+			t.Fatal("a steering that was refused changed the routing")
+		}
+		if err := c.Steer(wire.Steer{Offsets: []wire.Offset{{Layer: layer, Expert: most, Delta: -100}, {Layer: layer, Expert: least, Delta: 100}}}); err != nil || !c.hostRouted() {
+			t.Fatalf("steering: %v, on the host %v", err, c.hostRouted())
+		}
+		prompts()
+		after := c.MoE()
+		var rows uint64
+		for e := range E {
+			rows += use(after)[e] - use(m)[e]
+		}
+		rows /= uint64(K)
+		if d := use(after)[most] - use(m)[most]; d != 0 {
+			t.Errorf("layer %d: the muted expert %d was picked %d times", layer, most, d)
+		}
+		if d := use(after)[least] - use(m)[least]; d != rows || rows == 0 {
+			t.Errorf("layer %d: the boosted expert %d was picked by %d of %d tokens", layer, least, d, rows)
+		}
+		if len(after.Offsets) != 2 || after.Offsets[0].Layer != layer || after.Offsets[1].Layer != layer {
+			t.Errorf("the report's offsets: %+v", after.Offsets)
+		}
+		if err := c.Steer(wire.Steer{}); err != nil || c.hostRouted() || c.MoE().Offsets != nil {
+			t.Fatalf("taking the steering back: %v, on the host %v", err, c.hostRouted())
+		}
+		for i, rc := range refs {
+			if got := run(t, []*Chunk{c}, rc.Tokens, cut(rc)); !slices.Equal(got, want[i]) {
+				t.Errorf("%s: after a steering and back, paged and whole differ (argmax %d and %d)", rc.Name, argmax(got), argmax(want[i]))
+			}
 		}
 	})
 }

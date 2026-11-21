@@ -19,6 +19,11 @@ type Options struct {
 	// experts were there, so on the passes before it.
 	ExpertBias float32
 
+	// Watch has the passes of a chunk with routed experts stop after each layer's routing even when every expert is on
+	// the device, so that the picks are counted (Chunk.MoE). A stop reads the picks back from the device, which costs
+	// about as much per token as the paging's own stops do; a chunk with paged experts stops and counts anyway.
+	Watch bool
+
 	// For measurements: MaxRows caps the tokens of a pass (0: no cap), so that chunks with and without paging can run
 	// passes of one length, which the kernels' rounding depends on; Routes names a file that gets every pick of every
 	// pass, and PageLog one that gets a line per pass ("" for none).

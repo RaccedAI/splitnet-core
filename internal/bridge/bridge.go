@@ -245,6 +245,7 @@ func (b *Bridge) serveConsumer(c net.Conn, peer auth.Peer) {
 		}
 		n = joined
 		wc.Reply(m, &wire.Msg{Welcome: &wire.Welcome{Node: n.id}}, nil)
+		go ping(wc, &n.rtt) // so that it has a round trip before the next tick
 		log.Printf("consumer %s (%s@%s): model %q layers %s of %d embed=%v head=%v seed=%v", n.id, peer.Role, info.Host, info.Model, info.Layers, info.NLayers, info.HasEmbed, info.HasHead, info.Seed)
 	})
 	if n != nil {
@@ -270,6 +271,13 @@ func (b *Bridge) fromConsumer(n *node, m *wire.Msg) {
 		n.mu.Lock()
 		n.announce = m.Announce
 		n.mu.Unlock()
+		return
+	case m.Links != nil:
+		if len(m.Links.RTT) <= maxLinks {
+			n.mu.Lock()
+			n.links = m.Links.RTT
+			n.mu.Unlock()
+		}
 		return
 	case m.Token != nil:
 		session = m.Token.Session
@@ -336,7 +344,23 @@ func (b *Bridge) serveClient(ctx context.Context, c net.Conn, peer auth.Peer) {
 	b.events.add(wire.Event{Kind: wire.EvServerLeft, Key: peer.Key, Host: peer.Host, Role: string(peer.Role)})
 }
 
-// tick runs the periodic chores: request expiry, stalled and abandoned sessions, idle downloads.
+const (
+	pingTimeout = 4 * time.Second // for a connection to answer a probe: under tick's period, so probes never pile up
+	maxLinks    = 64              // direct links a consumer may report
+)
+
+// ping measures the round trip of a connection into rtt: 0 when the other end did not answer in time (an older
+// binary, or a connection too busy to say).
+func ping(c *wire.Conn, rtt *atomic.Int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
+	defer cancel()
+	d, _ := c.Ping(ctx)
+	rtt.Store(int64(d))
+}
+
+// tick runs the periodic chores: request expiry, stalled and abandoned sessions, idle downloads, and a probe of every
+// connection to one of the bridge's own consumers and to a peer bridge, each in a goroutine of its own, since a
+// connection may take the whole timeout to not answer.
 func (b *Bridge) tick(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -349,6 +373,12 @@ func (b *Bridge) tick(ctx context.Context) {
 		b.requests.prune()
 		b.sweep()
 		b.downloads.expire(0, nil)
+		for _, n := range b.registry.own() {
+			go ping(n.conn, &n.rtt)
+		}
+		for _, p := range b.peerList() {
+			go ping(p.conn, &p.rtt)
+		}
 	}
 }
 
@@ -373,7 +403,8 @@ func (b *Bridge) Composition() wire.Composition {
 	}
 	b.clientsMu.Unlock()
 	for _, p := range b.peerList() {
-		comp.Peers = append(comp.Peers, wire.PeerInfo{ID: p.fp, Key: p.key, Host: p.host, Addr: p.addr, Role: string(auth.RoleBridge), Joined: p.joined})
+		comp.Peers = append(comp.Peers, wire.PeerInfo{ID: p.fp, Key: p.key, Host: p.host, Addr: p.addr, Role: string(auth.RoleBridge), Joined: p.joined,
+			RTT: time.Duration(p.rtt.Load())})
 	}
 	return comp
 }

@@ -132,6 +132,20 @@ func (n *Node) Up(peer string) bool {
 	return l != nil && l.up && l.spent < maxData
 }
 
+// RTTs are the round trips of the links that are up, by peer: each the smoothed time from handing the link a message
+// to the peer's confirmation of it, so only of links that have carried one.
+func (n *Node) RTTs() map[string]time.Duration {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := map[string]time.Duration{}
+	for peer, l := range n.links {
+		if l.up && l.srtt > 0 {
+			out[peer] = l.srtt
+		}
+	}
+	return out
+}
+
 // Keep tells the node which peers its sessions still need: the link to one that no call has named for a minute is
 // closed.
 func (n *Node) Keep(inUse func(peer string) bool) {

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { activePath, applyEvent, initialLive, missingLabel, needsRefetch, rangeLabel, ringEdges } from './network.js'
+import { activePath, applyEvent, bridgeFor, initialLive, missingLabel, needsRefetch, rangeLabel, ringEdges, sh } from './network.js'
 
 const L = (layer0, layer1) => ({ layer0, layer1 })
 
@@ -96,4 +96,22 @@ test('ringEdges: the hops of a step as edges, the latest hop of an edge deciding
   ])
   assert.deepEqual(ringEdges({ pos: 3, hops: [h(0, 'a', true)] }), [])
   assert.deepEqual(ringEdges(undefined), [])
+})
+
+test('bridgeFor: a loopback bridge is named by the page\'s host when the page came from elsewhere', () => {
+  assert.equal(bridgeFor('localhost:7100', '192.168.1.20'), '192.168.1.20:7100')
+  assert.equal(bridgeFor('127.0.0.1:7100', 'mesh.example'), 'mesh.example:7100')
+  assert.equal(bridgeFor('[::1]:7100', 'mesh.example'), 'mesh.example:7100')
+  assert.equal(bridgeFor('localhost:7100', 'localhost'), 'localhost:7100', 'the page is on the bridge\'s machine')
+  assert.equal(bridgeFor('bridge.example:7100', '192.168.1.20'), 'bridge.example:7100')
+  assert.equal(bridgeFor('localhost.example:7100', 'x'), 'localhost.example:7100', 'not a loopback name')
+  assert.equal(bridgeFor(undefined, 'x'), '')
+})
+
+test('sh: plain words pass, anything else is single-quoted', () => {
+  assert.equal(sh('Qwen3.5-0.8B-Q4_K_M'), 'Qwen3.5-0.8B-Q4_K_M')
+  assert.equal(sh('bridge.example:7100'), 'bridge.example:7100')
+  assert.equal(sh('m; rm -rf ~'), "'m; rm -rf ~'")
+  assert.equal(sh("it's $(x)"), "'it'\\''s $(x)'")
+  assert.equal(sh(''), "''")
 })

@@ -13,7 +13,8 @@ package ggml
 //
 // Options.ExpertBias trades that equality for fewer loads: the router then leans to the experts that are on the device.
 // Options.SlotProfile gives the layers that load more experts more of the slots (slots.go). The stops also feed the
-// recorder (record.go), with or without paging.
+// recorder (record.go) and the counts of the chunk's report (MoE), with or without paging. A chunk with paged experts
+// can be steered while it runs (Steer): the bias, and offsets to single experts' scores.
 
 /*
 #include <stdint.h>
@@ -23,6 +24,7 @@ package ggml
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"runtime/cgo"
 	"slices"
@@ -31,12 +33,17 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"splitmeshai/internal/wire"
 )
 
 // pager is a chunk's paging state.
 type pager struct {
 	slots     []int             // routed experts of each of the chunk's layers on the device; nil: all of them, no paging
 	bias      float32           // what the routing adds to the score of the experts on the device (SetExpertBias)
+	steer     [][]float32       // what it adds to each expert's score, per layer of the chunk (Steer); nil: nothing, whole or for a layer
+	count     []uint64          // picks of each expert since Load, at [layer*experts+expert]; nil when the passes do not stop
+	loaded    []int64           // experts loaded since Load, per layer of the chunk
 	fixed     int64             // bytes of the chunk's weights that are not routed experts
 	perSlot   int64             // bytes of one routed expert of every layer
 	slotBytes []int64           // bytes of one routed expert, per layer of the chunk
@@ -94,11 +101,78 @@ func (c *Chunk) SetExpertBias(bias float32) {
 	if !c.paged() {
 		return
 	}
-	if c.prev != nil { // its graph routes on the other side
+	c.reroute()
+	c.bias = bias
+}
+
+// reroute drops the last pass's graph before the routing changes sides: it routes on the other one.
+func (c *Chunk) reroute() {
+	if c.prev != nil {
 		C.ggml_free(c.prev.ctx)
 		c.prev = nil
 	}
-	c.bias = bias
+}
+
+// Steer sets how the chunk's routers are steered, all of it: the bias as SetExpertBias takes it, and offsets to the
+// scores single experts get from their layer's router, which move both what a token picks and how it weighs the
+// picked (pickRow). Like the bias, offsets make the picks on the host, so only a chunk with paged experts takes
+// either; a steering of neither puts the routing back into the graph, and the chunk again gives the logits of one
+// with every expert on the device. A steering it cannot take is an error and changes nothing.
+func (c *Chunk) Steer(s wire.Steer) error {
+	E := c.hp.nExpert
+	if err := s.Check(wire.Range{Layer0: c.Layer0, Layer1: c.Layer1}, E); err != nil {
+		return err
+	}
+	var steer [][]float32
+	for _, o := range s.Offsets {
+		if o.Delta == 0 {
+			continue
+		}
+		if steer == nil {
+			steer = make([][]float32, len(c.layers))
+		}
+		if steer[o.Layer-c.Layer0] == nil {
+			steer[o.Layer-c.Layer0] = make([]float32, E)
+		}
+		steer[o.Layer-c.Layer0][o.Expert] = o.Delta // of two for one expert, the later
+	}
+	switch {
+	case c.paged():
+	case s.Bias != 0 || steer != nil:
+		return errors.New("every routed expert of these layers is on the device, so their routers pick there: only a consumer started " +
+			"with -gpu-weights, which keeps some experts in host memory and can pick on the host, can be steered")
+	default:
+		return nil
+	}
+	c.reroute()
+	c.bias, c.steer = s.Bias, steer
+	return nil
+}
+
+// MoE reports the chunk's routed experts: what the stops counted since Load, where the experts are, and the steering
+// in force. Nothing in it aliases the chunk's state.
+func (c *Chunk) MoE() wire.MoE {
+	E := c.hp.nExpert
+	m := wire.MoE{Experts: E, Used: c.hp.nExpertUsed, Paged: c.paged(), Counted: c.count != nil, Bias: c.bias,
+		Passes: c.Stats.Passes, Picks: c.Stats.Picks, Loads: c.Stats.Loads, LoadBytes: c.Stats.LoadBytes, Load: c.Stats.Load, Stop: c.Stats.Stop,
+		Slots: slices.Clone(c.slots), LayerLoads: slices.Clone(c.loaded), Usage: slices.Clone(c.count)}
+	for i, off := range c.steer {
+		for e, d := range off {
+			if d != 0 {
+				m.Offsets = append(m.Offsets, wire.Offset{Layer: c.Layer0 + i, Expert: e, Delta: d})
+			}
+		}
+	}
+	if c.paged() {
+		row := (E + 7) / 8
+		m.Resident = make([]byte, row*len(c.layers))
+		for i := range c.layers {
+			for _, e := range c.layers[i].page.expert {
+				m.Resident[i*row+int(e)/8] |= 1 << (e % 8)
+			}
+		}
+	}
+	return m
 }
 
 // planSlots sets how many of each layer's routed experts go on the device when the named tensors may take mem bytes
@@ -198,8 +272,9 @@ func (c *Chunk) startPager(o Options) (err error) {
 	if c.rec, err = newRecorder(o.Routes, o.PageLog, E, c.hp.nExpertUsed, c.hp.nLayer, c.Layer0, c.Layer1); err != nil {
 		return err
 	}
-	if c.watch = c.paged() || c.rec != nil; c.watch {
+	if c.watch = c.paged() || c.rec != nil || o.Watch && E > 0; c.watch {
 		c.handle = cgo.NewHandle(c)
+		c.count, c.loaded = make([]uint64, len(c.layers)*E), make([]int64, len(c.layers))
 	}
 	return nil
 }
@@ -272,8 +347,17 @@ func (c *Chunk) routed(t tensor) bool {
 		}
 	}
 	if p != nil {
-		if c.pageErr = p.admit(c.picks, &c.pass, !host); c.pageErr != nil {
+		before := c.pass.Loads
+		if c.pageErr = p.admit(c.picks, &c.pass); c.pageErr != nil {
 			return false
+		}
+		c.loaded[i] += c.pass.Loads - before
+	}
+	if E := c.hp.nExpert; c.count != nil { // the picks, while they still name experts
+		for _, e := range c.picks {
+			if uint(e) < uint(E) { // admit checked the ids of a paged layer only, and a panic here would end the process
+				c.count[i*E+int(e)]++
+			}
 		}
 	}
 	if host { // the experts read the picks' slots and weights from here on
@@ -288,11 +372,11 @@ func (c *Chunk) routed(t tensor) bool {
 	return true
 }
 
-// hostRouted reports whether the stops pick on the host, which they do with a bias. The graph of a paged layer then
-// has no softmax, top-k or weights of its own (experts): nothing of the routing depends on the order of the graph's
-// nodes or on what a backend fuses, and the picks can be steered from here. Without a bias the graph routes, as that
-// of a chunk with every expert on the device does.
-func (c *Chunk) hostRouted() bool { return c.paged() && c.bias != 0 }
+// hostRouted reports whether the stops pick on the host, which they do with a bias or with offsets (Steer). The graph
+// of a paged layer then has no softmax, top-k or weights of its own (experts): nothing of the routing depends on the
+// order of the graph's nodes or on what a backend fuses, and the picks are steered from here. Without either the
+// graph routes, as that of a chunk with every expert on the device does.
+func (c *Chunk) hostRouted() bool { return c.paged() && (c.bias != 0 || c.steer != nil) }
 
 // pickOnHost reads the router's logits of layer i's rows and fills picks with each row's experts and weights with
 // theirs (pickRow). The experts on the device are those the stop before left there, the same for every row.
@@ -301,8 +385,12 @@ func (c *Chunk) pickOnHost(i int, p *pagedLayer, K, rows int) {
 	c.scores = slices.Grow(c.scores[:0], E*rows)[:E*rows]
 	c.weights = slices.Grow(c.weights[:0], K*rows)[:K*rows]
 	C.ggml_backend_tensor_get(c.cur.logits[i], unsafe.Pointer(&c.scores[0]), 0, C.size_t(4*E*rows))
+	var off []float32
+	if c.steer != nil {
+		off = c.steer[i]
+	}
 	for r := 0; r < rows; r++ {
-		pickRow(c.scores[r*E:(r+1)*E], p.there, c.bias, c.hp.expScale, c.picks[r*K:(r+1)*K], c.weights[r*K:(r+1)*K])
+		pickRow(c.scores[r*E:(r+1)*E], p.there, c.bias, off, c.hp.expScale, c.picks[r*K:(r+1)*K], c.weights[r*K:(r+1)*K])
 	}
 }
 
@@ -321,10 +409,11 @@ func (b *builder) rowOf(r, rows int) (*lane, int) {
 }
 
 // admit brings the picked experts onto the device: each one missing takes the slot of the least recently picked
-// expert that this stop did not pick. With remap the device's slot table follows (the host-picked graph reads the
-// slots themselves instead).
+// expert that this stop did not pick, and the device's slot table follows. The host-picked graph reads the slots
+// themselves and not that table, but the table must hold all the same: the routing may go back to the graph
+// (SetExpertBias, Steer), whose next stop only writes it again if it loads something.
 // ponytail: victims by a scan of the slots per miss, and misses deduplicated by a scan; a heap if a profile shows it.
-func (p *pagedLayer) admit(picks []int32, st *PageStats, remap bool) error {
+func (p *pagedLayer) admit(picks []int32, st *PageStats) error {
 	p.tick++
 	var miss []int32
 	for _, e := range picks {
@@ -357,9 +446,7 @@ func (p *pagedLayer) admit(picks []int32, st *PageStats, remap bool) error {
 		}
 		p.expert[v], p.slot[e], p.used[v] = e, int32(v), p.tick
 	}
-	if remap {
-		C.ggml_backend_tensor_set(p.remap, unsafe.Pointer(&p.slot[0]), 0, C.size_t(4*len(p.slot)))
-	}
+	C.ggml_backend_tensor_set(p.remap, unsafe.Pointer(&p.slot[0]), 0, C.size_t(4*len(p.slot)))
 	st.Loads += int64(len(miss))
 	st.Load += time.Since(start)
 	return nil

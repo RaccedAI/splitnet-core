@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"splitmeshai/internal/auth"
@@ -36,6 +37,7 @@ type peer struct {
 	conn   *wire.Conn
 	dialed bool // by this bridge
 	joined time.Time
+	rtt    atomic.Int64 // the round trip of the connection, in nanoseconds; 0: not known
 
 	sent   string // the snapshot it was last told, and when: gossip's alone
 	sentAt time.Time
@@ -136,6 +138,7 @@ func (b *Bridge) adopt(p *peer) bool {
 	}
 	b.peers[p.fp] = p
 	b.peersMu.Unlock()
+	go ping(p.conn, &p.rtt) // so that it has a round trip before the next tick
 	if old != nil {
 		old.conn.Close(errors.New("replaced by another connection to the same bridge"))
 		b.forget(old) // now, so that the consumers p tells of do not meet their old selves
@@ -204,7 +207,9 @@ func (b *Bridge) gossip(ctx context.Context) {
 		for _, n := range b.registry.own() {
 			info := n.info
 			info.Addr = "" // where a consumer connects from is its bridge's business
-			nd := wire.Node{Info: info, Sessions: int(n.sessions.Load()), Joined: n.joined, Announce: n.announced()}
+			// The round trips are no part of the signature: they change all the time, and go out with the next snapshot.
+			nd := wire.Node{Info: info, Sessions: int(n.sessions.Load()), Joined: n.joined, Announce: n.announced(),
+				RTT: time.Duration(n.rtt.Load()), Links: n.linked()}
 			reg.Nodes = append(reg.Nodes, nd)
 			fmt.Fprintf(&sig, "%s %d %+v\n", n.id, nd.Sessions, nd.Announce)
 		}

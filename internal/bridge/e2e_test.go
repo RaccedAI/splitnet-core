@@ -29,10 +29,11 @@ import (
 // connection that runs sessions through them.
 
 const (
-	e2eModel  = "echo-24"
-	e2eLayers = 24
-	e2eHidden = 4
-	e2eVocab  = 64
+	e2eModel   = "echo-24"
+	e2eLayers  = 24
+	e2eHidden  = 4
+	e2eVocab   = 64
+	e2eExperts = 4 // routed experts per layer, as far as the consumers' reports go: the echo engine has none
 )
 
 // echoEngine is a consumer.Engine without a GPU: a row's value is its token (or its incoming first float) plus the
@@ -42,6 +43,29 @@ const (
 type echoEngine struct {
 	inf   wire.Info
 	delay time.Duration
+
+	mu    sync.Mutex
+	steer wire.Steer // the steering it was last given: its routed experts are its report's only
+}
+
+// MoE and Steer make the echo engine a consumer.Router: it reports as many experts as its consumer says the model
+// has, with the steering it was given, and refuses a bias of 13.
+func (e *echoEngine) MoE() wire.MoE {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	layers := e.inf.Layers.Layer1 - e.inf.Layers.Layer0
+	return wire.MoE{Experts: e2eExperts, Used: 2, Paged: true, Counted: true, Bias: e.steer.Bias, Offsets: e.steer.Offsets,
+		Usage: make([]uint64, layers*e2eExperts)}
+}
+
+func (e *echoEngine) Steer(s wire.Steer) error {
+	if s.Bias == 13 {
+		return errors.New("an unlucky bias")
+	}
+	e.mu.Lock()
+	e.steer = s
+	e.mu.Unlock()
+	return nil
 }
 
 type echoSession struct {
@@ -227,12 +251,18 @@ func direct(s *setup)   { s.cfg.Direct = "127.0.0.1:0" }
 func wide(hidden int) consumerOpt {
 	return func(s *setup) { s.cfg.Info.Hidden, s.eng.inf.Hidden = hidden, hidden }
 }
+
+// plain hides the engine's routed experts from the consumer: it then has none to report or steer.
+func plain(s *setup) { s.cfg.Engine = struct{ cons.Engine }{s.eng} }
+
+// dense has the consumer say the model has no routed experts.
+func dense(s *setup)                   { s.cfg.Info.Experts, s.cfg.Info.ExpertsUsed = 0, 0 }
 func maxSessions(n int) consumerOpt    { return func(s *setup) { s.cfg.MaxSessions = n } }
 func slow(d time.Duration) consumerOpt { return func(s *setup) { s.eng.delay = d } }
 
 func echoInfo(name string, l0, l1 int) wire.Info {
 	return wire.Info{Model: e2eModel, Layers: wire.Range{Layer0: l0, Layer1: l1}, NLayers: e2eLayers, Hidden: e2eHidden, Vocab: e2eVocab,
-		HasEmbed: l0 == 0, HasHead: l1 == e2eLayers, Host: name}
+		HasEmbed: l0 == 0, HasHead: l1 == e2eLayers, Host: name, Arch: "echo", Context: 4096, Experts: e2eExperts, ExpertsUsed: 2}
 }
 
 // startConsumer runs a consumer for layers [l0,l1) under the key named name, listed as a consumer unless the unlisted
@@ -290,6 +320,28 @@ func await(t *testing.T, what string, cond func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 	}
+}
+
+// awaitRTTs waits until the bridge knows the round trip of every consumer of the model, its peers' included, and of
+// every peer bridge.
+func (n *network) awaitRTTs() {
+	n.t.Helper()
+	await(n.t, "the round trips", func() bool {
+		comp := n.b.Composition()
+		for _, p := range comp.Peers {
+			if p.RTT <= 0 {
+				return false
+			}
+		}
+		for _, g := range comp.Models[0].Chunks {
+			for _, c := range g.Consumers {
+				if c.RTT <= 0 {
+					return false
+				}
+			}
+		}
+		return true
+	})
 }
 
 func (n *network) awaitComplete(complete bool) {
@@ -401,6 +453,10 @@ func TestRing(t *testing.T) {
 	// decodes greedily: each token is the one before plus 24.
 	c3 := n.startConsumer("c3", 16, 24, slow(time.Millisecond))
 	n.awaitComplete(true)
+	if m := n.b.Composition().Models[0]; m.Arch != "echo" || m.Context != 4096 || m.Experts != e2eExperts || m.ExpertsUsed != 2 {
+		t.Errorf("the composition says the model is %q with a context of %d and %d experts, %d per token", m.Arch, m.Context, m.Experts, m.ExpertsUsed)
+	}
+	n.awaitRTTs() // the bridge probes a consumer when it joins
 	s1 := generate(t, srv, []int32{1, 2, 3}, 4)
 	if !slices.Equal(s1.ids(), echo(3, 4)) || s1.end.Why != wire.WhyLength || len(s1.path) != 3 {
 		t.Fatalf("first session: tokens %v (want %v), ended %+v, path %v", s1.ids(), echo(3, 4), s1.end, s1.path)
@@ -417,6 +473,9 @@ func TestRing(t *testing.T) {
 	for i, tk := range s1.got[1:] {
 		if len(tk.Hops) != 3 || tk.Hops[0].T != 1 || tk.Hops[0].Pos != 3+i || tk.Hops[2].OutBytes != 4 || tk.Step != i+1 {
 			t.Fatalf("token %d: %+v", i+1, tk)
+		}
+		if h := tk.Hops[1]; h.Direct || h.Ping <= 0 { // these consumers have no links: the frame took their two connections
+			t.Fatalf("token %d: the relayed hop %+v has no round trip", i+1, h)
 		}
 	}
 	// A stop id ends the generation, and is the last token reported.
@@ -716,6 +775,12 @@ func TestDirectLinks(t *testing.T) {
 	if d, all := directHops(s, 1); d[1] != all || d[2] != all || d[0] < all/2 {
 		t.Errorf("of %d steps, the stages' frames came over a link %v times", all, d)
 	}
+	// The consumers tell the bridge their links' round trips every two seconds, and a direct hop then carries its link's.
+	await(t, "a direct hop's round trip", func() bool {
+		s := generate(t, srv, []int32{1, 2, 3}, 4)
+		h := s.got[len(s.got)-1].Hops[1]
+		return h.Direct && h.Ping > 0
+	})
 	// The middle consumer loses its socket mid-session: what was on its way over the links is sent again through the
 	// bridge, and the rest goes there from the start.
 	long, err := start(srv, []int32{1, 2, 3}, 120)
@@ -733,4 +798,85 @@ func TestDirectLinks(t *testing.T) {
 	if d, all := directHops(long, 100); d[1] != 0 || d[2] != 0 || d[0] < all/2 {
 		t.Errorf("of the last %d steps, the stages' frames came over a link %v times: only the head's to the first stage should", all, d)
 	}
+}
+
+// The routed experts' reports and their steering go from a server through the bridge to the engines of its own
+// consumers: every consumer that says the model has such experts is listed, with its report or with why it has none,
+// a steering reaches the one consumer it names and is answered with that one's report after it, and what cannot be
+// steered is an ErrSteer that changes nothing. A pull client is not served either method.
+func TestMoE(t *testing.T) {
+	n := newNetwork(t)
+	srv := n.server("server")
+	n.startConsumer("c1", 0, 12)
+	n.startConsumer("c2", 12, 24, plain)
+	n.startConsumer("c2b", 12, 24, dense)
+	n.awaitComplete(true)
+	await(t, "three consumers", func() bool { return len(n.b.registry.own()) == 3 })
+	reports := func() []wire.ConsumerMoE {
+		t.Helper()
+		var rep wire.MoEReply // a fresh one each time: gob leaves what a reply does not set as it was
+		if err := srv.Call(wire.BridgeMoE, "", &rep); err != nil || rep.Model != e2eModel || len(rep.Consumers) != 2 {
+			t.Fatalf("the reports: %+v, %v", rep, err)
+		}
+		return rep.Consumers
+	}
+	cs := reports()
+	if c := cs[0]; c.Host == "" || c.Layers != (wire.Range{Layer1: 12}) || c.Err != "" || c.MoE == nil || c.MoE.Experts != e2eExperts ||
+		len(c.MoE.Usage) != 12*e2eExperts || c.MoE.Bias != 0 {
+		t.Fatalf("the first consumer's report: %+v", c)
+	}
+	if c := cs[1]; c.Layers != (wire.Range{Layer0: 12, Layer1: 24}) || c.MoE != nil || !strings.Contains(c.Err, "no routed experts") {
+		t.Fatalf("the report of a consumer whose engine has no routed experts: %+v", c)
+	}
+	c1, c2 := cs[0].ID, cs[1].ID
+
+	var got wire.ConsumerMoE
+	st := wire.Steer{Bias: 0.5, Offsets: []wire.Offset{{Layer: 3, Expert: 1, Delta: -100}}}
+	if err := srv.Call(wire.BridgeSteer, wire.SteerArgs{Consumer: c1, Steer: st}, &got); err != nil || got.ID != c1 || got.Layers != cs[0].Layers || got.MoE == nil ||
+		got.MoE.Bias != 0.5 || !slices.Equal(got.MoE.Offsets, st.Offsets) {
+		t.Fatalf("steering the first consumer: %+v, %v", got, err)
+	}
+	for name, a := range map[string]wire.SteerArgs{
+		"a consumer that is not there":            {Consumer: "nobody", Steer: st},
+		"a layer the consumer does not host":      {Consumer: c1, Steer: wire.Steer{Offsets: []wire.Offset{{Layer: 12, Expert: 1, Delta: 1}}}},
+		"an expert the model does not have":       {Consumer: c1, Steer: wire.Steer{Offsets: []wire.Offset{{Layer: 3, Expert: e2eExperts, Delta: 1}}}},
+		"an offset out of range":                  {Consumer: c1, Steer: wire.Steer{Offsets: []wire.Offset{{Layer: 3, Expert: 1, Delta: 101}}}},
+		"a bias out of range":                     {Consumer: c1, Steer: wire.Steer{Bias: -1}},
+		"a steering the engine refuses":           {Consumer: c1, Steer: wire.Steer{Bias: 13}},
+		"an engine without routed experts":        {Consumer: c2, Steer: st},
+		"a consumer that says the model is dense": {Consumer: denseID(n), Steer: st},
+	} {
+		if err := srv.Call(wire.BridgeSteer, a, &wire.ConsumerMoE{}); err == nil || !strings.HasPrefix(err.Error(), wire.ErrSteer) {
+			t.Errorf("%s: %v, want an error starting with %q", name, err, wire.ErrSteer)
+		}
+	}
+	if m := reports()[0].MoE; m == nil || m.Bias != 0.5 || !slices.Equal(m.Offsets, st.Offsets) {
+		t.Errorf("after the refused steerings the first consumer reports %+v", m)
+	}
+
+	conn, err := auth.Dial(n.ctx, n.addr, n.key("puller", auth.RolePull), n.known, auth.RolePull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pull := rpc.NewClient(conn)
+	defer pull.Close()
+	for _, call := range []func() error{
+		func() error { return pull.Call(wire.BridgeSteer, wire.SteerArgs{Consumer: c1}, &wire.ConsumerMoE{}) },
+		func() error { return pull.Call(wire.BridgeMoE, "", &wire.MoEReply{}) },
+	} {
+		if err := call(); err == nil || !strings.Contains(err.Error(), "can't find") {
+			t.Errorf("a pull client's call about the experts: %v, want the method not to be there", err)
+		}
+	}
+}
+
+// denseID is the id of the network's consumer that says the model has no routed experts.
+func denseID(n *network) string {
+	for _, c := range n.b.registry.own() {
+		if c.info.Experts == 0 {
+			return c.id
+		}
+	}
+	n.t.Fatal("no consumer says the model is dense")
+	return ""
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"reflect"
 	"sync"
@@ -76,7 +77,11 @@ func pair(t *testing.T, a, b func(*Conn, *Msg)) (*Conn, *Conn) {
 func TestConn(t *testing.T) {
 	var mu sync.Mutex
 	var seen []uint64
+	handled := 0
 	x, y := pair(t, func(*Conn, *Msg) {}, func(c *Conn, m *Msg) {
+		mu.Lock()
+		handled++
+		mu.Unlock()
 		switch {
 		case m.Hello != nil:
 			c.Reply(m, &Msg{Welcome: &Welcome{Node: "n1"}}, nil)
@@ -98,6 +103,18 @@ func TestConn(t *testing.T) {
 	if _, err := x.Call(ctx, &Msg{Manifest: &ManifestCall{}}); !errors.As(err, &re) || re != "no files here" {
 		t.Fatalf("a call answered with an error: %v", err)
 	}
+	// a probe is answered by the other end's Serve itself: no handler sees it
+	mu.Lock()
+	before := handled
+	mu.Unlock()
+	if d, err := x.Ping(ctx); err != nil || d <= 0 {
+		t.Fatalf("a probe: %v, %v", d, err)
+	}
+	mu.Lock()
+	if handled != before {
+		t.Errorf("the probe reached the handler")
+	}
+	mu.Unlock()
 	// one-way messages arrive in the order they were sent, a large frame among them
 	frame := bytes.Repeat([]byte{7}, 5<<20)
 	for i := range uint64(50) {
@@ -133,6 +150,24 @@ func TestConn(t *testing.T) {
 	}
 	if x.Send(&Msg{End: &End{}}) || x.Err() == nil {
 		t.Fatal("a send on a dead connection must fail")
+	}
+}
+
+// An end that knows no probes (an older binary drops what it does not know) never answers one: the probe ends with
+// its deadline, and the connection stays up.
+func TestPingUnanswered(t *testing.T) {
+	ca, cb := net.Pipe()
+	x := NewConn(ca)
+	go x.Serve(func(*Msg) {})
+	go io.Copy(io.Discard, cb)
+	t.Cleanup(func() { x.Close(nil); cb.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if d, err := x.Ping(ctx); !errors.Is(err, context.DeadlineExceeded) || d != 0 {
+		t.Fatalf("a probe nobody answers: %v, %v", d, err)
+	}
+	if x.Err() != nil || !x.Send(&Msg{End: &End{}}) {
+		t.Fatalf("the connection after it: %v", x.Err())
 	}
 }
 

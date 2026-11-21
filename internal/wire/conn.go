@@ -111,7 +111,11 @@ func (w *Conn) Serve(handle func(*Msg)) error {
 			if ch != nil {
 				ch <- m
 			}
-		case !m.Ping:
+		case m.Ping:
+			if m.ID != 0 { // a probe (Ping), not the heartbeat: its answer is the round trip
+				w.Offer(&Msg{Re: m.ID, Ping: true})
+			}
+		default:
 			handle(m)
 		}
 	}
@@ -209,6 +213,17 @@ func (w *Conn) Call(ctx context.Context, m *Msg) (*Msg, error) {
 	case <-w.done:
 		return nil, w.err
 	}
+}
+
+// Ping measures a round trip of the connection: the time from queueing a probe to the other end's answer to it, which
+// that end's Serve gives by itself, behind whatever the two queues hold. An end older than the probe never answers:
+// the call then ends with ctx.
+func (w *Conn) Ping(ctx context.Context) (time.Duration, error) {
+	t0 := time.Now()
+	if _, err := w.Call(ctx, &Msg{Ping: true}); err != nil {
+		return 0, err
+	}
+	return time.Since(t0), nil
 }
 
 // Reply answers the call m with r, or with an error when err is not nil.

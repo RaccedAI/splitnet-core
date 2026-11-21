@@ -1,23 +1,86 @@
+/* --s1..3 are the chart series (ping, compute, transfer) and --h1..7 the heatmap's ramp from few to many: the dataviz
+   reference palette's first three categorical slots and its blue ramp, each stepped for its surface. */
 :root { --bg: #fff; --fg: #111; --muted: #666; --line: #ddd; --box: #f5f5f7; --user: #e8f0fe; --accent: #2563eb; --back: #d97706;
-  --dl: #059669; --err: #dc2626; --warn: #fff4e5; font-family: system-ui, sans-serif; }
+  --dl: #059669; --err: #dc2626; --warn: #fff4e5; --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a;
+  --h1: #cde2fb; --h2: #9ec5f4; --h3: #6da7ec; --h4: #3987e5; --h5: #256abf; --h6: #184f95; --h7: #0d366b;
+  font-family: system-ui, sans-serif; }
 @media (prefers-color-scheme: dark) { :root { --bg: #111; --fg: #eee; --muted: #999; --line: #333; --box: #1c1c1e; --user: #1e2a44;
-  --err: #f87171; --warn: #2b2111; } }
+  --err: #f87171; --warn: #2b2111; --s1: #3987e5; --s2: #d95926; --s3: #199e70;
+  --h1: #0d366b; --h2: #184f95; --h3: #256abf; --h4: #3987e5; --h5: #6da7ec; --h6: #9ec5f4; --h7: #cde2fb; } }
 * { box-sizing: border-box }
+[hidden] { display: none !important }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important } }
 body { margin: 0; background: var(--bg); color: var(--fg) }
+a { color: var(--accent) }
 .app { height: 100dvh; display: flex; flex-direction: column }
-header { padding: 8px 16px; border-bottom: 1px solid var(--line); font-weight: 600 }
-header small { color: var(--muted); font-weight: 400 }
-.cols { flex: 1; display: grid; grid-template-columns: minmax(320px, 1fr) minmax(360px, 1.2fr); min-height: 0 }
-@media (max-width: 900px) { .cols { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr } }
+header { display: flex; align-items: center; gap: 14px; padding: 6px 16px; border-bottom: 1px solid var(--line); font-weight: 600 }
+header small { color: var(--muted); font-weight: 400; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+nav { display: flex; gap: 2px }
+nav a { position: relative; padding: 5px 11px; border-radius: 8px; color: var(--muted); text-decoration: none; font-size: 14px; font-weight: 500 }
+nav a:hover { background: var(--box) }
+nav a[aria-current] { background: var(--box); color: var(--fg) }
+.badge { position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--back) }
 button { font: inherit; font-size: 13px; padding: 6px 14px; border-radius: 8px; border: 0; background: var(--accent); color: #fff; cursor: pointer }
 button:disabled { opacity: .5; cursor: default }
 button.secondary { background: var(--box); color: var(--fg); border: 1px solid var(--line) }
 button.link { background: none; color: var(--muted); padding: 0; text-decoration: underline; align-self: flex-start }
-input:not([type=checkbox]) { font: inherit; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg) }
+button.del { background: none; color: var(--muted); padding: 0 7px; font-size: 16px; line-height: 1 }
+input:not([type=checkbox], [type=radio]) { font: inherit; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg) }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .95em }
+mark { background: #fde68a; color: #111; border-radius: 2px }
 .error { color: var(--err) }
 .muted { color: var(--muted); margin: 0 }
 
-.chat { display: flex; flex-direction: column; border-right: 1px solid var(--line); min-height: 0 }
+/* the chat screen: history | chat | model, network and speed */
+.chatscreen { flex: 1; min-height: 0; display: grid; grid-template-columns: 250px minmax(0, 1fr) 310px }
+.history, .info { min-height: 0; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; font-size: 13px }
+.history { border-right: 1px solid var(--line) }
+.info { border-left: 1px solid var(--line) }
+.close, .chatbar { display: none }
+@media (max-width: 900px) {
+  .chatscreen { grid-template-columns: minmax(0, 1fr) }
+  .history, .info, .chatscreen[data-panel] .chat { display: none }
+  .chatbar { display: flex; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--line) }
+  .chatscreen[data-panel=history] .history, .chatscreen[data-panel=info] .info { display: flex; border: 0 }
+  .close { display: block; align-self: flex-start }
+  header { gap: 8px; padding: 6px 10px }
+  header small { display: none }
+  nav { min-width: 0; overflow-x: auto }
+  nav a { padding: 5px 8px }
+  .heat .side i { display: none } /* the figures stay; the cells get the width */
+}
+.history input { width: 100% }
+.history ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px }
+.history li { display: flex; border-radius: 8px }
+.history li:hover, .history li.on { background: var(--box) }
+.pick { flex: 1; min-width: 0; text-align: left; background: none; color: var(--fg); padding: 6px 8px; display: flex; flex-direction: column; gap: 2px }
+.pick b, .pick small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.pick b { font-weight: 500 }
+.pick small { color: var(--muted); font-size: 12px }
+.history .del { opacity: 0 }
+.history li:hover .del, .history li.on .del, .history .del:focus-visible { opacity: 1 }
+.box { background: var(--box); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; --surface: var(--box) }
+.box h3 { font-size: 12px; margin: 0; color: var(--muted); font-weight: 500 }
+.box .name { overflow-wrap: anywhere }
+.box p { margin: 0 }
+.state { align-self: flex-start; font-size: 12px; padding: 1px 9px; border-radius: 999px; border: 1px solid var(--line) }
+.state::before { content: '●'; margin-right: 5px; color: var(--err) }
+.state.ok::before { color: var(--dl) }
+.box dl { margin: 0; display: grid; gap: 3px }
+.box dl div { display: flex; justify-content: space-between; gap: 12px }
+.box dt { color: var(--muted) }
+.box dd { margin: 0; text-align: right; overflow-wrap: anywhere }
+.figure { font-size: 26px; font-weight: 600; line-height: 1.15 }
+.figure small { font-size: 13px; font-weight: 400; color: var(--muted) }
+.groups { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px }
+.groups li { display: flex; flex-wrap: wrap; gap: 4px; align-items: center }
+.groups li > span:first-child { color: var(--muted); min-width: 82px }
+.chip { border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; background: var(--bg) }
+.chip.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) }
+.chip small { color: var(--muted) }
+
+.chat { display: flex; flex-direction: column; min-height: 0 }
 .banner { padding: 8px 16px; background: var(--warn); border-bottom: 1px solid var(--line); font-size: 13px }
 .msgs { flex: 1; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px }
 .msg { max-width: 85%; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; background: var(--box) }
@@ -26,6 +89,8 @@ input:not([type=checkbox]) { font: inherit; padding: 4px 8px; border-radius: 6px
 .msg .meta.error { color: var(--err) }
 .think { color: var(--muted); font-size: 13px; margin-bottom: 6px }
 .think summary { cursor: pointer }
+.think.now { border-left: 2px solid var(--line); padding-left: 10px }
+.think.now b { display: block; font-weight: 500; animation: pulse 1.6s ease-in-out infinite }
 .msg .md { white-space: normal }
 .md > :first-child { margin-top: 0 }
 .md > :last-child { margin-bottom: 0 }
@@ -40,7 +105,29 @@ input:not([type=checkbox]) { font: inherit; padding: 4px 8px; border-radius: 6px
 .row input[type=number] { width: 64px }
 .composer .row button { margin-left: auto }
 
-.side { overflow: auto; min-height: 0; display: flex; flex-direction: column; gap: 14px; padding-bottom: 16px }
+/* what the chat waits for: the server (skeleton), the first token (typing dots), the rest of the answer (caret) */
+.empty { margin: auto; max-width: 44ch; text-align: center; color: var(--muted) }
+.skeleton { display: flex; flex-direction: column; gap: 10px }
+.skeleton i { height: 40px; width: 55%; border-radius: 12px; background: linear-gradient(90deg, var(--box) 25%, var(--line) 50%, var(--box) 75%) 0 0 / 200% 100%;
+  animation: shimmer 1.4s linear infinite }
+.skeleton i:nth-child(2) { align-self: flex-end; width: 38% }
+.skeleton i:nth-child(3) { width: 72%; height: 68px }
+.waiting { color: var(--muted); font-size: 13px; white-space: normal }
+.typing { display: inline-flex; gap: 4px; margin-right: 6px }
+.typing i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: bounce 1.2s ease-in-out infinite }
+.typing i:nth-child(2) { animation-delay: .15s }
+.typing i:nth-child(3) { animation-delay: .3s }
+.msg.live .md > :last-child::after { content: ''; display: inline-block; width: 7px; height: 1em; margin-left: 2px; vertical-align: text-bottom;
+  background: currentColor; animation: blink 1s steps(2, start) infinite }
+@keyframes shimmer { to { background-position: -200% 0 } }
+@keyframes bounce { 0%, 60%, 100% { transform: none; opacity: .4 } 30% { transform: translateY(-4px); opacity: 1 } }
+@keyframes pulse { 50% { opacity: .45 } }
+@keyframes blink { to { visibility: hidden } }
+
+/* the other screens: panels down a scrolling column */
+.screen { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 20px; padding-bottom: 24px }
+.screen > * { flex-shrink: 0 } /* the column scrolls; nothing in it gives up height, the graph's scroller least of all */
+.screen > .panel:first-child { padding-top: 16px }
 .pipeline { padding: 16px 16px 0; display: flex; flex-direction: column; gap: 10px; font-size: 13px; min-width: 560px }
 .graph { position: relative; height: calc(var(--rows) * 64px + 12px); min-height: 76px }
 .graph svg { position: absolute; inset: 0; width: 100%; height: 100% }
@@ -74,6 +161,7 @@ input:not([type=checkbox]) { font: inherit; padding: 4px 8px; border-radius: 6px
 .panel { padding: 0 16px; font-size: 13px; display: flex; flex-direction: column; gap: 8px }
 .panel h3 { font-size: 13px; margin: 0 }
 .panel p { margin: 0 }
+.panel > p { max-width: 100ch }
 .requests ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px }
 .requests li { background: var(--box); border: 1px solid var(--line); border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 6px }
 .requests code { font-size: 11px; color: var(--muted); overflow-wrap: anywhere }
@@ -89,3 +177,60 @@ input:not([type=checkbox]) { font: inherit; padding: 4px 8px; border-radius: 6px
 .log th:nth-child(3), .log td:nth-child(3) { text-align: left; max-width: 120px; overflow: hidden; text-overflow: ellipsis }
 .log caption { caption-side: top; text-align: right; padding: 0 0 6px }
 .log button { font-size: 12px; padding: 2px 8px; margin-left: 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--box); color: var(--fg) }
+.scroll { overflow-x: auto }
+.tab, .rows table { border-collapse: collapse; font-variant-numeric: tabular-nums }
+.tab th, .tab td, .rows th, .rows td { text-align: left; padding: 3px 14px 3px 0; border-bottom: 1px solid var(--line); white-space: nowrap }
+.tab th, .rows th { color: var(--muted); font-weight: 500 }
+.tab input[type=number] { width: 68px }
+.rows { max-height: 260px; overflow: auto; margin-top: 6px }
+details > summary { cursor: pointer; color: var(--muted); font-size: 12px; width: max-content }
+
+/* charts: thin lines on one axis, hairline grid, the values in a readout at the crosshair and in the table under it */
+.chart { --surface: var(--bg) }
+.box .chart, .tile { --surface: var(--box) }
+.plot { position: relative }
+.plot svg { display: block; cursor: crosshair; touch-action: pan-y; border-radius: 4px }
+.chart line.grid { stroke: var(--line); stroke-width: 1 }
+.chart .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums }
+.chart .endname { fill: var(--fg); font-size: 12px }
+.chart .cross { stroke: var(--muted); stroke-width: 1 }
+.line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round }
+.line.quiet { stroke: var(--muted) }
+.pt { stroke: var(--surface); stroke-width: 2 }
+.spark .pt { fill: var(--s1) }
+.spark svg { display: block }
+.keys { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; margin-bottom: 4px }
+.keys i, .tip i { display: inline-block; width: 12px; height: 2px; border-radius: 1px; vertical-align: middle; margin-right: 6px }
+.tip { position: absolute; top: 6px; z-index: 1; pointer-events: none; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  padding: 6px 9px; font-size: 12px; line-height: 1.5; white-space: nowrap; box-shadow: 0 2px 8px rgb(0 0 0 / .14) }
+.tip small { color: var(--muted) }
+.tip b { font-variant-numeric: tabular-nums }
+
+/* the MoE screen: tiles, the layer by expert heatmap with its side figures, steering */
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px }
+.tile { min-width: 0; background: var(--box); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px }
+.tile > span { color: var(--muted) }
+.heat { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 8px; font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums }
+.heat small { display: block; height: 18px; font-size: 11px; white-space: nowrap }
+.heat .lay span, .heat .side span { display: flex; height: 14px; line-height: 10px; align-items: flex-start; gap: 4px; white-space: nowrap } /* 14px: a row of the canvas */
+.heat .lay span { justify-content: flex-end }
+.heat canvas { display: block; width: 100%; cursor: crosshair }
+.heat .side span { color: var(--fg) }
+.heat .side i { height: 8px; margin-top: 1px; background: var(--s1); border-radius: 0 4px 4px 0 }
+.heat .side em { margin-left: auto; padding-left: 10px; font-style: normal; color: var(--muted) }
+.scale i { display: inline-block; width: 14px; height: 10px; vertical-align: -1px }
+.scale i.track { height: 2px; vertical-align: 3px; background: var(--muted) }
+.scale i.framed { width: 6px; margin: 0 4px 0 6px; background: var(--h4); outline: 2px solid var(--s2) }
+.readout { font-variant-numeric: tabular-nums; min-height: 1.3em }
+.facts { margin: 0; padding-left: 18px }
+.chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px }
+.chips li { display: flex; align-items: center; gap: 6px; background: var(--box); border: 1px solid var(--line); border-radius: 999px; padding: 2px 4px 2px 10px }
+.chips .link { align-self: auto; color: var(--fg); text-decoration: none }
+.steer .row input[type=number] { width: 72px }
+
+/* the Connect screen: numbered steps, each with a command to copy */
+.steps { margin: 0; padding-left: 22px; max-width: 880px; display: flex; flex-direction: column; gap: 14px }
+.steps li > b, .steps li > span { display: block }
+.cmd { display: flex; align-items: center; gap: 8px; margin: 6px 0; padding: 5px 5px 5px 10px; background: var(--box); border: 1px solid var(--line); border-radius: 8px; max-width: 880px }
+.cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; user-select: all }
+.cmd button { font-size: 12px; padding: 3px 10px }

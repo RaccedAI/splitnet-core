@@ -1,5 +1,7 @@
 package consumer
 
+import "splitmeshai/internal/wire"
+
 // Session is one sequence's state on the engine: its next position and the device memory it holds. The consumer
 // releases every session it creates exactly once.
 type Session interface {
@@ -39,4 +41,12 @@ type Engine interface {
 	Forward(batch []*Request) error
 	// KVBytesPerPos is the device memory one more position costs a session.
 	KVBytesPerPos() int64
+}
+
+// Router is what an Engine whose chunk has routed experts offers besides: a report of them, and a way to steer their
+// routers. The consumer calls both from the goroutine that calls Forward, between two passes.
+type Router interface {
+	MoE() wire.MoE
+	// Steer replaces the steering in force, or returns why the chunk cannot take this one, having changed nothing.
+	Steer(wire.Steer) error
 }

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { getJSON, postJSON } from './api.js'
 
-// TokenForm asks for the admin token; the server prints where it keeps it.
-function TokenForm({ onToken }) {
+/** TokenForm asks for the admin token; the server prints where it keeps it. */
+export function TokenForm({ onToken }) {
   function save(e) {
     e.preventDefault()
     const t = String(new FormData(e.currentTarget).get('token') ?? '').trim()

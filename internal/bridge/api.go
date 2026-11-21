@@ -7,7 +7,8 @@ import (
 	"splitmeshai/internal/wire"
 )
 
-// serverAPI is the Bridge service a server connection sees: the pull service plus sessions and administration.
+// serverAPI is the Bridge service a server connection sees: the pull service plus sessions, administration, and the
+// routed experts' reports and steering.
 type serverAPI struct{ pullAPI }
 
 // Run starts a session.
@@ -44,6 +45,18 @@ func (a *serverAPI) Approve(args wire.ApproveArgs, _ *wire.Empty) error {
 // Deny refuses a pending request's key for a while.
 func (a *serverAPI) Deny(args wire.DenyArgs, _ *wire.Empty) error {
 	return a.b.requests.deny(args.ID)
+}
+
+// MoE reports the routed experts of the consumers of a model ("": the only hosted one).
+func (a *serverAPI) MoE(model string, r *wire.MoEReply) (err error) {
+	*r, err = a.b.moe(a.ctx, model)
+	return err
+}
+
+// Steer steers the routers of one of the bridge's own consumers.
+func (a *serverAPI) Steer(args wire.SteerArgs, r *wire.ConsumerMoE) (err error) {
+	*r, err = a.b.steer(a.ctx, args)
+	return err
 }
 
 // Events long-polls for events after args.After.

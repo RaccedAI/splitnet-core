@@ -74,6 +74,9 @@ type fakeBridge struct {
 	reqs     []wire.ConnRequest
 	approved []wire.ApproveArgs
 	denied   []wire.DenyArgs
+	moe      wire.MoEReply // what MoE gives out
+	moeCalls int
+	steers   []wire.SteerArgs
 	afters   []uint64
 	events   chan wire.EventsReply
 	quit     chan struct{}
@@ -196,6 +199,37 @@ func (f *fakeBridge) Deny(a wire.DenyArgs, _ *wire.Empty) error {
 	defer f.mu.Unlock()
 	f.denied = append(f.denied, a)
 	return f.pending(a.ID)
+}
+
+// MoE gives out the fake's report of the routed experts, and counts the asking.
+func (f *fakeBridge) MoE(_ string, r *wire.MoEReply) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.moeCalls++
+	*r = f.moe
+	return nil
+}
+
+// Steer records the steering and answers like the bridge: with the consumer's entry as steered, or with an ErrSteer
+// for a consumer the report does not list and for a steering its layers cannot take.
+func (f *fakeBridge) Steer(a wire.SteerArgs, r *wire.ConsumerMoE) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.steers = append(f.steers, a)
+	for _, c := range f.moe.Consumers {
+		if c.ID != a.Consumer || c.MoE == nil {
+			continue
+		}
+		if err := a.Steer.Check(c.Layers, c.MoE.Experts); err != nil {
+			return fmt.Errorf("%s: %v", wire.ErrSteer, err)
+		}
+		m := *c.MoE
+		m.Bias, m.Offsets = a.Bias, a.Offsets
+		*r = c
+		r.MoE = &m
+		return nil
+	}
+	return fmt.Errorf("%s: no consumer %q", wire.ErrSteer, a.Consumer)
 }
 
 // pending fails like the bridge for an id it has no request for.

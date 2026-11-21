@@ -54,11 +54,15 @@ const (
 	// maxPause caps the pause before redialing a bridge that keeps refusing this consumer.
 	maxPause     = time.Minute
 	helloTimeout = 10 * time.Second
+
+	// routerWait is how long a call about the routed experts may wait for the worker, behind the passes queued before it.
+	routerWait = time.Minute
 )
 
 var (
 	errNoFiles  = errors.New("this consumer does not serve files")
 	errSeedOnly = errors.New("this consumer only seeds its chunk's files: it hosts no sessions")
+	errNoRouter = errors.New("this consumer's engine reports no routed experts and takes no steering")
 )
 
 // Consumer serves one chunk to one bridge connection at a time.
@@ -219,6 +223,8 @@ func (c *Consumer) handle(wc *wire.Conn, m *wire.Msg) {
 		if st != nil {
 			st.cancel()
 		}
+	case m.MoE != nil, m.Steer != nil:
+		go c.routers(wc, m)
 	case m.Manifest != nil:
 		go func() {
 			if c.cfg.Files == nil {
@@ -234,6 +240,36 @@ func (c *Consumer) handle(wc *wire.Conn, m *wire.Msg) {
 			wc.Reply(m, &wire.Msg{Data: &wire.ReadReply{Data: data}}, err)
 		}()
 	}
+}
+
+// routers answers the bridge's two calls about the chunk's routed experts: for their report (MoE), and to steer them
+// (Steer), which is answered with the report after it. Both run on the worker's goroutine, so they wait their turn
+// behind the passes queued before them; the bridge may have given up by then, and the steering applies all the same.
+// One whose connection has ended meanwhile is dropped: the worker of the next connection finds it in the queue, and a
+// steering that nobody was told of would be a surprise to that bridge.
+func (c *Consumer) routers(wc *wire.Conn, m *wire.Msg) {
+	r, ok := c.cfg.Engine.(Router)
+	if !ok {
+		wc.Reply(m, nil, errNoRouter)
+		return
+	}
+	var rep wire.MoE
+	var err error
+	ctx, cancel := context.WithTimeout(context.Background(), routerWait)
+	defer cancel()
+	res := c.do(ctx, &job{call: func() {
+		if err = wc.Err(); err == nil && m.Steer != nil {
+			err = r.Steer(*m.Steer)
+		}
+		if err == nil {
+			rep = r.MoE()
+		}
+	}})
+	if res.err != nil { // the job did not run, or has not yet: nothing of it may be read
+		wc.Reply(m, nil, res.err)
+		return
+	}
+	wc.Reply(m, &wire.Msg{Stats: &rep}, err)
 }
 
 // read returns up to Len bytes of a served file from Off; a short read means the end of the file.

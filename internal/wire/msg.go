@@ -12,7 +12,7 @@ type Msg struct {
 	ID, Re   uint64
 	Err      string // of a call that failed; without Re: why the sender hangs up
 	From, To string
-	Ping     bool // nothing else: the heartbeat of a quiet connection
+	Ping     bool // nothing else: the heartbeat of a quiet connection, or with an ID a probe to answer (Conn.Ping)
 
 	Hello    *Hello
 	Welcome  *Welcome
@@ -26,6 +26,10 @@ type Msg struct {
 	Progress *Progress
 	Fail     *Fail
 	Link     *Link
+	Links    *Links
+	MoE      *MoECall // a call, answered with Stats
+	Steer    *Steer   // a call, answered with Stats: the report after the steering
+	Stats    *MoE
 	Manifest *ManifestCall
 	Files    *Manifest
 	Read     *ReadArgs
@@ -60,12 +64,15 @@ type Announce struct {
 	Pub         []byte
 }
 
-// Node is one consumer as its bridge tells a peer bridge about it.
+// Node is one consumer as its bridge tells a peer bridge about it. RTT is the round trip of its connection to that
+// bridge, and Links what it last said of its direct links (Links.RTT); 0 and none while they are not known.
 type Node struct {
 	Info     Info // ID is the node id
 	Sessions int
 	Joined   time.Time
 	Announce *Announce
+	RTT      time.Duration
+	Links    map[string]time.Duration
 }
 
 // Registry is every consumer attached to the sending bridge, and nothing it heard from others. It replaces what the
@@ -155,6 +162,16 @@ type Link struct {
 	Method  string
 	Passive bool
 }
+
+// Links is a consumer's report of its direct links that are up: for each peer consumer the link's round trip, the
+// smoothed time from handing it a frame to the peer's confirmation. Only a link that has carried a frame has one, so
+// in a ring that is the link to a stage's successor. It replaces the report before it.
+type Links struct {
+	RTT map[string]time.Duration
+}
+
+// MoECall asks a consumer for the report of its routed experts; the answer is a MoE (Msg.Stats).
+type MoECall struct{}
 
 // ManifestCall asks a consumer for the files it serves; the answer is a Manifest (Msg.Files).
 type ManifestCall struct{}

@@ -35,7 +35,7 @@ func TestPickRow(t *testing.T) {
 	}
 	for _, c := range cases {
 		ids, w := make([]int32, 3), make([]float32, 3)
-		pickRow(logits, c.resident, c.bias, 0, ids, w)
+		pickRow(logits, c.resident, c.bias, nil, 0, ids, w)
 		if !reflect.DeepEqual(ids, c.want) {
 			t.Errorf("%s: picked %v, want %v", c.name, ids, c.want)
 			continue
@@ -56,15 +56,59 @@ func TestPickRow(t *testing.T) {
 		}
 	}
 	ids, w := make([]int32, 2), make([]float32, 2)
-	pickRow(logits, on(), 0, 2.5, ids, w)
+	pickRow(logits, on(), 0, nil, 2.5, ids, w)
 	if s := float64(w[0] + w[1]); math.Abs(s-2.5) > 1e-6 {
 		t.Errorf("with a scale of 2.5 the weights sum to %g", s)
 	}
 	// Picks with next to none of the router's probability: the graph divides by at least 2^-14, so they stay small.
 	far := []float32{30, 0, 0, 0}
-	pickRow(far, on(1, 2), 100, 0, ids, w)
+	pickRow(far, on(1, 2), 100, nil, 0, ids, w)
 	p := math.Exp(-30) / (1 + 3*math.Exp(-30)) // an expert at logit 0, as a share of the whole softmax
 	if want := p / 6.103515625e-5; !reflect.DeepEqual(ids, []int32{1, 2}) || math.Abs(float64(w[0])-want) > want*1e-5 || w[0] != w[1] {
 		t.Errorf("clamped: picked %v with weights %v, want [1 2] at %g each", ids, w, want)
+	}
+}
+
+// Offsets steer the router: they move an expert's score itself, so which experts are picked and what they weigh, as
+// if the router had scored them so. The bias still only chooses, among the scores as steered.
+func TestPickRowSteered(t *testing.T) {
+	nan := float32(math.NaN())
+	logits := []float32{1, 3, 2, 3, 0, 2.5, nan, -1}
+	off := func(set map[int]float32) []float32 {
+		o := make([]float32, len(logits))
+		for e, d := range set {
+			o[e] = d
+		}
+		return o
+	}
+	resident := func(e int) bool { return e == 7 }
+	for _, c := range []struct {
+		name string
+		off  []float32
+		bias float32
+		want []int32
+	}{
+		{"all zero: the router's own picks", off(nil), 0, []int32{1, 3, 5}},
+		{"the best one muted: the next takes its place", off(map[int]float32{1: -100}), 0, []int32{3, 5, 2}},
+		{"a boost carries an expert in, and to the front", off(map[int]float32{4: 4}), 0, []int32{4, 1, 3}},
+		{"a boost too small to matter", off(map[int]float32{4: 2}), 0, []int32{1, 3, 5}},
+		{"a NaN never wins, boosted or not", off(map[int]float32{6: 100}), 0, []int32{1, 3, 5}},
+		{"the bias chooses among the scores as steered", off(map[int]float32{7: 3}), 1, []int32{1, 3, 7}},
+	} {
+		ids, w := make([]int32, 3), make([]float32, 3)
+		pickRow(logits, resident, c.bias, c.off, 0, ids, w)
+		if !reflect.DeepEqual(ids, c.want) {
+			t.Errorf("%s: picked %v, want %v", c.name, ids, c.want)
+			continue
+		}
+		var sum float64
+		for _, e := range ids {
+			sum += math.Exp(float64(logits[e] + c.off[e]))
+		}
+		for i, e := range ids {
+			if want := math.Exp(float64(logits[e]+c.off[e])) / sum; math.Abs(float64(w[i])-want) > 1e-6 {
+				t.Errorf("%s: expert %d weighs %g, want %g", c.name, e, w[i], want)
+			}
+		}
 	}
 }

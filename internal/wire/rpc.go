@@ -1,6 +1,9 @@
 package wire
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // Method names of the Bridge service, served by a bridge to servers (all) and to pull clients (Composition, Manifest,
 // Read, Done).
@@ -16,6 +19,8 @@ const (
 	BridgeManifest    = "Bridge.Manifest"
 	BridgeRead        = "Bridge.Read"
 	BridgeDone        = "Bridge.Done"
+	BridgeMoE         = "Bridge.MoE"
+	BridgeSteer       = "Bridge.Steer"
 )
 
 // Why a session's generation ended.
@@ -58,7 +63,9 @@ type RunReply struct {
 // Hop is one stage's part in a pass, as its consumer measured it: when the frame arrived, when its engine pass began
 // and when the result was handed on, in nanoseconds of that consumer's clock. Across consumers the clocks differ, so
 // the time between one hop's Send and the next one's Recv is exact only as a sum round the ring. Byte counts are
-// payload sizes. Direct says the frame came in over a direct link, not through the relay.
+// payload sizes. Direct says the frame came in over a direct link, not through the relay. Ping is what the session's
+// home bridge knows of the round trip between the stage before and this one by the way the frame came: the two
+// consumers' link when Direct, else their connections to their bridges (and between those); 0 when it does not know.
 type Hop struct {
 	Index    int    `json:"chunk"` // 0-based position of the stage on the path
 	Consumer string `json:"consumer"`
@@ -71,6 +78,7 @@ type Hop struct {
 	Start    int64  `json:"start_ns"`
 	Send     int64  `json:"send_ns"`
 	Direct   bool   `json:"direct"`
+	Ping     int64  `json:"ping_ns,omitempty"`
 }
 
 // TokenEvent is one generated token with the hops of everything that ran since the token before: the prompt's passes
@@ -97,31 +105,35 @@ type NextReply struct {
 	Err    string
 }
 
-// PeerInfo identifies a connected server, pull client or peer bridge, or the bridge itself.
+// PeerInfo identifies a connected server, pull client or peer bridge, or the bridge itself. RTT is the round trip of
+// a peer bridge's connection, as last measured (0: not known).
 type PeerInfo struct {
-	ID     string    `json:"id"`
-	Key    string    `json:"key,omitempty"`
-	Host   string    `json:"host"`
-	Addr   string    `json:"addr,omitempty"`
-	Role   string    `json:"role"`
-	Joined time.Time `json:"joined"`
+	ID     string        `json:"id"`
+	Key    string        `json:"key,omitempty"`
+	Host   string        `json:"host"`
+	Addr   string        `json:"addr,omitempty"`
+	Role   string        `json:"role"`
+	Joined time.Time     `json:"joined"`
+	RTT    time.Duration `json:"rtt_ns,omitempty"`
 }
 
 // ConsumerStatus is one consumer of a chunk group as the composition reports it. Seed marks one that only seeds the
 // chunk's files, Bridge the bridge it is attached to when that is a peer of the one asked, and NAT how its peers can
-// reach it ("direct", "mapped", "stun", or "" when it has no UDP).
+// reach it ("direct", "mapped", "stun", or "" when it has no UDP). RTT is the round trip of its connection to its own
+// bridge, as that bridge last measured it (0: not known).
 type ConsumerStatus struct {
-	ID          string    `json:"id"`
-	Key         string    `json:"key,omitempty"`
-	Host        string    `json:"host"`
-	Addr        string    `json:"addr,omitempty"`
-	Sessions    int       `json:"sessions"`
-	MaxSessions int       `json:"max_sessions"`
-	Joined      time.Time `json:"joined"`
-	LastSeen    time.Time `json:"last_seen"`
-	Seed        bool      `json:"seed,omitempty"`
-	Bridge      string    `json:"bridge,omitempty"`
-	NAT         string    `json:"nat,omitempty"`
+	ID          string        `json:"id"`
+	Key         string        `json:"key,omitempty"`
+	Host        string        `json:"host"`
+	Addr        string        `json:"addr,omitempty"`
+	Sessions    int           `json:"sessions"`
+	MaxSessions int           `json:"max_sessions"`
+	Joined      time.Time     `json:"joined"`
+	LastSeen    time.Time     `json:"last_seen"`
+	Seed        bool          `json:"seed,omitempty"`
+	Bridge      string        `json:"bridge,omitempty"`
+	NAT         string        `json:"nat,omitempty"`
+	RTT         time.Duration `json:"rtt_ns,omitempty"`
 }
 
 // ChunkGroup is one layer range of a model and the consumers hosting it.
@@ -133,16 +145,21 @@ type ChunkGroup struct {
 }
 
 // ModelComposition is one hosted model: its chunk groups and whether they tile it. Problem is the exact error text
-// (an ErrIncomplete message) when they do not.
+// (an ErrIncomplete message) when they do not. Arch, Context, Experts and ExpertsUsed are what its consumers say of
+// it (Info); they are empty while only consumers that do not say are connected.
 type ModelComposition struct {
-	ID       string       `json:"id"`
-	NLayers  int          `json:"nlayers"`
-	Hidden   int          `json:"hidden"`
-	Vocab    int          `json:"vocab"`
-	Complete bool         `json:"complete"`
-	Problem  string       `json:"problem,omitempty"`
-	Missing  []Range      `json:"missing,omitempty"`
-	Chunks   []ChunkGroup `json:"chunks"`
+	ID          string       `json:"id"`
+	NLayers     int          `json:"nlayers"`
+	Hidden      int          `json:"hidden"`
+	Vocab       int          `json:"vocab"`
+	Arch        string       `json:"arch,omitempty"`
+	Context     int          `json:"context,omitempty"`
+	Experts     int          `json:"experts,omitempty"`
+	ExpertsUsed int          `json:"experts_used,omitempty"`
+	Complete    bool         `json:"complete"`
+	Problem     string       `json:"problem,omitempty"`
+	Missing     []Range      `json:"missing,omitempty"`
+	Chunks      []ChunkGroup `json:"chunks"`
 }
 
 // DownloadInfo is one chunk download in flight through the bridge.
@@ -217,6 +234,109 @@ type DownloadRead struct {
 // DoneArgs ends a download; Err is empty when it succeeded.
 type DoneArgs struct {
 	Download, Err string
+}
+
+// Offset moves the score the router of a layer (counted in the model) gives one of its experts, before the picks:
+// a positive Delta has tokens pick the expert more and weigh it more, a negative one less, and -100 as good as never.
+type Offset struct {
+	Layer  int     `json:"layer"`
+	Expert int     `json:"expert"`
+	Delta  float32 `json:"delta"`
+}
+
+// MaxOffsets is the most offsets one Steer carries.
+const MaxOffsets = 4096
+
+// Steer is how a consumer's routers are steered, all of it: a Steer replaces the one before. Bias is added to the
+// score of the experts that are on the device when a token picks, which chooses experts without changing their
+// weights (consumer -expert-bias); Offsets move single experts' scores. Steering holds for every session that runs
+// through the consumer, until the next Steer or the consumer's restart.
+type Steer struct {
+	Bias    float32  `json:"bias"`
+	Offsets []Offset `json:"offsets,omitempty"`
+}
+
+// Check refuses a steering that a consumer hosting layers, with that many routed experts in each, cannot take.
+func (s *Steer) Check(layers Range, experts int) error {
+	switch {
+	case !(s.Bias >= 0 && s.Bias <= 100): // a NaN is neither
+		return fmt.Errorf("a bias of %g: it takes 0 to 100", s.Bias)
+	case len(s.Offsets) > MaxOffsets:
+		return fmt.Errorf("%d offsets: it takes %d at most", len(s.Offsets), MaxOffsets)
+	}
+	for _, o := range s.Offsets {
+		switch {
+		case o.Layer < layers.Layer0 || o.Layer >= layers.Layer1 || o.Expert < 0 || o.Expert >= experts:
+			return fmt.Errorf("an offset for expert %d of layer %d: the consumer hosts layers %s with %d experts each", o.Expert, o.Layer, layers, experts)
+		case !(o.Delta >= -100 && o.Delta <= 100):
+			return fmt.Errorf("an offset of %g: it takes -100 to 100", o.Delta)
+		}
+	}
+	return nil
+}
+
+// MoE is a consumer's report of the routed experts of its layers. Paged says only some of them are on the device
+// (consumer -gpu-weights): the others are loaded when a token picks them, the picks can be made on the host, and so
+// the consumer can be steered. Counted says its passes stop after each layer's routing, which is what counts: Passes,
+// Picks (rows x layers x experts per token), and with paging Loads, LoadBytes, the time loading took (Load) and the
+// stops in all (Stop), all since the consumer loaded its chunk. Per layer of the chunk: Slots, the experts on the
+// device (none: all of them), and LayerLoads. Usage is the picks of each expert, at [layer*Experts+expert] with layer
+// counted in the chunk, and Resident a bit per expert in the same order, (Experts+7)/8 bytes a layer, low bit first:
+// set for the experts on the device now. Bias and Offsets are the steering in force.
+type MoE struct {
+	Experts    int           `json:"experts"`
+	Used       int           `json:"experts_used"`
+	Paged      bool          `json:"paged"`
+	Counted    bool          `json:"counted"`
+	Bias       float32       `json:"bias"`
+	Offsets    []Offset      `json:"offsets,omitempty"`
+	Passes     int64         `json:"passes"`
+	Picks      int64         `json:"picks"`
+	Loads      int64         `json:"loads"`
+	LoadBytes  int64         `json:"load_bytes"`
+	Load       time.Duration `json:"load_ns"`
+	Stop       time.Duration `json:"stop_ns"`
+	Slots      []int         `json:"slots,omitempty"`
+	LayerLoads []int64       `json:"layer_loads,omitempty"`
+	Usage      []uint64      `json:"usage,omitempty"`
+	Resident   []byte        `json:"resident,omitempty"`
+}
+
+// Sane reports whether the report can be that of a consumer hosting that many layers with that many routed experts
+// each: its lengths fit and its numbers are finite, so that it can be shown.
+func (m *MoE) Sane(layers, experts int) bool {
+	finite := func(v float32) bool { return v-v == 0 }
+	fits := func(n, want int) bool { return n == 0 || n == want }
+	ok := m.Experts == experts && finite(m.Bias) && fits(len(m.Slots), layers) && fits(len(m.LayerLoads), layers) &&
+		fits(len(m.Usage), layers*experts) && fits(len(m.Resident), layers*((experts+7)/8)) && len(m.Offsets) <= MaxOffsets
+	for _, o := range m.Offsets {
+		ok = ok && finite(o.Delta)
+	}
+	return ok
+}
+
+// SteerArgs steers the routers of the consumer with that node id, one of the bridge's own.
+type SteerArgs struct {
+	Consumer string
+	Steer
+}
+
+// ConsumerMoE is one consumer of a model with routed experts: its report (MoE), or why there is none (Err). Bridge
+// names the peer bridge it is attached to, which is the one to ask about it and to steer it through.
+type ConsumerMoE struct {
+	ID     string `json:"id"`
+	Host   string `json:"host"`
+	Layers Range  `json:"layers"`
+	Bridge string `json:"bridge,omitempty"`
+	Err    string `json:"error,omitempty"`
+	MoE    *MoE   `json:"moe,omitempty"`
+}
+
+// MoEReply reports the routed experts of a model's consumers, in layer order: those that host layers and say the
+// model has routed experts (Info.Experts), so none for a dense model.
+type MoEReply struct {
+	Model     string        `json:"model"`
+	Consumers []ConsumerMoE `json:"consumers"`
 }
 
 // EventsArgs long-polls for events with Seq > After, waiting up to Wait (at most 30 s) for one to arrive.

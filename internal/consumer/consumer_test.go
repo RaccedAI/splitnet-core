@@ -2,6 +2,7 @@ package consumer
 
 import (
 	"context"
+	"errors"
 	"net"
 	"slices"
 	"sync"
@@ -67,7 +68,7 @@ func fakeInfo(l0, l1 int) wire.Info {
 
 // bridged starts a consumer for layers [l0,l1) and plays its bridge: it returns the bridge's end of the connection
 // and what the consumer sends over it, after its hello.
-func bridged(t *testing.T, eng *fakeEngine, l0, l1 int) (*wire.Conn, <-chan *wire.Msg) {
+func bridged(t *testing.T, eng Engine, l0, l1 int) (*wire.Conn, <-chan *wire.Msg) {
 	t.Helper()
 	c, err := New(Config{Engine: eng, Info: fakeInfo(l0, l1), MaxSessions: 8, MaxPos: 1 << 16, MaxBatch: 8})
 	if err != nil {
@@ -218,6 +219,81 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	for start := time.Now(); !cond(); time.Sleep(time.Millisecond) {
 		if time.Since(start) > 5*time.Second {
 			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// routedEngine is a fakeEngine with routed experts, as far as its report goes: it keeps the steering it is given, and
+// refuses a bias above 50.
+type routedEngine struct {
+	*fakeEngine
+	steer wire.Steer // the worker's goroutine reads and writes it, and nothing else
+}
+
+func (e *routedEngine) MoE() wire.MoE {
+	return wire.MoE{Experts: 4, Used: 2, Bias: e.steer.Bias, Offsets: e.steer.Offsets, Passes: int64(e.entered.Load())}
+}
+
+func (e *routedEngine) Steer(s wire.Steer) error {
+	if s.Bias > 50 {
+		return errors.New("too much")
+	}
+	e.steer = s
+	return nil
+}
+
+// The bridge's calls about the routed experts run on the engine's goroutine, between two passes: a steering waits for
+// the pass under way, then applies and is answered with the report after it. One the engine refuses is answered with
+// why and changes nothing, and an engine without routed experts refuses both calls.
+func TestRouters(t *testing.T) {
+	eng := &routedEngine{fakeEngine: &fakeEngine{gate: make(chan struct{})}}
+	wc, msgs := bridged(t, eng, 8, 16)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	report := func() *wire.MoE {
+		t.Helper()
+		r, err := wc.Call(ctx, &wire.Msg{MoE: &wire.MoECall{}})
+		if err != nil || r.Stats == nil {
+			t.Fatalf("the report: %+v, %v", r, err)
+		}
+		return r.Stats
+	}
+	if m := report(); m.Experts != 4 || m.Used != 2 || m.Bias != 0 || m.Passes != 0 {
+		t.Fatalf("the first report: %+v", m)
+	}
+	wc.Send(&wire.Msg{Assign: &wire.Assign{Session: 7, Index: 1, Pred: "p", Succ: "s", Pass: 4}})
+	if m, _ := next(t, msgs, 5*time.Second); m == nil || m.Assigned == nil || m.Assigned.Err != "" {
+		t.Fatalf("the answer to the assignment: %+v", m)
+	}
+	wc.Send(hidden(7, 0, 1))
+	for eng.entered.Load() == 0 { // until the pass is at the gate
+		time.Sleep(time.Millisecond)
+	}
+	answered := make(chan *wire.Msg, 1)
+	go func() {
+		r, _ := wc.Call(ctx, &wire.Msg{Steer: &wire.Steer{Bias: 2, Offsets: []wire.Offset{{Layer: 9, Expert: 1, Delta: -100}}}})
+		answered <- r
+	}()
+	select {
+	case r := <-answered:
+		t.Fatalf("the steering was answered while a pass ran: %+v", r)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(eng.gate)
+	if r := <-answered; r == nil || r.Stats == nil || r.Stats.Bias != 2 || len(r.Stats.Offsets) != 1 || r.Stats.Offsets[0].Delta != -100 || r.Stats.Passes != 1 {
+		t.Fatalf("the answer to the steering: %+v", r)
+	}
+	var re wire.RemoteError
+	if _, err := wc.Call(ctx, &wire.Msg{Steer: &wire.Steer{Bias: 99}}); !errors.As(err, &re) || re != "too much" {
+		t.Fatalf("a steering the engine refuses: %v", err)
+	}
+	if m := report(); m.Bias != 2 || len(m.Offsets) != 1 {
+		t.Fatalf("the report after a refused steering: %+v", m)
+	}
+	plain, _ := bridged(t, &fakeEngine{}, 8, 16)
+	for _, m := range []*wire.Msg{{MoE: &wire.MoECall{}}, {Steer: &wire.Steer{}}} {
+		if _, err := plain.Call(ctx, m); !errors.As(err, &re) {
+			t.Fatalf("an engine without routed experts: %v", err)
 		}
 	}
 }

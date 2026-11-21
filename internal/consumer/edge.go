@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/netip"
 	"time"
@@ -20,6 +21,9 @@ const (
 	warmEvery = 100 * time.Millisecond
 	// keepEvery is how often the links are told which of them the sessions still need.
 	keepEvery = 10 * time.Second
+	// rttEvery is how often the bridge is told the links' round trips, when they changed. A link's first one, and a
+	// link that is gone, are told at once.
+	rttEvery = 2 * time.Second
 )
 
 // send hands a stage's frame to its successor: over their direct link when one is up and the frame fits it, through
@@ -48,14 +52,15 @@ func (c *Consumer) send(st *stage, f *wire.Frame) error {
 }
 
 // upkeep looks after the consumer's edges for as long as a bridge connection lasts: it tells the bridge how the socket
-// of the direct links can be reached, keeps the links the sessions need, and sends a warm frame along every edge that
-// is relayed.
+// of the direct links can be reached and what their round trips are, keeps the links the sessions need, and sends a
+// warm frame along every edge that is relayed.
 func (c *Consumer) upkeep(wc *wire.Conn, conn net.Conn) {
 	if c.mesh != nil {
 		go c.announce(wc, conn)
 	}
 	t := time.NewTicker(warmEvery)
 	defer t.Stop()
+	var told map[string]time.Duration // the links' round trips as the bridge was last told them
 	for i := 0; ; i++ {
 		select {
 		case <-wc.Done():
@@ -78,6 +83,12 @@ func (c *Consumer) upkeep(wc *wire.Conn, conn net.Conn) {
 		}
 		if c.mesh != nil && i%int(keepEvery/warmEvery) == 0 {
 			c.mesh.Keep(func(peer string) bool { return used[peer] })
+		}
+		if c.mesh != nil { // a consumer without links says nothing
+			if rtt := c.mesh.RTTs(); len(rtt) != len(told) || i%int(rttEvery/warmEvery) == 0 && !maps.Equal(rtt, told) {
+				told = rtt
+				wc.Offer(&wire.Msg{Links: &wire.Links{RTT: rtt}})
+			}
 		}
 	}
 }

@@ -7,15 +7,16 @@ import { rangeLabel } from './network.js'
  * Stats sums up the trace of the chat request in flight or just finished: a latency card per chunk of the path (with
  * the consumer that served its last hop, and how its frames reached it) and the step log, exportable as JSON or CSV.
  * A step's hops are consumer-side times; "links" is the time its frames spent between consumers, measured across
- * their clocks.
+ * their clocks, and a card's ping the mean round trip of the paths its frames came in over.
  */
 export default function Stats({ steps }) {
   const chunks = useMemo(() => steps.reduce((n, s) => (s.hops ?? []).reduce((n, h) => Math.max(n, h.chunk + 1), n), 0), [steps])
   const agg = useMemo(() => {
-    const a = Array.from({ length: chunks }, () => ({ n: 0, ns: 0, link: 0, direct: 0, inB: 0, outB: 0, last: null }))
+    const a = Array.from({ length: chunks }, () => ({ n: 0, ns: 0, link: 0, ping: 0, pinged: 0, direct: 0, inB: 0, outB: 0, last: null }))
     for (const st of steps) for (const h of st.hops ?? []) {
       const c = a[h.chunk]
       c.n++; c.ns += h.ns; c.link += h.link_ns; c.direct += h.direct ? 1 : 0; c.inB += h.in_bytes; c.outB += h.out_bytes; c.last = h
+      if (h.ping_ns > 0) { c.ping += h.ping_ns; c.pinged++ }
     }
     return a
   }, [steps, chunks])
@@ -37,7 +38,7 @@ export default function Stats({ steps }) {
               <div className="muted" title={`consumer of the last hop: ${c.last.consumer}`}>{c.last.consumer.split(':').pop()}</div>
               <div>last {fmtMs(c.last.ns)} ms <small>= compute {fmtMs(c.last.compute_ns)} + queue {fmtMs(c.last.ns - c.last.compute_ns)}</small></div>
               <div>mean {fmtMs(c.ns / c.n)} ms · {c.n} passes</div>
-              <div>link in {fmtMs(c.link / c.n)} ms <small>· {c.direct}/{c.n} direct</small></div>
+              <div>link in {fmtMs(c.link / c.n)} ms <small>{c.pinged > 0 && `· ping ${fmtMs(c.ping / c.pinged)} ms `}· {c.direct}/{c.n} direct</small></div>
               <div>in {fmtB(c.inB)} · out {fmtB(c.outB)}</div>
             </> : <div className="muted">idle</div>}
           </div>

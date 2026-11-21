@@ -248,6 +248,9 @@ func TestLink(t *testing.T) {
 			if st := a.Stats(); st.Sent != int64(len(sizes)) || st.Missed != 0 {
 				t.Errorf("stats %+v", st)
 			}
+			if rtt := a.RTTs(); len(rtt) != 1 || rtt["b"] <= 0 {
+				t.Errorf("the round trips of a's links: %v, want one, to b", rtt)
+			}
 			// The same Link again changes nothing: the link stays up and keeps its place in the sequence.
 			la, _, _ := Negotiate(a.ann, b.ann)
 			la.Peer = "b"

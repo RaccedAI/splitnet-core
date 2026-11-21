@@ -96,7 +96,11 @@ continues the same sequence. A session without progress for `-stall` counts as l
 loads the others from the mapped file when a token picks them. `-slot-profile layers.csv` gives the layers that load
 more a larger share (the file comes from the routing recordings of splitnet-moe-research). `-expert-bias 0.5` makes
 the router lean to the experts that are already on the GPU: far fewer loads for a small change in the output. With a
-bias the picks are made on the host, between two parts of the pass: the place where steering will go.
+bias the picks are made on the host, between two parts of the pass, and that is where the routers are steered while
+the consumer runs: `POST /v1/moe/steer` (the web UI's MoE screen) sets the bias and adds an offset to the score a
+layer's router gives any of its experts, which mutes or boosts that expert for every session through the consumer,
+until it restarts. A consumer counts what its routers pick and load, and `GET /v1/moe` reports it. One with every
+expert on the GPU counts only with `-expert-stats`, and cannot be steered: its routers pick in the graph.
 
 ## Setup
 
@@ -187,9 +191,11 @@ Each file's header says how to use it.
 | `POST /v1/chat/completions` | chat, whole or streamed; `"trace": true` adds a trace chunk per token |
 | `POST /v1/completions` | a raw prompt |
 | `GET /v1/models`, `GET /health` | the model served; 200 when the consumers tile it, else 503 with what is missing |
-| `GET /v1/network` | the bridge's view: peers, models with their chunk groups and consumers, servers, downloads |
+| `GET /v1/network` | the bridge's view: peers, models (architecture, context, experts) with their chunk groups and consumers (each with `rtt_ns`, the round trip to its bridge), servers, downloads |
 | `GET /v1/network/requests`, `POST …/{id}/approve`, `…/deny` | connection requests (admin token) |
 | `GET /v1/events` | server-sent events of what happens on the bridge |
+| `GET /v1/moe` | the model's consumers with routed experts: what their routers picked and loaded, where the experts are, how they are steered |
+| `POST /v1/moe/steer` | a consumer's steering from now on: `{"consumer", "bias", "offsets": [{"layer", "expert", "delta"}]}` (admin token) |
 
 Chat requests take `messages`, `temperature`, `top_p`, `top_k`, `seed`, `max_tokens`, `stop` and `stream`;
 `chat_template_kwargs: {"enable_thinking": true}` switches thinking on, and the `<think>` block comes back as
@@ -200,15 +206,31 @@ A trace chunk describes one token's trip round the ring (Qwen3.5-0.8B, three con
 ```json
 {"attempt": 1, "pos": 24, "tokens_in": 1, "token": 1814, "piece": " world", "step_ns": 8653000,
  "hops": [{"chunk": 0, "consumer": "9ee4938f7fa8:9ee4938f7fa8-2", "layers": {"layer0": 0, "layer1": 8}, "pos": 24, "t": 1,
-           "in_bytes": 4, "out_bytes": 4096, "ns": 2195000, "compute_ns": 2186000, "link_ns": 79000, "direct": true},
+           "in_bytes": 4, "out_bytes": 4096, "ns": 2195000, "compute_ns": 2186000, "link_ns": 79000, "ping_ns": 212000,
+           "direct": true},
           {"chunk": 1, "…": "…"}, {"chunk": 2, "…": "…"}]}
 ```
 
 `ns` is the time the frame spent at the stage and `compute_ns` the engine pass in it, both on that consumer's clock.
 `link_ns` is the time from the stage before handing the frame off to this one receiving it, across two machines'
-clocks: only its sum round the ring is exact. `direct` says the frame came over the two consumers' link. `step_ns`
-is the time from the token before, on the head's clock. `attempt` is above 1 after a replay. A consumer's id is
+clocks: only its sum round the ring is exact. `direct` says the frame came over the two consumers' link. `ping_ns`
+is the round trip between the two stages by the way the frame came: for a direct hop the link's own, which the
+sending consumer measures from a frame to its confirmation and tells its bridge (at once for a new link, then every
+2 s while it changes); for a relayed hop the sum
+of the two consumers' connections to their bridges (and of the connections between those, when they differ), which
+a bridge probes every 5 s. It is left out while not known. `step_ns` is the time from the token before, on the
+head's clock. `attempt` is above 1 after a replay. A consumer's id is
 `<its bridge's fingerprint>:<its key's fingerprint>-<n>`.
+
+`GET /v1/moe` lists `consumers`, in layer order, each with `id`, `host`, `layers` and either `moe` or `error` (a
+consumer of a peer bridge has `bridge` instead: ask that bridge's server). `moe` holds `experts` and `experts_used`,
+`paged` (some experts are in host memory, so it can be steered), `counted`, the totals since the consumer loaded
+(`passes`, `picks`, `loads`, `load_bytes`, `load_ns`, `stop_ns`), per layer `slots` and `layer_loads`, `usage` (the
+picks of each expert, at `[layer * experts + expert]` with the layer counted in the consumer's range), `resident`
+(base64, a bit per expert in the same order, `(experts + 7) / 8` bytes a layer, low bit first), and the steering in
+force: `bias` and `offsets`. The server asks the bridge at most once a second. A steering replaces the one before:
+`bias` takes 0 to 100, a `delta` -100 to 100, a `layer` is counted in the model, and what the consumer cannot take
+is a 400.
 
 Errors come as `{"error": {"type", "message"}}`: 400 `invalid_request_error`, `context_length_exceeded`,
 `unsupported`; 401 `unauthorized`; 404 `not_found`; 408 `request_timeout`; 413 `request_too_large`; 429
@@ -217,11 +239,17 @@ Errors come as `{"error": {"type", "message"}}`: 400 `invalid_request_error`, `c
 
 ### Web UI
 
-Served at `/` with `server -ui web/dist`. The chat on the left; on the right the network as a graph (browser, server,
-bridge, peer bridges above it, the model's consumers by layer range with how each can be reached over UDP), with the
-consumers of the running chat highlighted, each token flying round the ring, and direct links drawn as arcs. Under
-it: downloads, connection requests, and per-chunk latency cards with the step log (compute, link time, how many hops
-went direct), exportable as JSON or CSV. `cd web && npm run dev` for development, `npm test` for its tests.
+Served at `/` with `server -ui web/dist`. Four screens:
+
+| Screen | What it shows |
+|---|---|
+| Chat | The conversation, with the model's thinking. Left: past chats, kept in the browser's localStorage, and a search across them. Right: the model, the consumers by layer range with the running chat's path, and tokens per second as a number and a chart |
+| Network | The network as a graph (browser, server, bridge, peer bridges above it, the model's consumers by layer range with how each can be reached over UDP and its ping), the consumers of the running chat highlighted, each token flying round the ring, direct links drawn as arcs. A chart of ping, compute and transfer time per token; the consumers as a table; per-chunk latency cards with the step log, exportable as JSON or CSV; downloads |
+| MoE | For a model with routed experts: which experts each layer's tokens pick (a heat map, with what is on the GPU), how many picks were already there, the loads and slots per layer, and the steering: a bias per consumer and an offset per expert, set with the admin token |
+| Connect | The commands that add a machine to this network, filled in with its bridge and chunks, and the connection requests to approve |
+
+A chat keeps streaming while another screen is open. `cd web && npm run dev` for development, `npm test` for its
+tests.
 
 ### Flags
 
@@ -237,7 +265,8 @@ went direct), exportable as JSON or CSV. `cd web && npm run dev` for development
 | `consumer` | `-max-pos`, `-max-kv-bytes` | 65536, 4GiB | positions a session may reach; GPU memory all sessions may hold |
 | `consumer` | `-gpu-weights` | everything on the GPU | most GPU memory for the weights; routed experts that do not fit are loaded when picked |
 | `consumer` | `-slot-profile` | the same number per layer | a `layers.csv` of expert loads by layer and slot count |
-| `consumer` | `-expert-bias` | 0 | added to the router's score of the experts on the GPU; `100` loads none |
+| `consumer` | `-expert-bias` | 0 | added to the router's score of the experts on the GPU; `100` loads none. The start value: `POST /v1/moe/steer` changes it |
+| `consumer` | `-expert-stats` | false | count the routers' picks for `GET /v1/moe` with every expert on the GPU too; each layer's picks are then read back from it, at about the cost of `-gpu-weights`' own stops |
 | `consumer` | `-serve-files`, `-seed-only` | true, false | let pull clients fetch this chunk; do only that |
 | `bridge` | `-listen` | `:7100` | TCP for everything that dials in, UDP for STUN |
 | `bridge` | `-peer` | none | a bridge to peer with (repeatable) |

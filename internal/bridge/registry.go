@@ -27,9 +27,11 @@ type node struct {
 	lastSeen atomic.Int64 // unix nanoseconds of the last message from it
 	sessions atomic.Int32 // sessions it is a stage of, as far as this bridge knows
 	dead     atomic.Bool
+	rtt      atomic.Int64 // the round trip of its connection to its own bridge, in nanoseconds; 0: not known
 
 	mu       sync.Mutex
-	announce *wire.Announce // how its UDP socket can be reached, once it said so
+	announce *wire.Announce           // how its UDP socket can be reached, once it said so
+	links    map[string]time.Duration // the round trips of its direct links by peer, as it last said: replaced, never changed
 }
 
 func (n *node) local() bool { return n.peer == nil }
@@ -49,9 +51,17 @@ func (n *node) announced() *wire.Announce {
 	return n.announce
 }
 
+// linked is what the node last said of its direct links.
+func (n *node) linked() map[string]time.Duration {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.links
+}
+
 func (n *node) status() wire.ConsumerStatus {
 	st := wire.ConsumerStatus{ID: n.id, Key: n.info.Key, Host: n.info.Host, Addr: n.info.Addr, Sessions: int(n.sessions.Load()),
-		MaxSessions: n.info.MaxSessions, Joined: n.joined, LastSeen: time.Unix(0, n.lastSeen.Load()), Seed: n.info.Seed}
+		MaxSessions: n.info.MaxSessions, Joined: n.joined, LastSeen: time.Unix(0, n.lastSeen.Load()), Seed: n.info.Seed,
+		RTT: time.Duration(n.rtt.Load())}
 	if a := n.announced(); a != nil {
 		st.NAT = a.Kind
 	}
@@ -69,11 +79,13 @@ func (n *node) send(m *wire.Msg) bool {
 	return n.conn.Send(m)
 }
 
-// group is one hosted model: its nodes by layer range.
+// group is one hosted model: its nodes by layer range, and what its consumers say of the model itself (about, from
+// the first of them that says: Info's Arch, Context, Experts and ExpertsUsed).
 type group struct {
 	id                     string
 	nlayers, hidden, vocab int
 	configHash             string
+	about                  wire.Info
 	ranges                 map[wire.Range][]*node
 	complete               bool
 }
@@ -106,6 +118,8 @@ func checkInfo(info *wire.Info) error {
 		return fmt.Errorf("consumer reports layers %s of %d with embed=%v head=%v", info.Layers, info.NLayers, info.HasEmbed, info.HasHead)
 	case info.Hidden <= 0, info.Vocab <= 0:
 		return fmt.Errorf("consumer reports hidden %d, vocab %d", info.Hidden, info.Vocab)
+	case info.Context < 0, info.Experts < 0, info.ExpertsUsed < 0, info.ExpertsUsed > info.Experts:
+		return fmt.Errorf("consumer reports a context of %d and %d experts, %d per token", info.Context, info.Experts, info.ExpertsUsed)
 	}
 	return nil
 }
@@ -134,6 +148,9 @@ func (r *registry) add(n *node) error {
 	} else if g.nlayers != info.NLayers || g.hidden != info.Hidden || g.vocab != info.Vocab || g.configHash != info.ConfigHash {
 		return fmt.Errorf("model %q is already hosted with a different config (layers %d, hidden %d, vocab %d, config %.8s; this consumer: %d, %d, %d, %.8s)",
 			info.Model, g.nlayers, g.hidden, g.vocab, g.configHash, info.NLayers, info.Hidden, info.Vocab, info.ConfigHash)
+	}
+	if g.about.Arch == "" && info.Arch != "" { // a consumer older than these fields says nothing
+		g.about = wire.Info{Arch: info.Arch, Context: info.Context, Experts: info.Experts, ExpertsUsed: info.ExpertsUsed}
 	}
 	info.ID = n.id
 	n.touch(n.joined)
@@ -208,9 +225,13 @@ func (r *registry) sync(p *peer, nodes []wire.Node, now time.Time) {
 			nd.Announce = nil
 		}
 		n.sessions.Store(int32(nd.Sessions))
+		n.rtt.Store(int64(max(nd.RTT, 0)))
 		n.touch(now)
+		if len(nd.Links) > maxLinks {
+			nd.Links = nil
+		}
 		n.mu.Lock()
-		n.announce = nd.Announce
+		n.announce, n.links = nd.Announce, nd.Links
 		n.mu.Unlock()
 	}
 	var gone []*node
@@ -435,7 +456,8 @@ func (r *registry) composition() []wire.ModelComposition {
 	out := make([]wire.ModelComposition, 0, len(r.models))
 	for _, id := range slices.Sorted(maps.Keys(r.models)) {
 		g := r.models[id]
-		m := wire.ModelComposition{ID: g.id, NLayers: g.nlayers, Hidden: g.hidden, Vocab: g.vocab, Complete: g.complete, Chunks: []wire.ChunkGroup{}}
+		m := wire.ModelComposition{ID: g.id, NLayers: g.nlayers, Hidden: g.hidden, Vocab: g.vocab, Complete: g.complete, Chunks: []wire.ChunkGroup{},
+			Arch: g.about.Arch, Context: g.about.Context, Experts: g.about.Experts, ExpertsUsed: g.about.ExpertsUsed}
 		if !g.complete {
 			m.Problem = r.problem(g)
 			_, m.Missing = plan(g.nlayers, g.liveRanges())

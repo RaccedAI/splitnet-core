@@ -189,6 +189,37 @@ func (b *Bridge) assigned(from *node, a *wire.Assigned) {
 	}
 }
 
+// pings is, for each stage of a path, the round trip of the edge that leads to it from the stage before, by the two
+// ways a frame can take it: [0] through the bridges (the two consumers' connections to their own, and when those
+// differ the connections between them and this bridge, which a relayed frame of its sessions crosses), [1] over the
+// consumers' direct link, as the sender measures it. 0 where a part of it is not known; a ring of one has no edge.
+func pings(path []*node) [][2]int64 {
+	out := make([][2]int64, len(path))
+	for i, st := range path {
+		pred := path[(i+len(path)-1)%len(path)]
+		if pred == st {
+			continue
+		}
+		out[i][1] = int64(max(pred.linked()[st.id], 0))
+		relay, legs := int64(0), []int64{pred.rtt.Load(), st.rtt.Load()}
+		if pred.peer != st.peer {
+			for _, p := range []*peer{pred.peer, st.peer} {
+				if p != nil {
+					legs = append(legs, p.rtt.Load())
+				}
+			}
+		}
+		for _, l := range legs {
+			if relay += l; l <= 0 {
+				relay = 0
+				break
+			}
+		}
+		out[i][0] = relay
+	}
+	return out
+}
+
 // token takes the head's report of a sampled token. A report that cannot be the session's next one comes from a head
 // that cannot be trusted with it, which ends the session.
 func (b *Bridge) token(from *node, t *wire.Token) {
@@ -196,6 +227,7 @@ func (b *Bridge) token(from *node, t *wire.Token) {
 	if r == nil {
 		return
 	}
+	ping := pings(r.path) // once per token, not per hop: a prompt's first token carries thousands
 	r.mu.Lock()
 	switch {
 	case r.done:
@@ -211,7 +243,8 @@ func (b *Bridge) token(from *node, t *wire.Token) {
 			if int(h.Stage) < len(r.path) {
 				st := r.path[h.Stage]
 				ev.Hops = append(ev.Hops, wire.Hop{Index: int(h.Stage), Consumer: st.id, Layers: st.info.Layers, Pos: int(h.Pos), T: int(h.T),
-					InBytes: int(h.In), OutBytes: int(h.Out), Recv: h.Recv, Start: h.Start, Send: h.Send, Direct: h.Direct})
+					InBytes: int(h.In), OutBytes: int(h.Out), Recv: h.Recv, Start: h.Start, Send: h.Send, Direct: h.Direct,
+					Ping: ping[h.Stage][b2i(h.Direct)]})
 			}
 		}
 		r.tokens, r.progress = append(r.tokens, ev), b.now()

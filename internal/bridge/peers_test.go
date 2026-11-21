@@ -114,6 +114,9 @@ func TestFederationViaHome(t *testing.T) {
 	if !slices.Equal(s.ids(), echo(3, 30)) || !strings.HasPrefix(s.path[0], x.b.fp+":") || !strings.HasPrefix(s.path[1], y.b.fp+":") {
 		t.Fatalf("tokens %v (want %v), path %v", s.ids(), echo(3, 30), s.path)
 	}
+	// The home knows the round trips of its peers and, from them, of their consumers: a frame between the two takes
+	// all four connections.
+	home.awaitRTTs()
 	// Two sessions at once, and both bridges' consumers are free again when they are over.
 	s1, err1 := start(srv, []int32{5}, 20)
 	s2, err2 := start(srv, []int32{6}, 20)
@@ -122,6 +125,9 @@ func TestFederationViaHome(t *testing.T) {
 	}
 	if err := s1.read(21); err != nil || !slices.Equal(s1.ids(), echo(5, 20)) {
 		t.Fatalf("the first of two: %v, %v", s1.ids(), err)
+	}
+	if h := s1.got[10].Hops[1]; h.Direct || h.Ping <= 0 {
+		t.Errorf("a hop between two peers' consumers: %+v has no round trip", h)
 	}
 	if err := s2.read(21); err != nil || !slices.Equal(s2.ids(), echo(6, 20)) {
 		t.Fatalf("the second of two: %v, %v", s2.ids(), err)
@@ -206,5 +212,36 @@ func TestPeerSnapshot(t *testing.T) {
 	r.sync(p, []wire.Node{one}, time.Now())
 	if !slices.Equal(dropped, []string{"bbbb:k-3"}) || r.get("bbbb:k-1").sessions.Load() != 0 {
 		t.Errorf("after the next snapshot: dropped %v, sessions %d", dropped, r.get("bbbb:k-1").sessions.Load())
+	}
+}
+
+// TestPings checks the round trips a path's edges get by where their two stages are attached.
+func TestPings(t *testing.T) {
+	p, q := &peer{fp: "p"}, &peer{fp: "q"}
+	p.rtt.Store(100)
+	q.rtt.Store(1000)
+	mk := func(id string, at *peer, rtt int64, links map[string]time.Duration) *node {
+		n := &node{id: id, peer: at, links: links}
+		n.rtt.Store(rtt)
+		return n
+	}
+	a, b := mk("a", nil, 1, map[string]time.Duration{"b": 7, "c": -5}), mk("b", nil, 2, nil)
+	c, d, e := mk("c", p, 4, nil), mk("d", p, 8, nil), mk("e", q, 16, nil)
+	u := mk("u", nil, 0, nil) // not measured yet
+	for _, tc := range []struct {
+		name string
+		path []*node
+		want [][2]int64 // per stage: through the bridges, over the link
+	}{
+		{"a ring of one has no edge", []*node{a}, [][2]int64{{0, 0}}},
+		{"two of this bridge, one link reported", []*node{a, b}, [][2]int64{{3, 0}, {3, 7}}},
+		{"this bridge's and a peer's: by way of the peer", []*node{a, c}, [][2]int64{{105, 0}, {105, 0}}},
+		{"two of one peer: past this bridge", []*node{c, d}, [][2]int64{{12, 0}, {12, 0}}},
+		{"two peers': by way of both", []*node{c, e}, [][2]int64{{1120, 0}, {1120, 0}}},
+		{"a stage not measured yet takes its two edges with it", []*node{a, u, b}, [][2]int64{{3, 0}, {0, 0}, {0, 0}}},
+	} {
+		if got := pings(tc.path); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"splitmeshai/internal/consumer"
 	"splitmeshai/internal/ggml"
+	"splitmeshai/internal/wire"
 )
 
 // engine runs a chunk of a GGUF model through ggml as the consumer's Engine.
@@ -22,6 +23,10 @@ func (e engine) NewSession() (consumer.Session, error) {
 }
 
 func (e engine) KVBytesPerPos() int64 { return e.c.KVBytesPerPos() }
+
+// MoE and Steer make the engine a consumer.Router: the report of the chunk's routed experts, and their steering.
+func (e engine) MoE() wire.MoE            { return e.c.MoE() }
+func (e engine) Steer(s wire.Steer) error { return e.c.Steer(s) }
 
 // Forward runs a batch in one pass (single-token steps of several sessions share it), with the candidates picked on
 // the device. A batch the engine refuses before running anything runs request by request, so only the one at fault

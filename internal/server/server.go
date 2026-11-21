@@ -1,6 +1,7 @@
 // Package server is the network's HTTP front end: an OpenAI-compatible API (chat and raw completions, streamed with an
 // optional per-step pipeline trace) that tokenizes and renders prompts locally and generates through the bridge, plus
-// the network composition, connection-request approval (admin token) and the bridge's event stream for the web UI.
+// the network composition, connection-request approval (admin token), the bridge's event stream, and the routed
+// experts' reports and steering (admin token) for the web UI.
 // It starts without a bridge and dials it on first use; while the bridge is unreachable the endpoints answer 503.
 package server
 
@@ -12,11 +13,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"splitmeshai/internal/auth"
 	"splitmeshai/internal/chat"
 	"splitmeshai/internal/tok"
+	"splitmeshai/internal/wire"
 )
 
 // Config is what a server serves and its limits.
@@ -55,6 +58,10 @@ type Server struct {
 	hub         *hub
 	bodyTimeout time.Duration // to receive a request body
 	replayPause time.Duration // before the first replay of a lost session; doubled for each one after
+
+	moeMu  sync.Mutex // held while asking the bridge, so that one asks at a time (moeReport)
+	moeAt  time.Time  // when moeRep was got
+	moeRep wire.MoEReply
 }
 
 // New loads what cfg names: the model's tokenizer, config, sampling defaults and chat template, this host's key and
@@ -124,6 +131,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/network/requests/{id}/approve", s.approve)
 	mux.HandleFunc("POST /v1/network/requests/{id}/deny", s.deny)
 	mux.HandleFunc("GET /v1/events", s.events)
+	mux.HandleFunc("GET /v1/moe", s.moe)
+	mux.HandleFunc("POST /v1/moe/steer", s.steer)
 	if s.cfg.UIDir != "" {
 		mux.Handle("GET /", http.FileServer(http.Dir(s.cfg.UIDir)))
 	}
