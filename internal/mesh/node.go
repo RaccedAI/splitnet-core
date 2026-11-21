@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"splitmeshai/internal/wire"
@@ -30,12 +31,24 @@ const (
 
 	maxIncoming = 64        // messages a link receives at once
 	mapLifetime = time.Hour // the port mapping asked of a NAT, renewed at half of what it grants
+
+	// primeTTL is the TTL of a hole punch's first probes, its primers: past this host's NAT, then gone at the next
+	// router. They open this end's NAT toward the peer without reaching the peer's. On NATs like those of vast.ai's
+	// Docker hosts, a probe that reaches a NAT before its own end sent anything to the prober leaves a record there
+	// that sends that end's probes out of another port, which the prober's NAT drops, for as long as the prober keeps
+	// probing. Primers go out for primeFor, longer than the two ends hear of the link apart: about half the difference
+	// of their round trips to the bridge.
+	// ponytail: one TTL for every path; a second NAT on the way (Docker behind a home router) is not primed, and a peer
+	// whose host shares this one's network segment still gets the primers. Finding the TTL per path (meshpocai's ICMP
+	// watcher, which needs root) is the way up.
+	primeTTL = 2
 )
 
 // Timing, as variables so the tests can shorten it.
 var (
 	tick        = 5 * time.Millisecond   // how often the links are looked after
 	probeFast   = 50 * time.Millisecond  // between probes while a link is being made
+	primeFor    = 500 * time.Millisecond // a hole punch's probes are primers this long, or until the peer is heard
 	punchWindow = 5 * time.Second        // a link not made by then has failed, until it is asked for again
 	retryAfter  = 30 * time.Second       // and then only when the last try is this old
 	aliveEvery  = 2 * time.Second        // a link that sent nothing for this long says it is still there
@@ -68,6 +81,7 @@ type Node struct {
 	priv    *ecdh.PrivateKey
 	recv    func(peer string, msg []byte)
 	write   func(b []byte, to netip.AddrPort) // the socket's write
+	prime   func(b []byte, to netip.AddrPort) // and one with primeTTL
 	kind    string                            // tests: the kind to announce whatever the addresses say
 	done    chan struct{}
 	once    sync.Once
@@ -112,14 +126,55 @@ func listen(addr string, recv func(peer string, msg []byte), wrap func(send func
 	}
 	n := &Node{sock: sock, priv: priv, recv: recv, done: make(chan struct{}), links: map[string]*link{},
 		byTag: map[[tagLen]byte]*link{}, stun: map[[12]byte]chan netip.AddrPort{}}
-	n.write = func(b []byte, to netip.AddrPort) { sock.WriteToUDPAddrPort(b, to) }
+	n.write, n.prime = writes(sock)
 	if wrap != nil {
-		n.write = wrap(n.write)
+		n.write, n.prime = wrap(n.write), wrap(n.prime)
 	}
 	n.running.Add(2)
 	go n.read()
 	go n.drive()
 	return n, nil
+}
+
+// writes are the socket's write and one with primeTTL, which takes the socket down to that TTL for its one datagram:
+// the two take turns, so that no other datagram goes out meanwhile. Where the TTL cannot be set no primer is sent,
+// and the link is probed for at full TTL once primeFor is over.
+func writes(sock *net.UDPConn) (write, prime func([]byte, netip.AddrPort)) {
+	var mu sync.Mutex
+	write = func(b []byte, to netip.AddrPort) {
+		mu.Lock()
+		sock.WriteToUDPAddrPort(b, to)
+		mu.Unlock()
+	}
+	prime = func([]byte, netip.AddrPort) {}
+	rc, err := sock.SyscallConn()
+	if err != nil {
+		return write, prime
+	}
+	var ttl0 int
+	ttl := func(v int) (err error) { // v 0: read the socket's TTL into ttl0
+		cerr := rc.Control(func(fd uintptr) {
+			if v == 0 {
+				ttl0, err = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TTL)
+			} else {
+				err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TTL, v)
+			}
+		})
+		return errors.Join(cerr, err)
+	}
+	if ttl(0) != nil {
+		return write, prime
+	}
+	return write, func(b []byte, to netip.AddrPort) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ttl(primeTTL) == nil {
+			sock.WriteToUDPAddrPort(b, to)
+			if err := ttl(ttl0); err != nil {
+				log.Printf("mesh: the socket's TTL stays at %d: %v", primeTTL, err) // its links fail, and frames take the relay
+			}
+		}
+	}
 }
 
 // Close closes the socket and waits for the node to stop. Its links end with it: the peers find out by their silence.
@@ -299,13 +354,18 @@ type packet struct {
 	l     *link
 	to    netip.AddrPort
 	plain []byte
+	low   bool // a primer: sent with primeTTL
 }
 
 func (n *Node) flush(out []packet) {
 	for _, p := range out {
 		d := make([]byte, tagLen, tagLen+len(p.plain)+p.l.out.Overhead())
 		copy(d, p.l.tagOut[:])
-		n.write(p.l.out.Seal(d, nil, p.plain, p.l.tagOut[:]), p.to)
+		write := n.write
+		if p.low {
+			write = n.prime
+		}
+		write(p.l.out.Seal(d, nil, p.plain, p.l.tagOut[:]), p.to)
 	}
 }
 

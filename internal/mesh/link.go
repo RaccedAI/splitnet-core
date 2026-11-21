@@ -31,6 +31,7 @@ type link struct {
 	pub     []byte
 	addrs   []netip.AddrPort // where the peer said it can be reached
 	passive bool             // silent until the peer is heard
+	punch   bool             // both ends are behind NATs: the first probes are primers (see primeFor)
 
 	addr   netip.AddrPort // where the peer was last heard from
 	addrAt time.Time      // and when
@@ -98,12 +99,12 @@ func (n *Node) Link(l *wire.Link) error {
 		}
 		addrs[i] = a
 	}
-	now := time.Now()
+	now, punch := time.Now(), l.Method == wire.NATStun
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if old := n.links[l.Peer]; old != nil {
 		if bytes.Equal(old.pub, l.Pub) {
-			old.addrs, old.passive, old.held = addrs, l.Passive, now
+			old.addrs, old.passive, old.punch, old.held = addrs, l.Passive, punch, now
 			if old.failed && now.Sub(old.t0) >= retryAfter {
 				old.failed, old.t0 = false, now
 			}
@@ -118,7 +119,7 @@ func (n *Node) Link(l *wire.Link) error {
 	if old := n.byTag[k.tagIn]; old != nil {
 		n.unlink(old)
 	}
-	nl := &link{keys: k, peer: l.Peer, pub: bytes.Clone(l.Pub), addrs: addrs, passive: l.Passive, t0: now, held: now,
+	nl := &link{keys: k, peer: l.Peer, pub: bytes.Clone(l.Pub), addrs: addrs, passive: l.Passive, punch: punch, t0: now, held: now,
 		sending: map[uint32]*outMsg{}, taking: map[uint32]*inMsg{}}
 	n.links[l.Peer], n.byTag[k.tagIn] = nl, nl
 	return nil
@@ -187,7 +188,7 @@ func (n *Node) Send(ctx context.Context, peer string, msg []byte) error {
 	}
 	out := make([]packet, blocks)
 	for i := range out {
-		out[i] = packet{l, l.addr, block(seq, i, msg)}
+		out[i] = packet{l: l, to: l.addr, plain: block(seq, i, msg)}
 	}
 	n.mu.Unlock()
 	n.sent.Add(1)
@@ -274,7 +275,7 @@ func (l *link) step(now time.Time, out []packet) []packet {
 	case l.up:
 		if now.Sub(l.wrote) >= aliveEvery {
 			l.wrote = now
-			out = append(out, packet{l, l.addr, []byte{tProbe, fSeen}})
+			out = append(out, packet{l: l, to: l.addr, plain: []byte{tProbe, fSeen}})
 		}
 	case l.failed:
 	case now.Sub(l.t0) > punchWindow:
@@ -285,8 +286,9 @@ func (l *link) step(now time.Time, out []packet) []packet {
 		if l.heard {
 			p[1] = fSeen
 		}
+		low := l.punch && !l.heard && now.Sub(l.t0) < primeFor
 		for _, to := range l.targets() {
-			out = append(out, packet{l, to, p})
+			out = append(out, packet{l: l, to: to, plain: p, low: low})
 		}
 	}
 	for seq, m := range l.taking {
@@ -295,7 +297,7 @@ func (l *link) step(now time.Time, out []packet) []packet {
 			delete(l.taking, seq)
 		case now.Sub(m.latest) >= askAfter && l.addr.IsValid(): // the tail was lost too
 			m.latest = now
-			out = append(out, packet{l, l.addr, m.ask(seq)})
+			out = append(out, packet{l: l, to: l.addr, plain: m.ask(seq)})
 		}
 	}
 	return out
@@ -320,7 +322,7 @@ func (n *Node) datagram(l *link, p []byte, from netip.AddrPort) {
 	if l.failed { // the peer is trying again, so this end does too
 		l.failed, l.t0 = false, now
 	}
-	reply := func(plain []byte) { out = append(out, packet{l, from, plain}) }
+	reply := func(plain []byte) { out = append(out, packet{l: l, to: from, plain: plain}) }
 	var seq uint32
 	if p[0] != tProbe && len(p) >= 5 {
 		seq = binary.BigEndian.Uint32(p[1:])

@@ -30,8 +30,8 @@ round trip to the consumer; it is now the time the frame spent at the stage, and
 
 | What | Why |
 |---|---|
-| The low-TTL hole punch, for NATs that ban a sender after an unsolicited packet | Cutting it made link signalling one message instead of three. Such pairs stay on the relay |
-| The ICMP watcher that proved the low-TTL primers died on the way | It only served the low-TTL punch, and needed root |
+| The low-TTL hole punch, for NATs that ban a sender after an unsolicited packet | Cutting it made link signalling one message instead of three. A simpler form came back after vast.ai's Docker hosts needed it: for the first 500 ms of a hole punch the probes are primers of TTL 2, with no messages added |
+| The ICMP watcher that proved the low-TTL primers died on the way | It only served the low-TTL punch, and needed root. The primers' TTL is fixed instead (`primeTTL`) |
 | The delay-based transfer window (its LEDBAT-like pacing of block requests) | A frame on a link is at most 64 blocks, all sent at once, so there is nothing to pace. Anything larger takes the relay |
 | Rounds, epochs and re-splitting the model among the peers present | Here a consumer hosts the layer range it was started with, as in splitnet |
 | The JSON-lines control plane and its telemetry events | The consumer's one TLS connection to its bridge carries the control messages |
@@ -85,17 +85,17 @@ The smaller shortcuts are marked `ponytail:` in the code, each with its ceiling 
 | What | How far it was checked |
 |---|---|
 | NAT-PMP against a real gateway | Only against the test's own gateway. The one real router asked (a home router) refused the request, and the consumer fell back to hole punching as it should |
-| Hole punching | One pair of real NATs: a home router and a rented host's container NAT. Other kinds (symmetric NATs, carrier-grade NAT) were not met |
+| Hole punching | One pair of real NATs: a home router and a rented host's container NAT. Other kinds (symmetric NATs, carrier-grade NAT) were not met. In a ring of four vast.ai containers in four countries (2026-11-21) three of the four links punched and the fourth (Poland to Germany) stayed on the relay: the probes of the end that heard of the link first reached the other's NAT (Linux conntrack, Docker) before that end had sent anything, which spoils the mapping for as long as they keep coming. Primers of TTL 2 fixed it there, and all four links punched. Other paths' hop counts were not checked against that TTL |
 | Links under real packet loss | Loss, duplication and reordering were injected on loopback. The one run across the internet lost too little to exercise repair |
 | Warm frames | Tested that they flow along relayed edges and stop with the session. Their effect on step time needs a distant relay and large frames, which was not set up |
 | Federation across machines | Two and three bridges in one process (tests) and two on one machine (`FED=1`). Never across two hosts |
 | A consumer dying under a real session | Tested with stand-in engines on a real bridge, and the server's replay with a stand-in bridge. Not with a real model |
 | Per-layer slot counts on a real model's speed | The allocator reproduces the research repo's stored result for Flash-Next, and the engine gives the same logits with unequal slots (Metal and V100). Whether prompts get faster or slower end to end was not measured |
-| Qwen3.8-Flash-Next (`qwen4exp`) end to end | The engine's tests pass on the tiny `qwen4exp` models in three layouts. The 120 GB model itself was not run in this implementation |
-| CUDA beyond one Tesla V100 | One card, one host. No other GPU, no multi-GPU host (`GPUS=n` in `run.sh` is untested here) |
+| Qwen3.8-Flash-Next (`qwen4exp`) end to end | The engine's tests pass on the tiny `qwen4exp` models in three layouts. The 120 GB Q4_K_M ran on 2026-11-21 as four consumers of 12 layers on rented V100s in four countries, through the bridge in Paris: coherent greedy answers, 91.8 ms per token (10.9 tok/s) once all four links punched, 23 ms of it compute. Its logits were not compared with llama.cpp's in this implementation |
+| CUDA beyond one Tesla V100 | Tesla V100 and V100S, one card per host (Flash-Next on four hosts). No other GPU, no multi-GPU host (`GPUS=n` in `run.sh` is untested here) |
 | The last change to `TestHostRouting` | It now holds one copy of the model at a time, so it fits a 32 GB Mac. That arrangement ran on Metal; on the V100 the same checks ran in their earlier arrangement |
-| `vast.sh` on vast.ai | Nothing was rented. What it runs on an instance ran in a container without a GPU, with ggml built without CUDA: the build, the pull through a bridge, the consumer's request. The CUDA build, the check that the consumer is on the GPU, and the calls of vast's API (as in splitnet) did not run |
-| `deploy.sh` on a real server | It ran against a systemd host in a container: a first install, an update under running consumers, a taken port. `package.sh`'s images ran its recipe on Docker Desktop for macOS, arm64 only |
+| `vast.sh` on vast.ai | One run, 2026-11-21, with `HF` (every instance pulls the whole model from Hugging Face): the calls of vast's API, the CUDA build, the check that the consumer is on the GPU and the consumers' requests, on four instances. The pull of a chunk through a bridge ran only in a container without a GPU |
+| `deploy.sh` on a real server | A first install on racccoin.org on 2026-11-21, in place of splitnet's bridge (whose unit is disabled there). Before that it ran against a systemd host in a container: a first install, an update under running consumers, a taken port. `package.sh`'s images ran its recipe on Docker Desktop for macOS, arm64 only |
 | Long runs | Nothing ran for hours: NAT mappings kept alive by the 20 s announcements, reconnects after long outages, memory over time |
 | A security review | None. The mesh tests cover tampered, forged and replayed datagrams; nobody attacked it |
 | Steering beyond one expert on one Mac | On an M1 Pro, through a real bridge and server: of the 35B-A3B's layer 1 the most picked expert was muted and never picked again, a rarely picked one boosted and picked by every token, the text changed, and with the steering taken back the same prompt gave the same text as before it. `TestSteer` checks the same on the tiny models. Nothing ran on CUDA, nobody looked at what many offsets or large ones do to a text, and a layer range with two consumers was never steered |

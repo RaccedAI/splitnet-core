@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rents a scenario of the compute estimate on vast.ai and runs a consumer of this checkout on every instance:
-#   ./vast.sh run <model id> [A|B]   A: 8 instances, B (default): 4; each has one 32 GB GPU and a 100 GB disk
+#   ./vast.sh run <model id> [A|B]   A: 8 instances, B (default): 4; each has one 32 GB GPU and a DISK GB disk (default 100)
 #   ./vast.sh cleanup                destroys EVERY instance on the vast.ai account, whoever started it, without asking
 # The model is one the bridge hosts or seeds (go run ./cmd/pull -bridge $BRIDGE -list shows the ids): instance i pulls chunk
 # i mod N + 1 of its N chunks through the bridge and hosts it, so 3 chunks go 1,2,3,1 on 4 instances, 1,2,3,1,2,3,1,2 on 8.
@@ -11,11 +11,22 @@
 # which you approve in a server's UI (it waits up to 30 min), then a consumer request, which run leaves pending.
 # Requests are printed as they come; logs in logs/vast/<instance id>.log.
 # Instances stay up when a step fails, to debug over ssh (the summary shows the command); cleanup drops them.
+# HF='owner/repo pattern...' skips the bridge for the weights, for a model nobody seeds: every instance pulls the whole model
+# from that Hugging Face repo and hosts layer range i of N (N instances, the layer count from models/<model id>/config.json,
+# the server's model dir), so only its consumer request comes to the bridge. DISK must then hold the whole model:
+#   HF='bartowski/Qwen3.8-Flash-Next-GGUF Qwen3.8-Flash-Next-Q4_K_M/*.gguf' DISK=160 ./vast.sh run Qwen3.8-Flash-Next-Q4_K_M
+# GEO is a regex the offer's location ("Poland, PL") must match: every token goes round all the instances, so one across an
+# ocean slows every token. GEO='(PL|GB|DE|BG)$' keeps them in those four countries.
+# CONSUMER_FLAGS is passed to every consumer, e.g. CONSUMER_FLAGS="-gpu-weights 29GiB -expert-stats".
 # Env: BRIDGE (default bridge-ai.racccoin.org:7100), VAST_API_KEY (default: the file `vastai set api-key` writes),
 # SSH_KEY (default ~/.ssh/id_ed25519, else ~/.ssh/id_rsa; its .pub is attached to each instance). Needs Go and jq.
 set -euo pipefail
 cd "$(dirname "$0")"
 BRIDGE=${BRIDGE:-bridge-ai.racccoin.org:7100}
+HF=${HF:-}
+DISK=${DISK:-100}
+GEO=${GEO:-}
+CONSUMER_FLAGS=${CONSUMER_FLAGS:-}
 # nvidia/cuda:12.4.1-cudnn-devel plus build-essential and curl, vast's own base image; it needs driver CUDA >= 12.4
 IMAGE=vastai/base-image:cuda-12.4.1-auto
 die() { echo "$*" >&2; exit 1; }
@@ -45,9 +56,11 @@ cleanup() {
   return $rc
 }
 
-# deploy ID CHUNK HOST PORT: ships the source, builds it on the instance (ggml first), pulls the chunk and starts its consumer
+# deploy ID CHUNK HOST PORT: ships the source, builds it on the instance (ggml first), pulls the chunk (with HF the whole
+# model, of which it hosts the CHUNK-th of nchunks layer ranges) and starts its consumer
 deploy() {
-  local s h=root@$3 t=0
+  local s h=root@$3 t=0 layers=
+  [ -z "$HF" ] || layers=$((($2 - 1) * L / nchunks)):$(($2 * L / nchunks))
   s=(ssh "${SSH_OPTS[@]}" -p "$4")
   until "${s[@]}" "$h" true; do
     t=$((t + 1))
@@ -55,7 +68,7 @@ deploy() {
     sleep 10
   done
   COPYFILE_DISABLE=1 tar --no-xattrs -czf - go.mod cmd internal | "${s[@]}" "$h" 'rm -rf splitmeshai && mkdir splitmeshai && tar -xzf - -C splitmeshai'
-  "${s[@]}" "$h" "$(printf 'GOV=%q MODEL=%q CHUNK=%q BRIDGE=%q' "$GOV" "$MODEL" "$2" "$BRIDGE") bash -s" << 'EOF'
+  "${s[@]}" "$h" "$(printf 'GOV=%q MODEL=%q CHUNK=%q BRIDGE=%q HF=%q LAYERS=%q FLAGS=%q' "$GOV" "$MODEL" "$2" "$BRIDGE" "$HF" "$layers" "$CONSUMER_FLAGS") bash -s" << 'EOF'
 set -euo pipefail
 cd splitmeshai
 export PATH=/usr/local/go/bin:/usr/local/cuda/bin:$PATH # nvcc is not on the PATH of an ssh command
@@ -70,8 +83,16 @@ if ! pkg-config --exists ggml 2> /dev/null; then # the README's Linux recipe; 70
   ldconfig
 fi
 go build -tags ggml -o bin/ ./cmd/consumer ./cmd/pull
-bin/pull -bridge "$BRIDGE" -model "$MODEL" -chunk "$CHUNK" -wait 30m
-setsid nohup bin/consumer -model "models/$MODEL-chunk$CHUNK" -bridge "$BRIDGE" > consumer.log 2>&1 < /dev/null &
+if [ -n "$HF" ]; then # the files keep the repo's folders; the consumer reports the id the server's model dir gives
+  read -ra hf <<< "$HF"
+  bin/pull -out "models/$MODEL" "${hf[@]}"
+  set -- -model "$(dirname "$(find "models/$MODEL" -name '*.gguf' | sort | head -n 1)")" -model-id "$MODEL" -layers "$LAYERS"
+else
+  bin/pull -bridge "$BRIDGE" -model "$MODEL" -chunk "$CHUNK" -wait 30m
+  set -- -model "models/$MODEL-chunk$CHUNK"
+fi
+# shellcheck disable=SC2086
+setsid nohup bin/consumer "$@" -bridge "$BRIDGE" $FLAGS > consumer.log 2>&1 < /dev/null &
 for _ in $(seq 300); do # it loads its layers onto the GPU before it dials
   grep -qsE 'awaiting approval|joined the bridge|key refused' consumer.log && break
   kill -0 $! 2> /dev/null || break
@@ -89,27 +110,37 @@ EOF
 
 run() {
   MODEL=${1:-}
-  local scen=${2:-B} n list block nchunks q offers have i=0 offer gpu price chunk body id x info st host port
+  local scen=${2:-B} n L list block nchunks q offers have i=0 offer gpu price chunk body id x info st host port
   local ids= insts= bad=0
   [[ $MODEL =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || die "usage: ./vast.sh run <model id> [A|B]   (ids: go run ./cmd/pull -bridge $BRIDGE -list)"
   case $scen in A) n=8 ;; B) n=4 ;; *) die "scenario is A (8 instances) or B (4), not $scen" ;; esac
   local sk=${SSH_KEY:-}
   [ -n "$sk" ] || for sk in ~/.ssh/id_ed25519 ~/.ssh/id_rsa; do [ ! -f "$sk" ] || break; done
   [ -f "$sk.pub" ] || die "no ssh key pair: set SSH_KEY to a private key with its .pub next to it"
+  [[ $DISK =~ ^[1-9][0-9]{1,3}$ ]] || die "DISK is GB of disk per instance, not $DISK"
 
-  echo "chunks of $MODEL on $BRIDGE (if this machine's key is new there, approve its pull request):"
-  list=$(go run ./cmd/pull -bridge "$BRIDGE" -list)
-  block=$(awk -v m="$MODEL: " '/^[^ ]/ {on = index($0, m) == 1} on' <<< "$list")
-  [ -n "$block" ] || die "$list"$'\n'"the bridge hosts no model $MODEL"
-  echo "$block"
-  nchunks=$(grep -c '^  chunk ' <<< "$block" || true)
-  [ "$nchunks" -ge 1 ] && [ "$nchunks" -le "$n" ] || die "$MODEL has $nchunks chunks; scenario $scen has $n instances"
+  if [ -n "$HF" ]; then # the largest num_hidden_layers, as run.sh reads it
+    L=$(grep -o '"num_hidden_layers": *[0-9]*' "models/$MODEL/config.json" 2> /dev/null | grep -o '[0-9]*$' | sort -n | tail -n 1 || true)
+    [ -n "$L" ] || die "HF needs the server's model dir models/$MODEL with its config.json, for the layer count"
+    [ "$L" -ge "$n" ] || die "$MODEL has $L layers; scenario $scen has $n instances"
+    nchunks=$n
+    echo "$MODEL from Hugging Face ($HF): $L layers in $n ranges"
+  else
+    echo "chunks of $MODEL on $BRIDGE (if this machine's key is new there, approve its pull request):"
+    list=$(go run ./cmd/pull -bridge "$BRIDGE" -list)
+    block=$(awk -v m="$MODEL: " '/^[^ ]/ {on = index($0, m) == 1} on' <<< "$list")
+    [ -n "$block" ] || die "$list"$'\n'"the bridge hosts no model $MODEL"
+    echo "$block"
+    nchunks=$(grep -c '^  chunk ' <<< "$block" || true)
+    [ "$nchunks" -ge 1 ] && [ "$nchunks" -le "$n" ] || die "$MODEL has $nchunks chunks; scenario $scen has $n instances"
+  fi
 
   # every V100S is unverified, so those stay in; deverified hosts, which failed vast's checks, do not
   q='{"gpu_name": {"in": ["Tesla V100S", "Tesla V100"]}, "gpu_ram": {"gte": 32000}, "num_gpus": {"eq": 1},
-      "disk_space": {"gte": 100}, "cuda_max_good": {"gte": 12.4}, "cpu_arch": {"eq": "amd64"}, "rentable": {"eq": true},
-      "rented": {"eq": false}, "type": "on-demand", "allocated_storage": 100, "limit": 200}'
-  offers=$(vast POST /v0/bundles/ -d "$q" | jq -r '.offers | map(select(.verification != "deverified"))
+      "disk_space": {"gte": '$DISK'}, "cuda_max_good": {"gte": 12.4}, "cpu_arch": {"eq": "amd64"}, "rentable": {"eq": true},
+      "rented": {"eq": false}, "type": "on-demand", "allocated_storage": '$DISK', "limit": 200}'
+  offers=$(vast POST /v0/bundles/ -d "$q" | jq -r --arg geo "$GEO" '.offers
+    | map(select(.verification != "deverified" and (.geolocation // "" | test($geo))))
     | sort_by(.gpu_name != "Tesla V100S", .dph_total) | .[] | [.id, .gpu_name, (.dph_total * 1000 | round / 1000)] | @tsv')
   have=$(grep -c . <<< "$offers" || true)
   [ "$have" -ge "$n" ] || die "vast.ai has $have fitting V100S / V100 32GB offers; scenario $scen needs $n"
@@ -117,8 +148,8 @@ run() {
   rm -rf logs/vast && mkdir -p logs/vast
   while [ "$i" -lt "$n" ] && IFS=$'\t' read -r offer gpu price; do
     chunk=$((i % nchunks + 1))
-    body=$(jq -cn --arg image "$IMAGE" --arg label "splitmesh-$MODEL-chunk$chunk" \
-      '{client_id: "me", image: $image, disk: 100, runtype: "ssh_proxy", label: $label, cancel_unavail: true}')
+    body=$(jq -cn --arg image "$IMAGE" --arg label "splitmesh-$MODEL-chunk$chunk" --argjson disk "$DISK" \
+      '{client_id: "me", image: $image, disk: $disk, runtype: "ssh_proxy", label: $label, cancel_unavail: true}')
     id=$(vast PUT "/v0/asks/$offer/" -d "$body" | jq -r '.new_contract // empty' || true)
     [ -n "$id" ] || { echo "offer $offer is gone, trying the next one"; continue; }
     ids="$ids $id:$chunk"
@@ -147,8 +178,10 @@ run() {
   GOV=$(go env GOVERSION)
   SSH_OPTS=(-i "$sk" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=logs/vast/known_hosts
     -o ConnectTimeout=10 -o ServerAliveInterval=15 -o LogLevel=ERROR)
-  echo "deploying: each instance builds (ggml takes minutes), asks the bridge as pull for its chunk (approve it), downloads"
-  echo "it and starts a consumer, whose own request then stays pending. Requests:"
+  local what="asks the bridge as pull for its chunk (approve it), downloads it"
+  [ -z "$HF" ] || what="downloads the model from Hugging Face"
+  echo "deploying: each instance builds (ggml takes minutes), $what and starts a consumer, whose own"
+  echo "request then stays pending. Requests:"
   while read -r id chunk host port gpu; do
     [ -n "$id" ] || continue
     deploy "$id" "$chunk" "$host" "$port" < /dev/null 2>&1 | tee "logs/vast/$id.log" |

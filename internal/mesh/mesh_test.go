@@ -264,6 +264,88 @@ func TestLink(t *testing.T) {
 	}
 }
 
+// conntrack stands for NATs like those of vast.ai's Docker hosts, as far as a hole punch meets them: a datagram from a
+// peer that reaches a host's NAT before the host sent anything to that peer leaves a record there, after which the
+// host's own datagrams to the peer leave from another port, which the peer's NAT drops. On a host the record lasts
+// while the peer keeps sending; here, for good.
+type conntrack struct {
+	mu          sync.Mutex
+	hosts       map[netip.AddrPort]bool
+	sent, stale map[[2]netip.AddrPort]bool // [host, peer]
+}
+
+// pass says whether a datagram from host to peer gets through both NATs, and notes what it does to them. A primer
+// only opens host's NAT: its TTL runs out on the way.
+func (c *conntrack) pass(host, peer netip.AddrPort, primer bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	hp, ph := [2]netip.AddrPort{host, peer}, [2]netip.AddrPort{peer, host}
+	switch {
+	case !c.hosts[peer]: // the STUN server
+		return !primer
+	case c.stale[hp]:
+		return false
+	}
+	c.sent[hp] = true
+	if !primer && !c.sent[ph] {
+		c.stale[ph] = true
+		return false
+	}
+	return !primer
+}
+
+// Two ends behind such NATs link up although one hears of the link later than the other (it is farther from their
+// bridge): their primers open both NATs before either's first probe arrives. Without primers the early end's probes
+// spoil the late end's NAT, and the link is never made.
+func TestPunchFirstArrival(t *testing.T) {
+	for _, primers := range []bool{true, false} {
+		t.Run(fmt.Sprintf("primers %v", primers), func(t *testing.T) {
+			if !primers {
+				timing(t, &primeFor, 0)
+				timing(t, &punchWindow, 300*time.Millisecond)
+			}
+			stun := stunServer(t)
+			nat := &conntrack{hosts: map[netip.AddrPort]bool{}, sent: map[[2]netip.AddrPort]bool{}, stale: map[[2]netip.AddrPort]bool{}}
+			var addrs [2]netip.AddrPort
+			var ends [2]*end
+			for i, name := range []string{"a", "b"} {
+				behind := func(send func([]byte, netip.AddrPort)) func([]byte, netip.AddrPort) {
+					return func(d []byte, to netip.AddrPort) {
+						if nat.pass(addrs[i], to, false) {
+							send(d, to)
+						}
+					}
+				}
+				ends[i] = newEnd(t, name, wire.NATStun, stun, behind)
+				addrs[i] = netip.AddrPortFrom(loopback, ends[i].Port())
+				ends[i].prime = func(_ []byte, to netip.AddrPort) { nat.pass(addrs[i], to, true) }
+			}
+			nat.hosts[addrs[0]], nat.hosts[addrs[1]] = true, true
+			a, b := ends[0], ends[1]
+			la, lb, _ := Negotiate(a.ann, b.ann)
+			la.Peer, lb.Peer = "b", "a"
+			if err := a.Link(la); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(30 * time.Millisecond)
+			if err := b.Link(lb); err != nil {
+				t.Fatal(err)
+			}
+			if primers {
+				waitFor(t, "the link", func() bool { return a.Up("b") && b.Up("a") })
+				if err := a.Send(context.Background(), "b", message(1, 3000)); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			time.Sleep(punchWindow + 100*time.Millisecond)
+			if a.Up("b") || b.Up("a") {
+				t.Error("the link was made without primers: the NAT model no longer stands for the NATs that need them")
+			}
+		})
+	}
+}
+
 // lossy is a bad network: of the datagrams pick chooses, some are dropped, some sent twice and some held back so that
 // later ones overtake them.
 func lossy(seed uint64, drop, dup, late float64, pick func(b []byte) bool) network {

@@ -67,7 +67,9 @@ position and ends the session on a gap, so a frame that arrives twice is harmles
 with the number of the bridge's TCP port). Behind a NAT it also asks the NAT for a port mapping (NAT-PMP). When a
 session runs through two consumers, their bridge tells both how to reach the other. One that can be dialled waits
 for the other; two behind NATs send at once to punch a hole; two behind the same NAT also try each other's own
-address. Every datagram is sealed with AES-256-GCM under keys that only the two consumers have (X25519), so a bridge
+address. A hole punch's first probes, for half a second, have a TTL of 2: they open the sender's own NAT and die
+before the other's, since a NAT that hears from the other end before its own end sent anything may spoil the hole
+(vast.ai's Docker hosts do). Every datagram is sealed with AES-256-GCM under keys that only the two consumers have (X25519), so a bridge
 can neither read nor forge a link's traffic.
 
 A frame of up to 64 KiB (any decode step) goes over the link as blocks of 1 KiB, all at once; the receiver asks once
@@ -178,7 +180,7 @@ hash its source lists, and a cut-off download resumes.
 |---|---|
 | `./deploy.sh [user@host]` | Installs the bridge on a Linux host as the systemd service `splitmesh-bridge` on port 7100 (TCP, and UDP for STUN). Rerun to update: its key and the keys it admits stay |
 | `./package.sh` | Puts `consumer` (built for this host) and `split` and `pull` (macOS and Linux) in `dist/`, and builds Docker images of the bridge and of the server with the web UI |
-| `./vast.sh run <model> [A\|B]` | Rents 8 or 4 V100 instances on vast.ai. Each builds ggml and the consumer, pulls its chunk through the bridge and hosts it. `./vast.sh cleanup` destroys every instance on the account |
+| `./vast.sh run <model> [A\|B]` | Rents 8 or 4 V100 instances on vast.ai. Each builds ggml and the consumer, pulls its chunk through the bridge (with `HF=`, the whole model from Hugging Face) and hosts it. `./vast.sh cleanup` destroys every instance on the account |
 
 Each file's header says how to use it.
 
