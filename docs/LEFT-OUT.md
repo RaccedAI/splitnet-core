@@ -15,7 +15,6 @@ Dropped on purpose. The code is still in `~/splitnet`.
 | `quantize` (an unquantized Hugging Face checkpoint to 4 bits) | It wrote MLX files. Quantized GGUFs are downloaded |
 | `consumer -prefill fp16` and `-kv fp16` | Options of the dropped engine. ggml keeps the KV cache as it does |
 | Built-in web search (`web_search_options`, `-search-key`, `-tool-rounds`) and the capture of the model's tool calls | You chose to leave it out. `tools` in a request is a 400, a `tool` message is refused, and `/health` has no `features` |
-| `deploy.sh`, `package.sh`, `vast.sh` | You chose to leave the ops scripts out. `build.sh` and `run.sh` remain, and the README's Build section has the Linux recipe |
 | The bridge driving every hop (`Consumer.Forward`) and sampling | Replaced by the ring: consumers hand frames to each other and the head samples. `sample_ns` and `round` are gone from the trace |
 | The bridge's `-ping` loop | Every connection now carries heartbeats both ways (5 s idle, dead after 20 s of silence) |
 | `bridge -batch` | Renamed `-pass` (prompt tokens per pass) |
@@ -86,6 +85,8 @@ The smaller shortcuts are marked `ponytail:` in the code, each with its ceiling 
 | Qwen3.8-Flash-Next (`qwen4exp`) end to end | The engine's tests pass on the tiny `qwen4exp` models in three layouts. The 120 GB model itself was not run in this implementation |
 | CUDA beyond one Tesla V100 | One card, one host. No other GPU, no multi-GPU host (`GPUS=n` in `run.sh` is untested here) |
 | The last change to `TestHostRouting` | It now holds one copy of the model at a time, so it fits a 32 GB Mac. That arrangement ran on Metal; on the V100 the same checks ran in their earlier arrangement |
+| `vast.sh` on vast.ai | Nothing was rented. What it runs on an instance ran in a container without a GPU, with ggml built without CUDA: the build, the pull through a bridge, the consumer's request. The CUDA build, the check that the consumer is on the GPU, and the calls of vast's API (as in splitnet) did not run |
+| `deploy.sh` on a real server | It ran against a systemd host in a container: a first install, an update under running consumers, a taken port. `package.sh`'s images ran its recipe on Docker Desktop for macOS, arm64 only |
 | Long runs | Nothing ran for hours: NAT mappings kept alive by the 20 s announcements, reconnects after long outages, memory over time |
 | A security review | None. The mesh tests cover tampered, forged and replayed datagrams; nobody attacked it |
 

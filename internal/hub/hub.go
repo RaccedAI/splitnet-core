@@ -28,8 +28,9 @@ const (
 // Pull downloads every file of the public Hugging Face repo (owner/name) from the Hub at the base URL hub, such as
 // https://huggingface.co, into out, and writes its progress to progress (nil: none). Each file is checked against the
 // size and hash the Hub lists for it (sha256 for LFS files, the git blob sha1 for the rest); a rerun resumes a cut-off
-// download and skips the files already in place.
-func Pull(ctx context.Context, hub, repo, out string, progress io.Writer) error {
+// download and skips the files already in place. With only, it downloads just the files those names or patterns match:
+// one quantization of a GGUF repo, or the config and tokenizer files of a repo of unquantized weights.
+func Pull(ctx context.Context, hub, repo, out string, progress io.Writer, only ...string) error {
 	if progress == nil {
 		progress = io.Discard
 	}
@@ -37,10 +38,45 @@ func Pull(ctx context.Context, hub, repo, out string, progress io.Writer) error 
 	defer client.CloseIdleConnections() // the transport is this call's own
 	src := &hubSource{base: hub, repo: repo, client: client}
 	files, err := src.list(ctx)
+	if err == nil {
+		files, err = pick(files, only)
+	}
 	if err != nil {
 		return err
 	}
 	return fetchAll(ctx, src, repo, files, out, progress)
+}
+
+// pick returns the files a pattern matches, or all of them when there are no patterns. A pattern is matched against
+// the file's whole path as path.Match does, so a * stays within a directory. One that matches nothing is an error and
+// names the files there are: a mistyped name would otherwise pull nothing.
+func pick(files []file, patterns []string) ([]file, error) {
+	if len(patterns) == 0 {
+		return files, nil
+	}
+	var picked []file
+	var names []string
+	hit := make([]bool, len(patterns))
+	for _, f := range files {
+		names = append(names, f.name)
+		keep := false
+		for i, p := range patterns {
+			ok, err := path.Match(p, f.name)
+			if err != nil {
+				return nil, fmt.Errorf("file pattern %q: %w", p, err)
+			}
+			hit[i], keep = hit[i] || ok, keep || ok
+		}
+		if keep {
+			picked = append(picked, f)
+		}
+	}
+	for i, p := range patterns {
+		if !hit[i] {
+			return nil, fmt.Errorf("no file matches %q; the repo has: %s", p, Plain(strings.Join(names, ", ")))
+		}
+	}
+	return picked, nil
 }
 
 // newClient is an http.Client that gives up on a host that does not connect or answer. It has no limit on the whole

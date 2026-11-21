@@ -15,7 +15,7 @@ const huggingFace = "https://huggingface.co"
 // run does what cfg asks for. The listing goes to stdout, the progress of a download to stderr.
 func run(ctx context.Context, cfg config, stdout, stderr io.Writer) error {
 	if cfg.Bridge == "" {
-		return hub.Pull(ctx, huggingFace, cfg.Repo, cfg.Out, stderr)
+		return hub.Pull(ctx, huggingFace, cfg.Repo, cfg.Out, stderr, cfg.Files...)
 	}
 	key, err := auth.LoadKey(cfg.Key)
 	if err != nil {

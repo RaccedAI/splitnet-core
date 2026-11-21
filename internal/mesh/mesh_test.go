@@ -42,6 +42,7 @@ type end struct {
 	ann  *wire.Announce
 	mu   sync.Mutex
 	got  [][]byte
+	from []string // the peer each message came from
 }
 
 func (e *end) received() [][]byte {
@@ -66,9 +67,9 @@ func timing(t *testing.T, v *time.Duration, d time.Duration) {
 func newEnd(t *testing.T, name, kind string, stun netip.AddrPort, net network) *end {
 	t.Helper()
 	e := &end{name: name}
-	n, err := listen("127.0.0.1:0", func(_ string, msg []byte) {
+	n, err := listen("127.0.0.1:0", func(peer string, msg []byte) {
 		e.mu.Lock()
-		e.got = append(e.got, msg)
+		e.got, e.from = append(e.got, msg), append(e.from, peer)
 		e.mu.Unlock()
 	}, net)
 	if err != nil {
@@ -544,8 +545,55 @@ func TestLinkRefused(t *testing.T) {
 	if err := a.Link(&wire.Link{Peer: "b", Pub: b.ann.Pub, Addrs: []string{b.ann.Addr}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Link(&wire.Link{Peer: "c", Pub: b.ann.Pub, Addrs: []string{b.ann.Addr}}); err == nil {
-		t.Error("two peers with one key were taken")
+}
+
+// A consumer that joined its bridge again comes back under a new name with the key it had. The link to it is made
+// anew under that name, whether its own end kept the link (only it joined again) or made it anew as well (both did),
+// and whichever end is the passive one.
+func TestRejoin(t *testing.T) {
+	timing(t, &aliveEvery, 50*time.Millisecond) // what a passive end that made the link anew hears of one that kept it
+	for _, kinds := range [][2]string{{wire.NATStun, wire.NATStun}, {wire.NATMapped, wire.NATStun}, {wire.NATStun, wire.NATDirect}} {
+		t.Run(kinds[0]+"-"+kinds[1], func(t *testing.T) {
+			stun := stunServer(t)
+			a, b := newEnd(t, "a", kinds[0], stun, nil), newEnd(t, "b", kinds[1], stun, nil)
+			connect(t, a, b)
+			ctx := context.Background()
+			la, lb, _ := Negotiate(a.ann, b.ann)
+			both := func(an, bn string, id uint32) { // a message each way, between a's name for b and b's for a
+				t.Helper()
+				waitFor(t, "the link under "+an+" and "+bn, func() bool { return a.Up(bn) && b.Up(an) })
+				if err := a.Send(ctx, bn, message(id, 3000)); err != nil {
+					t.Fatalf("a to %s: %v", bn, err)
+				}
+				if err := b.Send(ctx, an, message(id+1, 3000)); err != nil {
+					t.Fatalf("b to %s: %v", an, err)
+				}
+			}
+			both("a", "b", 0)
+			la.Peer = "b2" // only b joined again
+			if err := a.Link(la); err != nil {
+				t.Fatalf("the name b2 for b's key: %v", err)
+			}
+			if a.Up("b") {
+				t.Error("the link to the name b had is still there")
+			}
+			both("a", "b2", 2)
+			la.Peer, lb.Peer = "b3", "a3" // their bridge started again: both did
+			if err := a.Link(la); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Link(lb); err != nil {
+				t.Fatal(err)
+			}
+			both("a3", "b3", 4)
+			for e, want := range map[*end][]string{a: {"b", "b2", "b3"}, b: {"a", "a", "a3"}} {
+				e.mu.Lock()
+				if !slices.Equal(e.from, want) {
+					t.Errorf("%s got its messages from %v, want %v", e.name, e.from, want)
+				}
+				e.mu.Unlock()
+			}
+		})
 	}
 }
 

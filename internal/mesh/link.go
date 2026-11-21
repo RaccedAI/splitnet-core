@@ -83,7 +83,9 @@ func (m *inMsg) ask(seq uint32) []byte {
 }
 
 // Link makes, or keeps, a link to the consumer l.Peer. Asking again for a link that exists changes nothing but its
-// addresses, and tries one that failed again when its last try is old enough; another key replaces the link.
+// addresses, and tries one that failed again when its last try is old enough; another key replaces the link. So does
+// another name for a key: a consumer that joined its bridge again has a new id and the key it had, and the link to
+// the id it had is of no more use.
 func (n *Node) Link(l *wire.Link) error {
 	if len(l.Addrs) == 0 || len(l.Addrs) > 4 {
 		return fmt.Errorf("mesh: a link with %d addresses", len(l.Addrs))
@@ -113,8 +115,8 @@ func (n *Node) Link(l *wire.Link) error {
 	if err != nil {
 		return err
 	}
-	if n.byTag[k.tagIn] != nil {
-		return fmt.Errorf("mesh: %s has the key of another peer", l.Peer)
+	if old := n.byTag[k.tagIn]; old != nil {
+		n.unlink(old)
 	}
 	nl := &link{keys: k, peer: l.Peer, pub: bytes.Clone(l.Pub), addrs: addrs, passive: l.Passive, t0: now, held: now,
 		sending: map[uint32]*outMsg{}, taking: map[uint32]*inMsg{}}

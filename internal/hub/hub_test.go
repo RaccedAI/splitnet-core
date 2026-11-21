@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -168,6 +169,26 @@ func TestPull(t *testing.T) {
 	}
 	if err := Pull(ctx, h.URL, "o/missing", out, nil); err == nil || !strings.Contains(err.Error(), "no such public model repo") {
 		t.Fatalf("a missing repo: %v", err)
+	}
+}
+
+// With file patterns Pull fetches only what they match; one that matches nothing is refused with the repo's files.
+func TestPullSome(t *testing.T) {
+	h := newFakeHub(t)
+	ctx := context.Background()
+	out := t.TempDir()
+	var progress bytes.Buffer
+	if err := Pull(ctx, h.URL, "o/r", out, &progress, "sub/*.json", "sub/config.json"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(progress.String(), "o/r: 2 files") || len(h.takeRanges()) != 0 {
+		t.Fatalf("progress %q, want the two files of sub/ and no request for the weights", progress.String())
+	}
+	if err := Pull(ctx, h.URL, "o/r", out, nil, "*.gguf"); err == nil || !strings.Contains(err.Error(), "model.safetensors") {
+		t.Fatalf("a pattern that matches nothing: %v, want an error naming the repo's files", err)
+	}
+	if err := Pull(ctx, h.URL, "o/r", out, nil, "["); !errors.Is(err, path.ErrBadPattern) {
+		t.Fatalf("a malformed pattern: %v, want path.ErrBadPattern", err)
 	}
 }
 

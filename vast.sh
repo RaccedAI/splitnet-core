@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Rents a scenario of the compute estimate on vast.ai and runs a consumer of this checkout on every instance:
+#   ./vast.sh run <model id> [A|B]   A: 8 instances, B (default): 4; each has one 32 GB GPU and a 100 GB disk
+#   ./vast.sh cleanup                destroys EVERY instance on the vast.ai account, whoever started it, without asking
+# The model is one the bridge hosts or seeds (go run ./cmd/pull -bridge $BRIDGE -list shows the ids): instance i pulls chunk
+# i mod N + 1 of its N chunks through the bridge and hosts it, so 3 chunks go 1,2,3,1 on 4 instances, 1,2,3,1,2,3,1,2 on 8.
+# GPUs: the Tesla V100S on offer first, then Tesla V100 32GB (the same Volta chip) for the rest, cheapest first.
+# Each instance builds ggml v0.29.0 for its GPU with the image's CUDA 12.4 (CUDA 13 dropped Volta), which takes some
+# minutes, and then bin/consumer and bin/pull from this checkout's go.mod, cmd/ and internal/ (uncommitted changes
+# included) with the local Go version. Its key is new, so the bridge sees it twice: first a pull request for its chunk,
+# which you approve in a server's UI (it waits up to 30 min), then a consumer request, which run leaves pending.
+# Requests are printed as they come; logs in logs/vast/<instance id>.log.
+# Instances stay up when a step fails, to debug over ssh (the summary shows the command); cleanup drops them.
+# Env: BRIDGE (default bridge-ai.racccoin.org:7100), VAST_API_KEY (default: the file `vastai set api-key` writes),
+# SSH_KEY (default ~/.ssh/id_ed25519, else ~/.ssh/id_rsa; its .pub is attached to each instance). Needs Go and jq.
+set -euo pipefail
+cd "$(dirname "$0")"
+BRIDGE=${BRIDGE:-bridge-ai.racccoin.org:7100}
+# nvidia/cuda:12.4.1-cudnn-devel plus build-essential and curl, vast's own base image; it needs driver CUDA >= 12.4
+IMAGE=vastai/base-image:cuda-12.4.1-auto
+die() { echo "$*" >&2; exit 1; }
+
+# vast METHOD PATH [curl args]: one call of the REST API (docs.vast.ai/api-reference); --retry covers its 429s
+vast() { curl -fsS --retry 5 -X "$1" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' "https://console.vast.ai/api$2" "${@:3}"; }
+
+cleanup() {
+  local q page token= rows= id label gpu rc=0
+  q="select_filters=%7B%7D&order_by=$(jq -rn '[{col: "id", dir: "asc"}] | tojson | @uri')&limit=25"
+  while :; do # pages of 25, read the way vastai show instances does
+    page=$(vast GET "/v1/instances/?$q${token:+&after_token=$(jq -rn --arg t "$token" '$t | @uri')}")
+    rows+=$(jq -r '.instances[]? | [.id, .label // "-", .gpu_name // "-"] | @tsv' <<< "$page")$'\n'
+    token=$(jq -r '.next_token // empty' <<< "$page")
+    [ -n "$token" ] || break
+  done
+  [ -n "${rows//[[:space:]]/}" ] || { echo "no instances on the account"; return; }
+  while IFS=$'\t' read -r id label gpu; do
+    [ -n "$id" ] || continue
+    if vast DELETE "/v0/instances/$id/" | jq -e .success > /dev/null; then
+      echo "destroyed $id ($label, $gpu)"
+    else
+      echo "could not destroy $id ($label, $gpu)" >&2
+      rc=1
+    fi
+  done <<< "$rows"
+  return $rc
+}
+
+# deploy ID CHUNK HOST PORT: ships the source, builds it on the instance (ggml first), pulls the chunk and starts its consumer
+deploy() {
+  local s h=root@$3 t=0
+  s=(ssh "${SSH_OPTS[@]}" -p "$4")
+  until "${s[@]}" "$h" true; do
+    t=$((t + 1))
+    [ "$t" -lt 18 ] || { echo "ssh -p $4 $h never answered"; return 1; }
+    sleep 10
+  done
+  COPYFILE_DISABLE=1 tar --no-xattrs -czf - go.mod cmd internal | "${s[@]}" "$h" 'rm -rf splitmeshai && mkdir splitmeshai && tar -xzf - -C splitmeshai'
+  "${s[@]}" "$h" "$(printf 'GOV=%q MODEL=%q CHUNK=%q BRIDGE=%q' "$GOV" "$MODEL" "$2" "$BRIDGE") bash -s" << 'EOF'
+set -euo pipefail
+cd splitmeshai
+export PATH=/usr/local/go/bin:/usr/local/cuda/bin:$PATH # nvcc is not on the PATH of an ssh command
+[ -x /usr/local/go/bin/go ] || curl -fsSL "https://go.dev/dl/$GOV.linux-amd64.tar.gz" | tar -C /usr/local -xz
+if ! pkg-config --exists ggml 2> /dev/null; then # the README's Linux recipe; 70 is Volta, the only chip rented here
+  { command -v cmake && command -v pkg-config; } > /dev/null ||
+    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -yqq cmake pkg-config; }
+  curl -fsSL https://github.com/ggml-org/ggml/archive/refs/tags/v0.29.0.tar.gz | tar -xz
+  cmake -S ggml-0.29.0 -B ggml-0.29.0/build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
+  cmake --build ggml-0.29.0/build -j "$(nproc)"
+  cmake --install ggml-0.29.0/build # into /usr/local
+  ldconfig
+fi
+go build -tags ggml -o bin/ ./cmd/consumer ./cmd/pull
+bin/pull -bridge "$BRIDGE" -model "$MODEL" -chunk "$CHUNK" -wait 30m
+setsid nohup bin/consumer -model "models/$MODEL-chunk$CHUNK" -bridge "$BRIDGE" > consumer.log 2>&1 < /dev/null &
+for _ in $(seq 300); do # it loads its layers onto the GPU before it dials
+  grep -qsE 'awaiting approval|joined the bridge|key refused' consumer.log && break
+  kill -0 $! 2> /dev/null || break
+  sleep 1
+done
+# ggml runs the chunk on the CPU when it cannot use the GPU, which is no use here
+if grep -q 'ggml: CUDA' consumer.log && l=$(grep -E 'awaiting approval|joined the bridge' consumer.log); then
+  echo "consumer up: $(tail -n 1 <<< "$l")"
+else
+  tail -n 30 consumer.log
+  exit 1
+fi
+EOF
+}
+
+run() {
+  MODEL=${1:-}
+  local scen=${2:-B} n list block nchunks q offers have i=0 offer gpu price chunk body id x info st host port
+  local ids= insts= bad=0
+  [[ $MODEL =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || die "usage: ./vast.sh run <model id> [A|B]   (ids: go run ./cmd/pull -bridge $BRIDGE -list)"
+  case $scen in A) n=8 ;; B) n=4 ;; *) die "scenario is A (8 instances) or B (4), not $scen" ;; esac
+  local sk=${SSH_KEY:-}
+  [ -n "$sk" ] || for sk in ~/.ssh/id_ed25519 ~/.ssh/id_rsa; do [ ! -f "$sk" ] || break; done
+  [ -f "$sk.pub" ] || die "no ssh key pair: set SSH_KEY to a private key with its .pub next to it"
+
+  echo "chunks of $MODEL on $BRIDGE (if this machine's key is new there, approve its pull request):"
+  list=$(go run ./cmd/pull -bridge "$BRIDGE" -list)
+  block=$(awk -v m="$MODEL: " '/^[^ ]/ {on = index($0, m) == 1} on' <<< "$list")
+  [ -n "$block" ] || die "$list"$'\n'"the bridge hosts no model $MODEL"
+  echo "$block"
+  nchunks=$(grep -c '^  chunk ' <<< "$block" || true)
+  [ "$nchunks" -ge 1 ] && [ "$nchunks" -le "$n" ] || die "$MODEL has $nchunks chunks; scenario $scen has $n instances"
+
+  # every V100S is unverified, so those stay in; deverified hosts, which failed vast's checks, do not
+  q='{"gpu_name": {"in": ["Tesla V100S", "Tesla V100"]}, "gpu_ram": {"gte": 32000}, "num_gpus": {"eq": 1},
+      "disk_space": {"gte": 100}, "cuda_max_good": {"gte": 12.4}, "cpu_arch": {"eq": "amd64"}, "rentable": {"eq": true},
+      "rented": {"eq": false}, "type": "on-demand", "allocated_storage": 100, "limit": 200}'
+  offers=$(vast POST /v0/bundles/ -d "$q" | jq -r '.offers | map(select(.verification != "deverified"))
+    | sort_by(.gpu_name != "Tesla V100S", .dph_total) | .[] | [.id, .gpu_name, (.dph_total * 1000 | round / 1000)] | @tsv')
+  have=$(grep -c . <<< "$offers" || true)
+  [ "$have" -ge "$n" ] || die "vast.ai has $have fitting V100S / V100 32GB offers; scenario $scen needs $n"
+
+  rm -rf logs/vast && mkdir -p logs/vast
+  while [ "$i" -lt "$n" ] && IFS=$'\t' read -r offer gpu price; do
+    chunk=$((i % nchunks + 1))
+    body=$(jq -cn --arg image "$IMAGE" --arg label "splitmesh-$MODEL-chunk$chunk" \
+      '{client_id: "me", image: $image, disk: 100, runtype: "ssh_proxy", label: $label, cancel_unavail: true}')
+    id=$(vast PUT "/v0/asks/$offer/" -d "$body" | jq -r '.new_contract // empty' || true)
+    [ -n "$id" ] || { echo "offer $offer is gone, trying the next one"; continue; }
+    ids="$ids $id:$chunk"
+    # the account's keys reach only instances created after them, and on a shared account they may not be yours
+    vast POST "/v0/instances/$id/ssh/" -d "$(jq -cn --arg k "$(cat "$sk.pub")" '{ssh_key: $k}')" > /dev/null || break
+    echo "rented $id: $gpu at \$$price/h for chunk $chunk"
+    i=$((i + 1))
+  done <<< "$offers"
+  if [ "$i" -lt "$n" ]; then
+    for x in $ids; do vast DELETE "/v0/instances/${x%:*}/" > /dev/null || true; done
+    die "got $i of $n instances ready (offers ran out, or see the error above), so destroyed what this run rented"
+  fi
+
+  echo "waiting for them to start (a first pull of the image takes minutes; if this stops here, ./vast.sh cleanup)"
+  SECONDS=0
+  for x in $ids; do
+    id=${x%:*} st=
+    until info=$(vast GET "/v0/instances/$id/" | jq -c .instances) && st=$(jq -r '.actual_status // ""' <<< "$info") && [ "$st" = running ]; do
+      case $st in exited | unknown | offline) die "instance $id is $st: $(jq -r '.status_msg // ""' <<< "$info")" ;; esac
+      [ "$SECONDS" -lt 1800 ] || die "instance $id is still ${st:-starting} after 30 min"
+      sleep 10
+    done
+    insts+="$id ${x#*:} $(jq -r '"\(.ssh_host) \(.ssh_port) \(.gpu_name)"' <<< "$info")"$'\n'
+  done
+
+  GOV=$(go env GOVERSION)
+  SSH_OPTS=(-i "$sk" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=logs/vast/known_hosts
+    -o ConnectTimeout=10 -o ServerAliveInterval=15 -o LogLevel=ERROR)
+  echo "deploying: each instance builds (ggml takes minutes), asks the bridge as pull for its chunk (approve it), downloads"
+  echo "it and starts a consumer, whose own request then stays pending. Requests:"
+  while read -r id chunk host port gpu; do
+    [ -n "$id" ] || continue
+    deploy "$id" "$chunk" "$host" "$port" < /dev/null 2>&1 | tee "logs/vast/$id.log" |
+      grep --line-buffered 'awaiting approval' | while IFS= read -r l; do echo "  $id chunk $chunk: ${l##*: }"; done &
+  done <<< "$insts"
+  wait
+
+  echo
+  while read -r id chunk host port gpu; do
+    [ -n "$id" ] || continue
+    st=$(grep '^consumer up: ' "logs/vast/$id.log" | tail -n 1 || true)
+    case $st in
+      *'awaiting approval'*) st="consumer request pending: ${st##*: }" ;;
+      ?*) st="consumer connected" ;;
+      *) st="FAILED: $(tail -n 1 "logs/vast/$id.log") (logs/vast/$id.log)" bad=1 ;;
+    esac
+    echo "$id  $gpu  chunk $chunk  ssh -p $port root@$host  $st"
+  done <<< "$insts"
+  [ "$bad" = 0 ]
+}
+
+cmd=${1:-}
+[ $# -eq 0 ] || shift
+case $cmd in run | cleanup) ;; *) die "usage: ./vast.sh run <model id> [A|B]   or   ./vast.sh cleanup" ;; esac
+command -v jq > /dev/null || die "needs jq (brew install jq)"
+KEY=${VAST_API_KEY:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/vastai/vast_api_key" 2> /dev/null || true)}
+[ -n "$KEY" ] || die "no vast.ai API key: set VAST_API_KEY, or save it once with: vastai set api-key <key>"
+$cmd "$@"

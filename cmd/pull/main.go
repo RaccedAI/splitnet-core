@@ -1,6 +1,7 @@
-// pull downloads a model into a local dir: a public Hugging Face repo ("pull owner/repo"), or one chunk of a model
-// from a consumer that serves it, through a bridge ("pull -bridge host:port -model ID -chunk N"). Every file is checked
-// against the size and hash its source lists, and a rerun resumes a cut-off download and skips the files in place.
+// pull downloads a model into a local dir: a public Hugging Face repo or some files of one ("pull owner/repo
+// [file...]"), or one chunk of a model from a consumer that serves it, through a bridge ("pull -bridge host:port
+// -model ID -chunk N"). Every file is checked against the size and hash its source lists, and a rerun resumes a
+// cut-off download and skips the files in place.
 package main
 
 import (
@@ -23,19 +24,22 @@ import (
 	"splitmeshai/internal/hub"
 )
 
-const usage = `usage: pull [-out dir] owner/repo
+const usage = `usage: pull [-out dir] owner/repo [file...]
        pull -bridge host:port -list
        pull -bridge host:port -model ID -chunk N [-out dir]
 
-owner/repo is a public Hugging Face repo, e.g. Qwen/Qwen3.5-0.8B (the side files of a GGUF). With -bridge, -list shows the
-models the bridge hosts with their chunk numbers; -model and -chunk download that chunk (counted from 1, in layer
-order) from a consumer that serves it, through the bridge.
+owner/repo is a public Hugging Face repo. Without files it is downloaded whole; with them, only the files of those
+names or patterns ('*Q4_K_M*.gguf'), since a GGUF repo holds every quantization. A model dir takes two pulls into one
+-out: the .gguf, and the config.json, tokenizer.json, tokenizer_config.json and chat_template.jinja of the repo it
+was made from. With -bridge, -list shows the models the bridge hosts with their chunk numbers; -model and -chunk
+download that chunk (counted from 1, in layer order) from a consumer that serves it, through the bridge.
 
 `
 
 // config is what the command line asks for: Repo for a Hugging Face pull, Bridge for the other two forms.
 type config struct {
 	Repo   string        // owner/repo on Hugging Face
+	Files  []string      // names or patterns of its files to pull; none: all of them
 	Bridge string        // host:port of a bridge
 	List   bool          // list what the bridge hosts instead of pulling
 	Model  string        // id of the model whose chunk to pull
@@ -89,21 +93,21 @@ func parse(args []string, errOut io.Writer) (config, error) {
 	return cfg, nil
 }
 
-// resolve checks the flags and the remaining arguments against each other, takes the repo from them and fills in the
-// default output dir.
+// resolve checks the flags and the remaining arguments against each other, takes the repo and the files to pull from
+// them and fills in the default output dir.
 func (c *config) resolve(args []string) error {
 	if c.Bridge == "" {
 		if c.List || c.Model != "" || c.Chunk != 0 {
 			return errors.New("-list, -model and -chunk need -bridge")
 		}
-		if len(args) != 1 {
-			return errors.New("want exactly one owner/repo")
+		if len(args) == 0 {
+			return errors.New("want owner/repo")
 		}
 		owner, name, ok := strings.Cut(args[0], "/")
 		if !ok || !pathElem(owner) || !pathElem(name) || strings.Contains(name, "/") {
 			return fmt.Errorf("%q is not owner/repo", args[0])
 		}
-		c.Repo = args[0]
+		c.Repo, c.Files = args[0], append([]string(nil), args[1:]...) // nil when there are none
 		if c.Out == "" {
 			c.Out = filepath.Join("models", name)
 		}

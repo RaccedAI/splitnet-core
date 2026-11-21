@@ -22,16 +22,17 @@ What was left out of this implementation, what is planned and what has not been 
 
 ```sh
 brew install ggml go node          # macOS; Linux: see Build
-mkdir -p models/Qwen3.5-0.8B-Q4_K_M && cd models/Qwen3.5-0.8B-Q4_K_M
-curl -LO https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
-for f in config.json tokenizer.json tokenizer_config.json chat_template.jinja; do
-  curl -LO https://huggingface.co/Qwen/Qwen3.5-0.8B/resolve/main/$f
-done
-cd ../.. && ./run.sh models/Qwen3.5-0.8B-Q4_K_M 3
+./build.sh
+M=models/Qwen3.5-0.8B-Q4_K_M
+bin/pull -out $M bartowski/Qwen_Qwen3.5-0.8B-GGUF Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
+bin/pull -out $M Qwen/Qwen3.5-0.8B config.json tokenizer.json tokenizer_config.json chat_template.jinja
+./run.sh $M 3
 ```
 
 A model dir is one `.gguf` file (or the shards of a split one) next to the config, tokenizer and chat template files
-of the model's original repository, which the server reads.
+of the model's original repository, which the server reads. `pull owner/repo [file...]` downloads a public Hugging
+Face repo, or only the files of those names or patterns (`'*Q4_K_M*.gguf'`), since a GGUF repo holds every
+quantization. It checks each file against the size and hash the Hub lists, and a rerun resumes a cut-off download.
 
 `run.sh` builds everything and starts a bridge, three consumers that share this machine's GPU, and the server with
 the web UI on <http://localhost:8080/>. `FED=1 ./run.sh ...` starts two bridges that peer, with every second consumer
@@ -166,6 +167,16 @@ bin/pull -bridge bridgehost:7100 -model Qwen3.5-0.8B-Q4_K_M -chunk 2
 A consumer serves its chunk's files to pull clients through the bridge (`-serve-files`, on by default), and one
 started with `-seed-only` does only that: no weights loaded, no GPU, no sessions. Every file is checked against the
 hash its source lists, and a cut-off download resumes.
+
+### On other machines
+
+| Script | What it does |
+|---|---|
+| `./deploy.sh [user@host]` | Installs the bridge on a Linux host as the systemd service `splitmesh-bridge` on port 7100 (TCP, and UDP for STUN). Rerun to update: its key and the keys it admits stay |
+| `./package.sh` | Puts `consumer` (built for this host) and `split` and `pull` (macOS and Linux) in `dist/`, and builds Docker images of the bridge and of the server with the web UI |
+| `./vast.sh run <model> [A\|B]` | Rents 8 or 4 V100 instances on vast.ai. Each builds ggml and the consumer, pulls its chunk through the bridge and hosts it. `./vast.sh cleanup` destroys every instance on the account |
+
+Each file's header says how to use it.
 
 ## Reference
 

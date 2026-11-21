@@ -33,6 +33,8 @@ func TestParse(t *testing.T) {
 		{"hugging face", []string{"mlx-community/Qwen3.5-0.8B-MLX-4bit"},
 			withDefaults(config{Repo: "mlx-community/Qwen3.5-0.8B-MLX-4bit", Out: "models/Qwen3.5-0.8B-MLX-4bit"}), ""},
 		{"hugging face, own dir", []string{"-out", "x", "o/r"}, withDefaults(config{Repo: "o/r", Out: "x"}), ""},
+		{"hugging face, some files", []string{"-out", "x", "o/r", "*Q4_K_M*.gguf", "config.json"},
+			withDefaults(config{Repo: "o/r", Files: []string{"*Q4_K_M*.gguf", "config.json"}, Out: "x"}), ""},
 		{"chunk", []string{"-bridge", "host:7100", "-model", "Qwen3.5-0.8B-MLX-4bit", "-chunk", "2"},
 			withDefaults(config{Bridge: "host:7100", Model: "Qwen3.5-0.8B-MLX-4bit", Chunk: 2, Out: "models/Qwen3.5-0.8B-MLX-4bit-chunk2"}), ""},
 		{"chunk, own dir, key and wait", []string{"-bridge", "[::1]:7100", "-model", "m", "-chunk", "1", "-out", "d", "-key", "k", "-wait", "30s"},
@@ -42,8 +44,7 @@ func TestParse(t *testing.T) {
 		{"list", []string{"-bridge", "host:7100", "-list"}, withDefaults(config{Bridge: "host:7100", List: true}), ""},
 		{"list on this host", []string{"-bridge", ":7100", "-list"}, withDefaults(config{Bridge: ":7100", List: true}), ""},
 
-		{"nothing", nil, config{}, "exactly one owner/repo"},
-		{"two repos", []string{"a/b", "c/d"}, config{}, "exactly one owner/repo"},
+		{"nothing", nil, config{}, "want owner/repo"},
 		{"no owner", []string{"repo"}, config{}, "not owner/repo"},
 		{"too deep", []string{"a/b/c"}, config{}, "not owner/repo"},
 		{"empty name", []string{"a/"}, config{}, "not owner/repo"},
