@@ -1,0 +1,203 @@
+package consumer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"slices"
+	"time"
+
+	"splitmeshai/internal/sample"
+	"splitmeshai/internal/wire"
+)
+
+// stage is this consumer's part in one session: it takes the frames its predecessor sends, runs each through the
+// chunk and hands the result to its successor. The first stage takes token ids instead, from the home bridge (the
+// prompt) and from the head (each sampled token), and cuts what it is fed into passes; the head samples, and closes
+// the ring by sending the first stage the token, or "next" after a pass that is not the prompt's last. One frame is
+// under way per session at any time, so a stage is a loop in a goroutine of its own, around the worker all sessions
+// share.
+type stage struct {
+	c      *Consumer
+	conn   *wire.Conn // the bridge connection the session came over
+	a      wire.Assign
+	ctx    context.Context
+	cancel context.CancelFunc
+	inbox  chan inFrame
+	done   chan struct{}
+
+	pos     int           // positions the chunk has run
+	pending []int32       // first stage: tokens fed and not run yet
+	step    int           // head: the next token's step
+	hops    []wire.HopRec // head: the records of the passes since the last token
+	ended   bool          // head: the generation is over, and what still comes is late
+}
+
+// inFrame is a frame with when and how it came in.
+type inFrame struct {
+	f      wire.Frame
+	recv   int64
+	direct bool
+}
+
+// inboxLen is how many frames may wait for a stage: one is under way per session, its copy when it came both ways,
+// and the same of the frame before while the stage was busy.
+const inboxLen = 8
+
+func newStage(c *Consumer, conn *wire.Conn, a wire.Assign) *stage {
+	st := &stage{c: c, conn: conn, a: a, inbox: make(chan inFrame, inboxLen), done: make(chan struct{})}
+	st.ctx, st.cancel = context.WithCancel(context.Background())
+	if a.Sampling != nil {
+		st.step = a.Sampling.Step0
+	}
+	return st
+}
+
+// run is the stage's loop, until the session ends or fails. It leaves the session's state released.
+func (st *stage) run() {
+	defer close(st.done)
+	defer st.c.do(context.Background(), &job{pass: pass{session: st.a.Session}, free: true}) // after its last pass
+	if s := st.a.Sampling; st.a.Head && s != nil {
+		defer func() { log.Printf("session %x ended after %d tokens sampled here", st.a.Session, st.step-s.Step0) }()
+	}
+	for {
+		select {
+		case in := <-st.inbox:
+			if err := st.take(in); err != nil {
+				if st.ctx.Err() == nil {
+					st.c.fail(st, err)
+				}
+				return
+			}
+		case <-st.ctx.Done():
+			return
+		}
+	}
+}
+
+// take runs one frame through the chunk and hands the result on. A frame behind the stage's position is a copy of one
+// it has had (frames may come both ways) and is dropped; any other frame it did not expect ends the session.
+func (st *stage) take(in inFrame) error {
+	f, a := &in.f, &st.a
+	if st.ended || f.Pos < st.pos+len(st.pending) && f.Kind != wire.KindNext || f.Pos < st.pos {
+		return nil
+	}
+	if f.Pos != st.pos+len(st.pending) && f.Kind != wire.KindNext || f.Kind == wire.KindNext && f.Pos != st.pos {
+		return fmt.Errorf("a frame at position %d, expected %d", f.Pos, st.pos+len(st.pending))
+	}
+	var p pass
+	last := f.Last
+	switch {
+	case a.First && f.Kind == wire.KindTokens && f.T > 0 && len(f.Payload) == 4*f.T:
+		ids := wire.TokensOf(f.Payload)
+		for _, id := range ids {
+			if id < 0 || int(id) >= st.c.cfg.Info.Vocab {
+				return fmt.Errorf("token id %d out of range [0,%d)", id, st.c.cfg.Info.Vocab)
+			}
+		}
+		st.pending = append(st.pending, ids...)
+	case a.First && f.Kind == wire.KindNext && len(st.pending) > 0:
+	case !a.First && f.Kind == wire.KindHidden && f.T > 0 && len(f.Payload) == 4*f.T*st.c.cfg.Info.Hidden:
+		p.x, p.T = wire.FloatsOf(f.Payload), f.T
+	default:
+		return fmt.Errorf("a frame of kind %d with %d rows and %d bytes, which this stage does not take", f.Kind, f.T, len(f.Payload))
+	}
+	if a.First {
+		p.T = min(len(st.pending), a.Pass)
+		p.tokens, last = st.pending[:p.T], p.T == len(st.pending)
+	}
+	if st.pos+p.T > st.c.cfg.MaxPos {
+		return fmt.Errorf("position %d is past the %d this consumer takes", st.pos+p.T, st.c.cfg.MaxPos)
+	}
+	p.session, p.pos = a.Session, st.pos
+	if s := a.Sampling; a.Head && last {
+		p.head, p.topK, p.maxToken = true, sample.Want(s.Temp, s.TopK), s.MaxToken
+	}
+	res := st.c.do(st.ctx, &job{pass: p})
+	switch {
+	case res.err != nil:
+		return res.err
+	case res.req.Err != nil:
+		return res.req.Err
+	}
+	st.pos += p.T
+	in4 := len(f.Payload)
+	if a.First {
+		st.pending, in4 = st.pending[p.T:], 4*p.T
+	}
+	rec := wire.HopRec{Stage: uint8(a.Index), Direct: in.direct, Pos: uint32(p.pos), T: uint32(p.T), In: uint32(in4),
+		Recv: in.recv, Start: res.start.UnixNano()}
+	var hops []wire.HopRec
+	if !a.First {
+		hops = f.Hops // of the stages before this one
+	}
+	if a.Head {
+		return st.close(res.req, append(hops, rec), last)
+	}
+	out := wire.Frame{Kind: wire.KindHidden, Last: last, Session: a.Session, Pos: p.pos, T: p.T, Payload: wire.Floats(res.req.Hidden)}
+	rec.Out, rec.Send = uint32(len(out.Payload)), time.Now().UnixNano()
+	out.Hops = append(hops, rec)
+	return st.send(&out)
+}
+
+// close is the head's end of a pass: it tells the first stage to go on with the prompt, or samples a token, reports
+// it to the home bridge and, unless that token ends the generation, sends it to the first stage.
+func (st *stage) close(r *Request, hops []wire.HopRec, last bool) error {
+	a, s := &st.a, st.a.Sampling
+	rec := &hops[len(hops)-1]
+	if rec.Send = time.Now().UnixNano(); last {
+		rec.Out = 4 // the token
+	}
+	if len(st.hops)+len(hops) <= maxHopsKept { // a prompt of hundreds of passes keeps the first of them
+		st.hops = append(st.hops, hops...)
+	}
+	if !last {
+		st.conn.Send(&wire.Msg{Progress: &wire.Progress{Session: a.Session, Pos: st.pos}})
+		return st.send(&wire.Frame{Kind: wire.KindNext, Session: a.Session, Pos: st.pos})
+	}
+	var cands []sample.Cand
+	if r.Logits != nil {
+		cands = sample.TopK(r.Logits, s.TopK, s.MaxToken)
+	} else {
+		for i, id := range r.TopIDs[:min(len(r.TopIDs), len(r.TopLogits))] {
+			cands = append(cands, sample.Cand{ID: id, Logit: r.TopLogits[i]})
+		}
+	}
+	if len(cands) == 0 {
+		return errors.New("the engine returned no candidates")
+	}
+	tok := &wire.Token{Session: a.Session, Step: st.step, ID: sample.Pick(cands, s.Temp, s.TopP, s.Seed, st.step)}
+	st.step++
+	switch {
+	case slices.Contains(s.Stop, tok.ID):
+		tok.Why = wire.WhyStop
+	case st.step-s.Step0 >= s.MaxNew:
+		tok.Why = wire.WhyLength
+	}
+	tok.Hops, st.hops = st.hops, nil
+	if err := st.conn.SendWait(st.ctx, &wire.Msg{Token: tok}); err != nil {
+		return err
+	}
+	if tok.Why != "" {
+		st.ended = true // the session stays until its bridge ends it
+		return nil
+	}
+	return st.send(&wire.Frame{Kind: wire.KindTokens, Session: a.Session, Pos: st.pos, T: 1, Payload: wire.Tokens([]int32{tok.ID})})
+}
+
+// maxHopsKept bounds the hop records a head keeps between two tokens.
+const maxHopsKept = 4096
+
+// send hands a frame to the stage's successor: to itself when the stage is the whole path.
+func (st *stage) send(f *wire.Frame) error {
+	if st.a.First && st.a.Head {
+		select {
+		case st.inbox <- inFrame{f: *f, recv: time.Now().UnixNano(), direct: true}: // read by this goroutine, once it is back in run
+			return nil
+		default:
+			return errors.New("more frames than a stage holds")
+		}
+	}
+	return st.c.send(st, f)
+}

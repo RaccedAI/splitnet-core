@@ -1,0 +1,160 @@
+package wire
+
+import "time"
+
+// Msg is the one message type of the duplex stream between a consumer and its bridge and between two bridges: an
+// envelope with exactly one of its pointers set. A call sets ID and its answer Re (Conn.Call); the others go one way.
+//
+// To names the node a message is for when that is not the receiver itself: a bridge passes it on to its own consumer,
+// to the peer bridge the node id names, or to the session's home bridge. From is the node a relayed message came from,
+// set by the bridge that took it from its consumer, never by the consumer.
+type Msg struct {
+	ID, Re   uint64
+	Err      string // of a call that failed; without Re: why the sender hangs up
+	From, To string
+	Ping     bool // nothing else: the heartbeat of a quiet connection
+
+	Hello    *Hello
+	Welcome  *Welcome
+	Announce *Announce
+	Registry *Registry
+	Assign   *Assign
+	Assigned *Assigned
+	End      *End
+	Relay    *Relay
+	Token    *Token
+	Progress *Progress
+	Fail     *Fail
+	Link     *Link
+	Manifest *ManifestCall
+	Files    *Manifest
+	Read     *ReadArgs
+	Data     *ReadReply
+}
+
+// Hello opens a connection, as a call: a consumer says what it hosts, a bridge that it peers. The answer is a Welcome,
+// or an error that says why the bridge will not have it.
+type Hello struct {
+	Proto int
+	Info  *Info // a consumer's chunk; nil from a bridge
+}
+
+// Welcome answers a Hello. Node is the consumer's node id; to a bridge it is the answering bridge's fingerprint.
+type Welcome struct {
+	Node string
+}
+
+// How a consumer's peers can reach its UDP socket.
+const (
+	NATDirect = "direct" // its bridge sees the address it sends from
+	NATMapped = "mapped" // behind a NAT that granted a port mapping (NAT-PMP)
+	NATStun   = "stun"   // behind a NAT: both sides send at once to the address its bridge saw (a hole punch)
+)
+
+// Announce is how a consumer's UDP socket can be reached: the address its bridge saw (or its NAT mapped), its own
+// local address, which of the three it is, and the X25519 public key its links are sealed with. A consumer without
+// UDP announces nothing and is only ever relayed to.
+type Announce struct {
+	Addr, Local string
+	Kind        string
+	Pub         []byte
+}
+
+// Node is one consumer as its bridge tells a peer bridge about it.
+type Node struct {
+	Info     Info // ID is the node id
+	Sessions int
+	Joined   time.Time
+	Announce *Announce
+}
+
+// Registry is every consumer attached to the sending bridge, and nothing it heard from others. It replaces what the
+// receiver knew of that bridge.
+type Registry struct {
+	Nodes []Node
+}
+
+// Assign makes a consumer a stage of a session: it takes frames from Pred, runs its layers and hands the result to
+// Succ. First cuts the tokens it is fed into passes of at most Pass; Head samples (Sampling) and closes the ring by
+// sending each token, and "next" after a pass that is not the prompt's last, to its Succ, the first stage. Index is
+// the stage's place on the path. The consumer answers with Assigned.
+type Assign struct {
+	Session     uint64
+	Home        string // the bridge that runs the session, as the forwarding bridge fills it in
+	Index       int
+	Pred, Succ  string
+	First, Head bool
+	Pass        int
+	Sampling    *Sampling
+}
+
+// Assigned answers an Assign, from the stage in From: Err "" says the stage is ready, Busy that it is at its session
+// limit.
+type Assigned struct {
+	Session uint64
+	Busy    bool
+	Err     string
+}
+
+// End ends a session on a stage, which frees its state.
+type End struct {
+	Session uint64
+	Why     string
+}
+
+// Relay carries a frame for the stage To through the bridges, when the two stages have no direct link or the frame is
+// too large for it. The home bridge feeds a session's tokens to its first stage the same way.
+type Relay struct {
+	Session uint64
+	Frame   []byte
+}
+
+// HopRec is a stage's record of one pass, as frames carry it round the ring: the fields of Hop that only the stage
+// knows.
+type HopRec struct {
+	Stage             uint8
+	Direct            bool
+	Pos, T            uint32
+	In, Out           uint32
+	Recv, Start, Send int64
+}
+
+// Token is the head's report of a sampled token: the session's Step-th, with the records of every pass since the
+// token before. Why is set when it is the last one (WhyStop: this token is a stop id; WhyLength).
+type Token struct {
+	Session uint64
+	Step    int
+	ID      int32
+	Why     string
+	Hops    []HopRec
+}
+
+// Progress is the head's report that a pass of the prompt went through, which tells the home bridge that the session
+// is alive during a long prompt.
+type Progress struct {
+	Session uint64
+	Pos     int
+}
+
+// Fail ends a session from below: a stage could not run it (Node, Err), or a bridge lost the node. Lost says a new
+// session may fare better.
+type Fail struct {
+	Session uint64
+	Node    string
+	Err     string
+	Lost    bool
+}
+
+// Link asks a consumer to keep a direct link to the consumer Peer: at one of Addrs, sealed for the public key Pub.
+// Passive tells it to stay silent until it hears the peer, so that it never sends into a NAT uninvited. The same
+// message again changes nothing.
+type Link struct {
+	Peer    string
+	Addrs   []string
+	Pub     []byte
+	Method  string
+	Passive bool
+}
+
+// ManifestCall asks a consumer for the files it serves; the answer is a Manifest (Msg.Files).
+type ManifestCall struct{}

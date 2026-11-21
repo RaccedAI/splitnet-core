@@ -1,0 +1,91 @@
+// bridge is the meeting point of a network: it admits consumers, servers, pull clients and peer bridges on one TLS
+// port, pins sessions to consumer groups, helps their consumers link up directly (it answers STUN on the UDP port of
+// the same number), relays the frames of those that have no direct link, and relays chunk downloads.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"splitmeshai/internal/auth"
+	"splitmeshai/internal/bridge"
+	"splitmeshai/internal/mesh"
+)
+
+func main() {
+	listen := flag.String("listen", ":7100", "listen address for consumers, servers, pull clients and peer bridges (TCP), and for the "+
+		"consumers' STUN requests (UDP)")
+	keyFile := flag.String("key", auth.KeyFile, "this host's key file, created if missing: the bridge presents it to peers and admits it without listing")
+	authorized := flag.String("authorized-keys", auth.AuthorizedFile, "keys admitted, one per line (read on every connection, appended on approval)")
+	pass := flag.Int("pass", 128, "prompt tokens per pass through the pipeline")
+	maxHandshakes := flag.Int("max-handshakes", 32, "concurrent admissions (and 4 per address)")
+	maxRequests := flag.Int("max-requests", 64, "pending connection requests kept")
+	stall := flag.Duration("stall", 2*time.Minute, "a session without a token or a pass of its prompt for this long counts as lost")
+	sessionIdle := flag.Duration("session-idle", 10*time.Minute, "a session its server stopped asking for is ended after this")
+	printKey := flag.Bool("print-key", false, "print this bridge's key as a line for another bridge's authorized keys file (put roles=bridge "+
+		"before it to let this bridge peer with that one), and exit")
+	var peers []string
+	flag.Func("peer", "host:port of a bridge to peer with (may be given more than once): the two then share their consumers, so that "+
+		"a session of either runs through both. That bridge must admit this one's key as a bridge, and each trusts the consumers "+
+		"the other admits with its users' prompts", func(s string) error {
+		if _, _, err := net.SplitHostPort(s); err != nil {
+			return err
+		}
+		peers = append(peers, s)
+		return nil
+	})
+	flag.Parse()
+	key, err := auth.LoadKey(*keyFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *printKey {
+		fmt.Println(auth.Line(key))
+		return
+	}
+	log.Printf("bridge key %s (from %s, pinned by peers on first contact); admitting it and the keys listed in %s", auth.Public(key), *keyFile, *authorized)
+	b, err := bridge.New(bridge.Config{Key: key, Authorized: auth.NewAuthorized(*authorized), Known: auth.KnownBridges(*keyFile), Pass: *pass,
+		MaxHandshakes: *maxHandshakes, MaxRequests: *maxRequests, Stall: *stall, SessionIdle: *sessionIdle})
+	if err != nil {
+		log.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("bridge listening on %s", *listen)
+	// Consumers ask this port which address their UDP socket sends from, which is what their direct links are made
+	// to. Without it they still work: every frame then takes the relay.
+	if ua, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(hostOf(*listen), portOf(ln))); err != nil {
+		log.Printf("no STUN: %v", err)
+	} else if udp, err := net.ListenUDP("udp4", ua); err != nil {
+		log.Printf("no STUN, so no direct links between consumers: %v", err)
+	} else {
+		go func() { log.Printf("STUN stopped: %v", mesh.ServeSTUN(udp)) }()
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	for _, addr := range peers {
+		go b.Peer(ctx, addr)
+	}
+	if err := b.Serve(ctx, ln); err != nil && ctx.Err() == nil {
+		log.Fatal(err)
+	}
+}
+
+// hostOf is the host part of a listen address ("" for every address), and portOf the port a listener got.
+func hostOf(listen string) string {
+	host, _, _ := net.SplitHostPort(listen)
+	return host
+}
+
+func portOf(ln net.Listener) string {
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	return port
+}

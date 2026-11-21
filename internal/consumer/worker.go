@@ -1,0 +1,209 @@
+package consumer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// errTooLarge is the stable text of a pass the memory budget refuses.
+var errTooLarge = errors.New("session too large for this consumer's memory budget")
+
+// pass is one forward a stage asks the worker for: T tokens of a session at pos, as ids on the chunk with the
+// embedding and as T*Hidden floats elsewhere. head asks the chunk with the output layer for the last row's candidates
+// (topK > 0) or logits; pos 0 starts the session afresh.
+type pass struct {
+	session  uint64
+	pos, T   int
+	tokens   []int32
+	x        []float32
+	head     bool
+	topK     int
+	maxToken int32
+}
+
+// job is one call queued for the worker: a pass, or (free) the release of pass.session.
+type job struct {
+	pass pass
+	free bool
+	done chan result // buffered: the worker never waits for the caller
+}
+
+// result is what became of a job: the request as the engine filled it, when its engine pass began and how many
+// sessions shared it, or why the job failed.
+type result struct {
+	req   *Request
+	start time.Time
+	batch int
+	err   error
+}
+
+// decode reports whether j is a single-token step of a running session, the only kind of job that shares a pass.
+func (j *job) decode() bool { return !j.free && j.pass.T == 1 && j.pass.pos > 0 }
+
+// do queues j for the worker and waits for its result, unless ctx ends first: the worker still runs the job then, and
+// nobody reads what comes of it.
+func (c *Consumer) do(ctx context.Context, j *job) result {
+	j.done = make(chan result, 1)
+	select {
+	case c.jobs <- j:
+	case <-ctx.Done():
+		return result{err: ctx.Err()}
+	}
+	select {
+	case r := <-j.done:
+		return r
+	case <-ctx.Done():
+		return result{err: ctx.Err()}
+	}
+}
+
+// worker owns the engine and the session table for the life of one connection.
+type worker struct {
+	c   *Consumer
+	tab *table
+	err error // the engine failed: every job gets this
+}
+
+// work runs the queued jobs in order until quit closes, then releases every session. Once the engine fails it calls
+// failed, so that the connection ends, fails every job still coming, and returns the engine's error.
+func (c *Consumer) work(quit <-chan struct{}, failed func(error)) error {
+	w := &worker{c: c, tab: newTable(c.cfg.MaxSessions, c.cfg.SessionIdle, c.now)}
+	defer w.tab.clear()
+	var next *job
+	for {
+		j := next
+		if j == nil {
+			select {
+			case j = <-c.jobs:
+			case <-quit:
+				return w.err
+			}
+		}
+		var batch []*job
+		batch, next = w.take(j)
+		if w.run(batch); w.err != nil && failed != nil {
+			failed(w.err)
+			failed = nil
+		}
+	}
+}
+
+// take returns j and, when j is a decode step, the decode steps of other sessions that ask the engine for the same
+// thing (the engine gives a pass one Head and one MaxToken) queued right behind it, up to MaxBatch and without waiting
+// for more. The first queued job it cannot add comes back as next, to run right after, so jobs run in the order they
+// came.
+func (w *worker) take(j *job) (batch []*job, next *job) {
+	batch = []*job{j}
+	for j.decode() && len(batch) < w.c.cfg.MaxBatch {
+		select {
+		case k := <-w.c.jobs:
+			if !k.decode() || k.pass.maxToken != j.pass.maxToken || k.pass.head != j.pass.head ||
+				slices.ContainsFunc(batch, func(b *job) bool { return b.pass.session == k.pass.session }) {
+				return batch, k
+			}
+			batch = append(batch, k)
+		default:
+			return batch, nil
+		}
+	}
+	return batch, nil
+}
+
+// run runs a free on its own, or the passes of batch in one engine pass, and answers each job.
+func (w *worker) run(batch []*job) {
+	if w.err != nil {
+		for _, j := range batch {
+			j.done <- result{err: w.err}
+		}
+		return
+	}
+	w.tab.sweep()
+	if j := batch[0]; j.free {
+		w.tab.drop(j.pass.session)
+		j.done <- result{}
+		return
+	}
+	eng := w.c.cfg.Engine
+	var reqs []*Request
+	var jobs []*job
+	var adding int64 // KV the requests already in this pass will add
+	for _, j := range batch {
+		r, err := w.prepare(&j.pass, adding)
+		if err != nil {
+			j.done <- result{err: err}
+			continue
+		}
+		adding += int64(r.T) * eng.KVBytesPerPos()
+		reqs, jobs = append(reqs, r), append(jobs, j)
+	}
+	if len(reqs) == 0 {
+		return
+	}
+	// A pass that never returns has hung the device, and nothing here can get it back: the hook is all that is left.
+	var hung *time.Timer
+	if d, f := w.c.cfg.PassTimeout, w.c.cfg.OnHang; d > 0 && f != nil {
+		hung = time.AfterFunc(d, func() { f(d) })
+	}
+	start := time.Now()
+	err := eng.Forward(reqs)
+	if hung != nil {
+		hung.Stop()
+	}
+	if err != nil {
+		w.err = fmt.Errorf("consumer: engine failed: %w", err)
+		for _, j := range jobs {
+			j.done <- result{err: w.err}
+		}
+		return
+	}
+	for i, j := range jobs {
+		j.done <- result{req: reqs[i], start: start, batch: len(reqs)}
+	}
+}
+
+// prepare finds the session of a pass, or starts it afresh at pos 0, and checks its position and the memory budget;
+// adding is the KV the requests already taken for this pass will add. run has swept the idle sessions already, so the
+// budget refuses a pass only when no idle session is left to evict, and a new session it refuses evicts nothing.
+func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
+	tab, eng := w.tab, w.c.cfg.Engine
+	e := tab.get(p.session)
+	switch {
+	case p.pos == 0:
+		tab.drop(p.session) // a fresh start: the old state goes either way
+		e = nil
+	case e == nil:
+		return nil, fmt.Errorf("unknown session %x at pos %d", p.session, p.pos)
+	case e.s.Pos() != p.pos:
+		return nil, fmt.Errorf("session %x: expected pos %d, got %d", p.session, e.s.Pos(), p.pos)
+	}
+	// A live session says exactly what pos+T costs it (its cache grows in steps); a new one is counted by its
+	// positions, so its first cache step and fixed state are first counted on its next pass.
+	used, more := tab.bytes()+adding, int64(p.T)*eng.KVBytesPerPos()
+	if e == nil {
+		used -= tab.reclaim() // what makeRoom releases for the new session
+	} else {
+		more = e.s.BytesAt(p.pos+p.T) - e.s.Bytes()
+	}
+	if budget := w.c.cfg.MaxKVBytes; budget > 0 && used+more > budget {
+		return nil, fmt.Errorf("%w: session %x at pos %d needs %d more bytes with %d of %d in use",
+			errTooLarge, p.session, p.pos, more, used, budget)
+	}
+	if e == nil {
+		tab.makeRoom()
+		s, err := eng.NewSession()
+		if err != nil {
+			return nil, fmt.Errorf("session %x: %w", p.session, err)
+		}
+		e = tab.add(p.session, s)
+	} else {
+		tab.touch(e)
+	}
+	r := &Request{Session: e.s, Tokens: p.tokens, X: p.x, T: p.T, Head: p.head, MaxToken: p.maxToken}
+	if p.head {
+		r.TopK = p.topK // candidates only come from the head
+	}
+	return r, nil
+}

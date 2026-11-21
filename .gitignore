@@ -1,0 +1,9 @@
+bin/
+dist/
+models
+chunks/
+logs/
+.fed/
+web/node_modules/
+web/dist/
+.DS_Store

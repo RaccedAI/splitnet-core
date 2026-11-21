@@ -1,0 +1,254 @@
+package wire
+
+import (
+	"context"
+	"encoding/gob"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	queueLen     = 256              // messages that may wait for a connection's writer
+	maxQueued    = 64 << 20         // bytes of frames and file pieces among them
+	heartbeat    = 5 * time.Second  // a connection that sent nothing for this long sends a Ping
+	readIdle     = 20 * time.Second // one that hears nothing for this long is dead
+	writeTimeout = 30 * time.Second
+)
+
+// RemoteError is the error of a call that the other side answered with one, as opposed to a connection that failed.
+type RemoteError string
+
+func (e RemoteError) Error() string { return string(e) }
+
+// ErrOverflow closes a connection whose peer does not read as fast as it is sent to.
+var ErrOverflow = errors.New("wire: the connection's send queue is full")
+
+// Conn is one end of a duplex stream of messages: a gob stream each way. Sends go through a bounded queue and one
+// writer, so a slow peer blocks nobody but itself and is dropped when its queue fills; inbound messages are handed to
+// Serve's handler one at a time, in order. A quiet connection carries heartbeats both ways, and one that goes silent
+// is closed.
+type Conn struct {
+	c      net.Conn
+	out    chan *Msg
+	queued atomic.Int64
+	last   atomic.Pointer[Msg] // the message after which the writer hangs up (Goodbye)
+	done   chan struct{}
+	once   sync.Once
+	err    error
+
+	mu     sync.Mutex
+	calls  map[uint64]chan *Msg
+	nextID uint64
+}
+
+// NewConn wraps an established connection and starts its writer. Nothing is read until Serve.
+func NewConn(c net.Conn) *Conn {
+	w := &Conn{c: c, out: make(chan *Msg, queueLen), done: make(chan struct{}), calls: map[uint64]chan *Msg{}}
+	go w.write()
+	return w
+}
+
+// weight is what a message counts toward maxQueued.
+func weight(m *Msg) int64 {
+	switch {
+	case m.Relay != nil:
+		return int64(len(m.Relay.Frame))
+	case m.Data != nil:
+		return int64(len(m.Data.Data))
+	}
+	return 0
+}
+
+func (w *Conn) write() {
+	enc := gob.NewEncoder(w.c)
+	t := time.NewTimer(heartbeat)
+	defer t.Stop()
+	ping := &Msg{Ping: true}
+	for {
+		m := ping
+		select {
+		case m = <-w.out:
+		case <-t.C:
+		case <-w.done:
+			return
+		}
+		w.c.SetWriteDeadline(time.Now().Add(writeTimeout))
+		err := enc.Encode(m)
+		w.queued.Add(-weight(m)) // it counted until it was written
+		if err != nil || m == w.last.Load() {
+			w.Close(err)
+			return
+		}
+		t.Reset(heartbeat)
+	}
+}
+
+// Serve reads messages until the connection ends, and returns why. Answers go to their calls; everything else goes
+// to handle, which must not block: it runs between two reads.
+func (w *Conn) Serve(handle func(*Msg)) error {
+	lr := &io.LimitedReader{R: w.c}
+	dec := gob.NewDecoder(lr)
+	for {
+		lr.N = MaxMsg + 4096 // the decoder reads ahead by up to a buffer
+		w.c.SetReadDeadline(time.Now().Add(readIdle))
+		m := new(Msg)
+		if err := dec.Decode(m); err != nil {
+			w.Close(err)
+			<-w.done
+			return w.err
+		}
+		switch {
+		case m.Re != 0:
+			w.mu.Lock()
+			ch := w.calls[m.Re]
+			delete(w.calls, m.Re)
+			w.mu.Unlock()
+			if ch != nil {
+				ch <- m
+			}
+		case !m.Ping:
+			handle(m)
+		}
+	}
+}
+
+// Send queues a message and reports whether it did. It never blocks: a connection whose queue is full is closed, since
+// what it would have carried cannot be made up for.
+func (w *Conn) Send(m *Msg) bool {
+	select {
+	case <-w.done:
+		return false
+	default:
+	}
+	if w.queued.Add(weight(m)) > maxQueued {
+		w.Close(ErrOverflow)
+		return false
+	}
+	select {
+	case w.out <- m:
+		return true
+	default:
+		w.Close(ErrOverflow)
+		return false
+	}
+}
+
+// Offer queues a message if there is room and drops it if there is none: for what the next one like it makes up for.
+func (w *Conn) Offer(m *Msg) bool {
+	select {
+	case <-w.done:
+		return false
+	default:
+	}
+	w.queued.Add(weight(m))
+	select {
+	case w.out <- m:
+		return true
+	default:
+		w.queued.Add(-weight(m))
+		return false
+	}
+}
+
+// SendWait queues a message, waiting for room: for a sender that can afford to be held back, as a stage with its own
+// output can.
+func (w *Conn) SendWait(ctx context.Context, m *Msg) error {
+	for w.queued.Load()+weight(m) > maxQueued && w.queued.Load() > 0 {
+		select {
+		case <-time.After(time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.done:
+			return w.err
+		}
+	}
+	w.queued.Add(weight(m))
+	select {
+	case w.out <- m:
+		return nil
+	case <-ctx.Done():
+		w.queued.Add(-weight(m))
+		return ctx.Err()
+	case <-w.done:
+		return w.err
+	}
+}
+
+// Call sends m and waits for its answer. An answer that carries an error comes back as a RemoteError.
+func (w *Conn) Call(ctx context.Context, m *Msg) (*Msg, error) {
+	ch := make(chan *Msg, 1)
+	w.mu.Lock()
+	w.nextID++
+	m.ID = w.nextID
+	w.calls[m.ID] = ch
+	w.mu.Unlock()
+	forget := func() {
+		w.mu.Lock()
+		delete(w.calls, m.ID)
+		w.mu.Unlock()
+	}
+	if !w.Send(m) {
+		forget()
+		<-w.done
+		return nil, w.err
+	}
+	select {
+	case r := <-ch:
+		if r.Err != "" {
+			return nil, RemoteError(r.Err)
+		}
+		return r, nil
+	case <-ctx.Done():
+		forget()
+		return nil, ctx.Err()
+	case <-w.done:
+		return nil, w.err
+	}
+}
+
+// Reply answers the call m with r, or with an error when err is not nil.
+func (w *Conn) Reply(m *Msg, r *Msg, err error) bool {
+	if err != nil {
+		r = &Msg{Err: err.Error()}
+	}
+	r.Re = m.ID
+	return w.Send(r)
+}
+
+// Goodbye answers the call m with an error and hangs up once the answer is written, so the other side learns why.
+func (w *Conn) Goodbye(m *Msg, err error) {
+	r := &Msg{Re: m.ID, Err: err.Error()}
+	w.last.Store(r)
+	if !w.Send(r) {
+		w.Close(err)
+	}
+}
+
+// Close ends the connection; err is what Serve and pending calls report (nil: closed here).
+func (w *Conn) Close(err error) {
+	w.once.Do(func() {
+		if err == nil {
+			err = net.ErrClosed
+		}
+		w.err = fmt.Errorf("connection to %s: %w", w.c.RemoteAddr(), err)
+		close(w.done)
+		w.c.Close()
+	})
+}
+
+// Done is closed once the connection has ended, and Err then says why.
+func (w *Conn) Done() <-chan struct{} { return w.done }
+
+func (w *Conn) Err() error {
+	select {
+	case <-w.done:
+		return w.err
+	default:
+		return nil
+	}
+}

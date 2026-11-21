@@ -1,0 +1,164 @@
+package bridge
+
+import (
+	"slices"
+	"sync"
+
+	"splitmeshai/internal/wire"
+)
+
+// edges is what the bridge knows of the sessions that run through it: for each one, which bridge is its home (nil:
+// this one) and which node each of its stages hands its frames to. A frame is relayed only along such an edge, so a
+// consumer cannot have the bridges carry anything to anyone else.
+type edges struct {
+	mu sync.Mutex
+	m  map[uint64]*sessEdges
+}
+
+type sessEdges struct {
+	home  *peer             // the bridge that runs the session; nil for this one
+	succ  map[string]string // a stage's node id: the node id of the stage after it
+	local []*node           // of another bridge's session: this bridge's consumers that are stages of it
+}
+
+// ring records a session this bridge is home to: every stage's frames go to the next, and the last one's to the first.
+func (e *edges) ring(session uint64, path []string) {
+	s := &sessEdges{succ: map[string]string{}}
+	for i, id := range path {
+		s.succ[id] = path[(i+1)%len(path)]
+	}
+	e.mu.Lock()
+	e.m[session] = s
+	e.mu.Unlock()
+}
+
+// learn records that the peer home made n, one of this bridge's consumers, a stage of its session, between pred and
+// succ: the two edges this bridge may be asked to carry frames along. It refuses a session that is another bridge's.
+func (e *edges) learn(session uint64, home *peer, n *node, pred, succ string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.m[session]
+	if s == nil {
+		s = &sessEdges{home: home, succ: map[string]string{}}
+		e.m[session] = s
+	}
+	if s.home != home || slices.Contains(s.local, n) {
+		return false
+	}
+	s.succ[n.id], s.succ[pred] = succ, n.id
+	s.local = append(s.local, n)
+	n.sessions.Add(1)
+	return true
+}
+
+// end takes n out of the session that the peer home runs, and reports whether it was a stage of it. The session's
+// edges go with its last stage here.
+func (e *edges) end(session uint64, home *peer, n *node) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.m[session]
+	if s == nil || s.home != home || home == nil || !slices.Contains(s.local, n) {
+		return false
+	}
+	s.local = slices.DeleteFunc(s.local, func(x *node) bool { return x == n })
+	n.sessions.Add(-1)
+	if len(s.local) == 0 {
+		delete(e.m, session)
+	}
+	return true
+}
+
+// gone takes a consumer of this bridge that left out of the other bridges' sessions it was a stage of: their homes
+// hear that it left, and send no End for it.
+func (e *edges) gone(n *node) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for session, s := range e.m {
+		if s.local = slices.DeleteFunc(s.local, func(x *node) bool { return x == n }); s.home != nil && len(s.local) == 0 {
+			delete(e.m, session)
+		}
+	}
+}
+
+// homed removes the sessions the peer home runs, and returns this bridge's consumers that were stages of each.
+func (e *edges) homed(home *peer) map[uint64][]*node {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := map[uint64][]*node{}
+	for session, s := range e.m {
+		if s.home == home && home != nil {
+			for _, n := range s.local {
+				n.sessions.Add(-1)
+			}
+			out[session] = s.local
+			delete(e.m, session)
+		}
+	}
+	return out
+}
+
+// stage reports whether n, one of this bridge's consumers, is a stage of the session that another bridge runs.
+func (e *edges) stage(session uint64, n *node) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.m[session]
+	return s != nil && slices.Contains(s.local, n)
+}
+
+// has reports whether from hands its frames of the session to to.
+func (e *edges) has(session uint64, from, to string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.m[session]
+	return s != nil && to != "" && s.succ[from] == to
+}
+
+// home is the peer bridge a session belongs to, nil for this bridge's own; known says whether the session is one this
+// bridge knows of at all.
+func (e *edges) home(session uint64) (home *peer, known bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.m[session]
+	if s == nil {
+		return nil, false
+	}
+	return s.home, true
+}
+
+func (e *edges) remove(session uint64) {
+	e.mu.Lock()
+	delete(e.m, session)
+	e.mu.Unlock()
+}
+
+// relay passes a consumer's frame on to the stage after it, along an edge of its session and nowhere else: to that
+// consumer when this bridge knows it (its own, or a peer's), else to the session's home bridge, which does.
+func (b *Bridge) relay(from *node, m *wire.Msg) {
+	r := m.Relay
+	if !b.edges.has(r.Session, from.id, m.To) {
+		return
+	}
+	if to := b.registry.get(m.To); to != nil {
+		b.pass(to, from.id, r)
+	} else if home, _ := b.edges.home(r.Session); home != nil {
+		send(home.conn, &wire.Msg{From: from.id, To: m.To, Relay: r})
+	}
+}
+
+// pass hands a frame that the node from sent to the consumer to, or to its bridge with its name on it.
+func (b *Bridge) pass(to *node, from string, r *wire.Relay) {
+	out := &wire.Msg{From: from, Relay: r}
+	if !to.local() {
+		out.To = to.id
+	}
+	send(to.conn, out)
+}
+
+// send queues a relayed frame. A warm frame is dropped when the connection is busy, which is warm enough.
+func send(c *wire.Conn, m *wire.Msg) {
+	if wire.IsWarm(m.Relay.Frame) {
+		c.Offer(m)
+	} else {
+		c.Send(m)
+	}
+}

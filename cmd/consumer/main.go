@@ -1,0 +1,124 @@
+// Command consumer hosts one layer range of a GGUF model on this machine's GPU and serves it to a bridge. It dials the
+// bridge, which must admit its key (or approve its connection request), and dials again whenever the connection drops.
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"splitmeshai/internal/auth"
+	"splitmeshai/internal/consumer"
+	"splitmeshai/internal/ggml"
+)
+
+const (
+	maxBatch    = 8               // most sessions' single-token steps in one pass
+	maxPosCap   = 65536           // default cap on a session's positions
+	passTimeout = 5 * time.Minute // an engine pass longer than this has hung the device
+	sessionIdle = time.Hour       // the bridge ends sessions itself; this sweep only catches leaks
+)
+
+func main() {
+	model := flag.String("model", "", "the model: a .gguf file, any file of a split one, or a dir holding one (a chunk dir written by split or pull included)")
+	layers := flag.String("layers", "", "layer range a:b of a full model (default: a chunk file's own range, else every layer)")
+	modelID := flag.String("model-id", "", "model id to report (default: a chunk file's own, else the dir's name)")
+	bridge := flag.String("bridge", "localhost:7100", "bridge address")
+	keyFile := flag.String("key", auth.KeyFile, "this host's key, created if missing; bridge keys are pinned in known_bridges next to it")
+	maxSessions := flag.Int("max-sessions", 8, "most sessions it is a stage of at once; one more is refused")
+	maxKV := int64(4 << 30)
+	flag.Func("max-kv-bytes", "GPU memory all sessions together may hold, e.g. 4GiB or 512MiB (default 4GiB)",
+		func(s string) (err error) { maxKV, err = parseSize(s); return err })
+	batch := flag.Int("batch", maxBatch, "most single-token steps of different sessions per GPU pass (1: no batching)")
+	serveFiles := flag.Bool("serve-files", true, "let pull clients download this chunk through the bridge")
+	seedOnly := flag.Bool("seed-only", false, "only seed this chunk's files to pull clients through the bridge: load no weights and "+
+		"host no sessions (needs no ggml build)")
+	direct := flag.Bool("direct", true, "link up with the consumers before and after this one in a session over UDP, so that their "+
+		"frames skip the bridge (false: every frame takes the bridge's relay)")
+	udp := flag.String("udp", ":0", "-direct: the UDP address of those links (default: any port)")
+	natpmp := flag.String("natpmp", "auto", "-direct, behind a NAT: the NAT's address, to ask it for a port mapping over NAT-PMP; "+
+		"auto guesses it, off does not ask (links are then made by hole punching)")
+	stun := flag.String("stun", "", "-direct: host:port of the bridge's UDP port, when it is not its TCP port's number (a host that maps "+
+		"the two apart)")
+	o := ggml.Options{}
+	flag.IntVar(&o.MaxPos, "max-pos", maxPosCap, "most positions a session may reach (at most the model's context length)")
+	flag.Func("gpu-weights", "most GPU memory for the weights, e.g. 15GiB; of each layer's routed experts those that do not fit stay in "+
+		"host memory (the mapped model file) and are loaded when a token picks them (default: every weight on the GPU)",
+		func(s string) (err error) { o.WeightsMem, err = parseSize(s); return err })
+	flag.StringVar(&o.SlotProfile, "slot-profile", "", "-gpu-weights: a layers.csv of the model's expert loads by layer and slot count "+
+		"(splitnet-moe-research's routes.py writes it), so that layers that load more keep more experts on the GPU (default: the same number in each)")
+	bias := flag.Float64("expert-bias", 0, "-gpu-weights: added to the router's score (log probability) of the experts that are on the GPU, "+
+		"e.g. 0.5, so that tokens pick fewer experts that must be loaded; 100 loads none. A token's output then depends on which experts "+
+		"were there (default 0: the router's own picks)")
+	flag.Parse()
+	var err error
+	if o.Layer0, o.Layer1, err = parseLayers(*layers); err != nil {
+		log.Fatal(err)
+	}
+	o.ExpertBias = float32(*bias)
+	switch {
+	case *model == "":
+		log.Fatal("-model is required")
+	case o.WeightsMem > 0 && *seedOnly:
+		log.Fatal("-gpu-weights applies to consumers that load their weights")
+	case !(*bias >= 0 && *bias <= 100), (*bias != 0 || o.SlotProfile != "") && o.WeightsMem == 0: // not NaN either
+		log.Fatal("-expert-bias takes 0 to 100; it and -slot-profile apply with -gpu-weights")
+	case *batch < 1 || *batch > maxBatch, *maxSessions < 1, o.MaxPos < 1:
+		log.Fatalf("-batch takes 1..%d; -max-sessions and -max-pos must be positive", maxBatch)
+	case *seedOnly && !*serveFiles:
+		log.Fatal("-seed-only serves the chunk's files, so it takes no -serve-files=false")
+	}
+	// For measurements (splitnet-moe-research reads the files): every router pick, a line per pass, a cap on a pass's
+	// tokens.
+	o.Routes, o.PageLog = os.Getenv("SPLITMESH_ROUTES"), os.Getenv("SPLITMESH_PAGE_LOG")
+	o.MaxRows, _ = strconv.Atoi(os.Getenv("SPLITMESH_MAX_ROWS"))
+
+	key, err := auth.LoadKey(*keyFile) // before the model, so a key problem shows at once
+	if err != nil {
+		log.Fatal(err)
+	}
+	l, err := load(*model, *modelID, *serveFiles, *seedOnly, o)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if l.maxPos < o.MaxPos { // so a longer context fails here, plainly
+		log.Printf("sessions may reach %d positions, the model's context length, not -max-pos %d", l.maxPos, o.MaxPos)
+	}
+	if l.maxRows > 0 { // a pass holds no more sessions than the experts on the GPU allow
+		*batch = min(*batch, l.maxRows)
+	}
+	host, _ := os.Hostname()
+	l.info.Host = auth.SanitizeName(host)
+	cfg := consumer.Config{Engine: l.eng, Info: l.info, Files: l.files, MaxSessions: *maxSessions, SessionIdle: sessionIdle,
+		MaxPos: l.maxPos, MaxKVBytes: maxKV, MaxBatch: *batch, PassTimeout: passTimeout,
+		OnHang: func(d time.Duration) {
+			log.Fatalf("an engine pass has run for %v: the device hangs; exiting, to be restarted", d)
+		}}
+	if *direct {
+		cfg.Direct, cfg.STUN = *udp, *stun
+		if cfg.Gateway = *natpmp; cfg.Gateway == "off" {
+			cfg.Gateway = ""
+		}
+	}
+	c, err := consumer.New(cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	what := "hosting"
+	if *seedOnly {
+		what = "seeding the files of" // nothing loaded: pull clients get them, sessions never come here
+	}
+	log.Printf("%s layers %s of %d of model %q (embed %v, head %v) for bridge %s",
+		what, l.info.Layers, l.info.NLayers, l.info.Model, l.info.HasEmbed, l.info.HasHead, *bridge)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := c.Run(ctx, *bridge, key, auth.KnownBridges(*keyFile)); err != nil {
+		log.Fatal(err) // the GPU failed and its state is unknown: exit, to be restarted
+	}
+}

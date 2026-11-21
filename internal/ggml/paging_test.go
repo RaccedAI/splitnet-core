@@ -1,0 +1,135 @@
+//go:build ggml
+
+package ggml
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// paged loads the whole model with room for slots of each layer's routed experts on the device.
+func paged(t *testing.T, path string, slots int, o Options) *Chunk {
+	t.Helper()
+	all := load(t, path, -1, -1) // for the size of its experts
+	o.Layer0, o.Layer1, o.MaxPos, o.WeightsMem = -1, -1, 4096, all.fixed+int64(slots)*all.perSlot
+	all.Close()
+	c, err := Load(path, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+// TestPagedProfile gives the layers unequal numbers of slots from a profile in which the first layers load the most,
+// with room for half of each layer's experts on average. The first layer must get more than the last, none under the
+// floor, a pass must hold what the fewest slots allow, and the logits must still be the whole model's, bit for bit.
+func TestPagedProfile(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		whole := load(t, path, -1, -1)
+		E, K, n := whole.hp.nExpert, whole.hp.nExpertUsed, whole.NLayers()
+		if E == 0 {
+			t.Skip("no routed experts")
+		}
+		var csv strings.Builder
+		csv.WriteString("layer,slots,loads_per_generated_token\n")
+		for l := range n {
+			for _, s := range []int{K, E / 2, E - 1} { // loads fall with the slots, and from layer to layer
+				fmt.Fprintf(&csv, "%d,%d,%g\n", l, s, float64(n-l)*float64(E-s)/float64(E))
+			}
+		}
+		profile := filepath.Join(t.TempDir(), "layers.csv")
+		if err := os.WriteFile(profile, []byte(csv.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mean := E / 2
+		c := paged(t, path, mean, Options{SlotProfile: profile})
+		floor := max(K, 3*mean/4)
+		if c.slots[0] <= c.slots[n-1] || c.Slots() < floor || c.Slots() != slices.Min(c.slots) || c.MaxRows() != c.Slots()/K {
+			t.Fatalf("slots %v (fewest %d, passes of %d tokens), want more in the first layer than the last and none under %d", c.slots, c.Slots(), c.MaxRows(), floor)
+		}
+		var used int64
+		for i, s := range c.slots {
+			used += int64(s) * c.slotBytes[i]
+		}
+		if budget := int64(mean) * c.perSlot; used > budget || budget-used >= slices.Max(c.slotBytes) {
+			t.Errorf("the slots take %d bytes of %d: over, or a slot was left out", used, budget)
+		}
+		for _, rc := range refs {
+			pass := min(rc.Pass, c.MaxRows()) // the same cuts for both: CUDA's kernels round differently by row count
+			want := run(t, []*Chunk{whole}, rc.Tokens, pass)
+			got := run(t, []*Chunk{c}, rc.Tokens, pass)
+			if !slices.Equal(got, want) {
+				t.Errorf("%s: paged with slots %v and whole differ (argmax %d and %d)", rc.Name, c.slots, argmax(got), argmax(want))
+			}
+		}
+		t.Logf("slots per layer %v, passes of %d tokens, %d experts loaded", c.slots, c.MaxRows(), c.Stats.Loads)
+		if c.Stats.Loads == 0 {
+			t.Error("no expert was loaded")
+		}
+		if _, err := Load(path, Options{Layer0: -1, Layer1: -1, MaxPos: 4096, WeightsMem: c.fixed + int64(mean)*c.perSlot, SlotProfile: "testdata/flash-next-layers.csv"}); err == nil && (n != flashLayers || E != flashExperts) {
+			t.Error("a profile of another model: want an error")
+		}
+	})
+}
+
+// TestHostRouting checks the routing done on the host, as with any bias, against the graph's: a bias too small to
+// move a pick leaves the host picking what the router picks, so a chunk with half of each layer's experts on the
+// device must give the whole model's logits (within 1e-3: the host's weights round differently from the device's)
+// and load exactly the experts the graph-routed chunk loads.
+//
+// On CUDA that holds for the tiny models only. The host orders the router's scores exactly, the device's top-k
+// orders their rounded softmax, and where two experts' scores are that close the two pick differently: on the
+// 35B-A3B in 2 of 10000 picks (measured on a V100: 6110 loads against 6089 for 97024 picks). Either expert is as
+// good to the router, and the logits then differ like those of two pass sizes do there (up to 0.5), so on CUDA the
+// test asks for the same best token, logits within 1, and loads within one in a hundred.
+func TestHostRouting(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		whole := load(t, path, -1, -1)
+		E, K := whole.hp.nExpert, whole.hp.nExpertUsed
+		if E == 0 {
+			t.Skip("no routed experts")
+		}
+		slots := max(K, E/2)
+		bound, slack := 1e-3, int64(0) // how far the logits and the loads may be apart
+		if strings.HasPrefix(Device(), "CUDA") && E > 64 {
+			bound, slack = 1, 1
+		}
+		// One chunk on the device at a time: three of a real model do not fit a 32 GB Mac.
+		cut := func(rc refCase) int { return min(rc.Pass, slots/K) } // the same cuts for all three: CUDA's kernels round differently by row count
+		want := make([][]float32, len(refs))
+		for i, rc := range refs {
+			want[i] = run(t, []*Chunk{whole}, rc.Tokens, cut(rc))
+		}
+		whole.Close()
+		graph := paged(t, path, slots, Options{})
+		for _, rc := range refs {
+			run(t, []*Chunk{graph}, rc.Tokens, cut(rc))
+		}
+		byGraph, graphOnHost := graph.Stats, graph.hostRouted()
+		graph.Close()
+		host := paged(t, path, slots, Options{ExpertBias: 1e-6})
+		if !host.hostRouted() || graphOnHost {
+			t.Fatal("the chunks do not route where they were told to")
+		}
+		for i, rc := range refs {
+			got := run(t, []*Chunk{host}, rc.Tokens, cut(rc))
+			worst := 0.0
+			for j := range got {
+				worst = max(worst, math.Abs(float64(got[j]-want[i][j])))
+			}
+			if worst > bound || argmax(got) != argmax(want[i]) {
+				t.Errorf("%s: host-routed and whole differ by up to %.3g (argmax %d and %d)", rc.Name, worst, argmax(got), argmax(want[i]))
+			}
+		}
+		t.Logf("%d of %d experts per layer on the device: %d experts loaded with the graph routing, %d with the host", slots, E, byGraph.Loads, host.Stats.Loads)
+		if d := host.Stats.Loads - byGraph.Loads; max(d, -d) > slack*byGraph.Loads/100 || host.Stats.Loads == 0 || host.Stats.Picks != byGraph.Picks {
+			t.Errorf("the host loaded %d experts for %d picks, the graph %d for %d", host.Stats.Loads, host.Stats.Picks, byGraph.Loads, byGraph.Picks)
+		}
+	})
+}

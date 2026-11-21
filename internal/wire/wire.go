@@ -1,0 +1,102 @@
+// Package wire holds everything that crosses a connection: the net/rpc types a server or a pull client exchanges with
+// its bridge (rpc.go), the messages of the duplex stream between a consumer and its bridge and between two bridges
+// (msg.go, conn.go), and the frames that pipeline stages hand each other (frame.go). It carries no logic beyond
+// encoding, so every binary can import it without pulling in anything else.
+package wire
+
+import "fmt"
+
+// Limits both ends of a connection agree on.
+const (
+	// Proto is the version of the duplex protocol; a Hello with another one is refused.
+	Proto = 1
+	// MaxT is the most tokens one pass may carry.
+	MaxT = 4096
+	// MaxTokens is the most tokens a session may be fed at once: its prompt, which the first stage cuts into passes.
+	MaxTokens = 65536
+	// MaxFrame is the largest frame, so the most hidden state one pass may hand on.
+	MaxFrame = 8 << 20
+	// MaxMsg is the largest message of the duplex stream: a relayed frame and its envelope.
+	MaxMsg = MaxFrame + 64<<10
+	// ConsumerReadLen is the largest piece of a file a bridge asks a consumer for.
+	ConsumerReadLen = 1 << 20
+	// MaxReadLen is the largest piece of a file a pull client asks a bridge for.
+	MaxReadLen = 4 << 20
+)
+
+// Stable prefixes of the errors a bridge returns. net/rpc only carries strings, so callers match these prefixes; the
+// text after the colon says what exactly is wrong.
+const (
+	// ErrIncomplete: the model's consumers do not tile it, e.g. "pipeline incomplete: model \"x\": no consumer hosts
+	// layers [8,16) (have [0,8)x2 [16,24)x1)".
+	ErrIncomplete = "pipeline incomplete"
+	// ErrSessionLost: a consumer or bridge the session ran through left; the server replays it on a new session.
+	ErrSessionLost = "session lost"
+	// ErrBusy: every consumer of some range is at its session limit.
+	ErrBusy = "pipeline busy"
+	// ErrNoModel: no consumer hosts the requested model.
+	ErrNoModel = "no such model"
+	// ErrTwin: a bridge refuses a peer's connection because the two keep the one that the other of them dialed.
+	ErrTwin = "twin connection"
+)
+
+// Empty is the argument or reply of methods that carry nothing.
+type Empty struct{}
+
+// Range is the half-open layer range [Layer0, Layer1).
+type Range struct {
+	Layer0 int `json:"layer0"`
+	Layer1 int `json:"layer1"`
+}
+
+// String formats the range as "[a,b)".
+func (r Range) String() string { return fmt.Sprintf("[%d,%d)", r.Layer0, r.Layer1) }
+
+// Valid reports whether the range is non-empty and lies inside a model of n layers.
+func (r Range) Valid(n int) bool { return 0 <= r.Layer0 && r.Layer0 < r.Layer1 && r.Layer1 <= n }
+
+// Info describes what a consumer process hosts. The consumer fills everything but ID, Key and Addr, which its bridge
+// sets from the connection: ID is the node id, "<bridge fingerprint>:<key fingerprint>-<n>", which names the consumer
+// to every bridge of the network. Vocab is the model's vocab_size on every consumer, head or not. A seeder (Seed)
+// only serves the chunk's files to pull clients: it loaded no weights and takes no sessions.
+type Info struct {
+	ID          string `json:"id"`
+	Key         string `json:"key,omitempty"`
+	Addr        string `json:"addr,omitempty"`
+	Model       string `json:"model"`
+	ConfigHash  string `json:"config_hash"`
+	Layers      Range  `json:"layers"`
+	NLayers     int    `json:"nlayers"`
+	Hidden      int    `json:"hidden"`
+	Vocab       int    `json:"vocab"`
+	HasEmbed    bool   `json:"embed"`
+	HasHead     bool   `json:"head"`
+	Host        string `json:"host"`
+	MaxSessions int    `json:"max_sessions"`
+	ServesFiles bool   `json:"serves_files"`
+	Seed        bool   `json:"seed,omitempty"`
+}
+
+// FileInfo describes one file a consumer serves.
+type FileInfo struct {
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// Manifest lists the files of the chunk a consumer serves.
+type Manifest struct {
+	Files []FileInfo
+}
+
+// ReadArgs asks for Len bytes (at most ConsumerReadLen) of a served file from Off.
+type ReadArgs struct {
+	Name string
+	Off  int64
+	Len  int
+}
+
+// ReadReply carries the bytes read; a short read means the end of the file.
+type ReadReply struct {
+	Data []byte
+}

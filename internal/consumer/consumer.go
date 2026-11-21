@@ -1,0 +1,328 @@
+// Package consumer hosts one chunk of a model for a bridge. A consumer dials its bridge and says what it hosts; the
+// bridge then makes it a stage of sessions (stage.go): it takes each session's frames from the stage before it, runs
+// them through the chunk and hands the result to the stage after it, over a direct link to that consumer or through
+// the bridges (edge.go). One worker goroutine owns the engine and the sessions' state: it runs the queued passes in
+// order and lets single-token steps of different sessions share an engine pass. A consumer without an engine is a
+// seeder: it serves its chunk's files to pull clients and takes no session.
+package consumer
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"sync"
+	"time"
+
+	"splitmeshai/internal/auth"
+	"splitmeshai/internal/mesh"
+	"splitmeshai/internal/wire"
+)
+
+// Config is what a Consumer serves, and its limits.
+type Config struct {
+	Engine Engine    // runs the chunk; nil only seeds Files and refuses every session
+	Info   wire.Info // what it tells the bridge; New fills in MaxSessions, ServesFiles and Seed from the other fields
+	Files  *Files    // what pull clients may fetch through the bridge; nil serves nothing
+
+	MaxSessions int           // sessions it is a stage of at once; one more is refused (at least 1)
+	SessionIdle time.Duration // a session's state unused for longer is released when the next pass comes in (0: never)
+	MaxPos      int           // most positions a session may reach
+	MaxKVBytes  int64         // device memory all sessions together may hold (0: no limit)
+	MaxBatch    int           // most single-token steps of different sessions in one engine pass (at least 1)
+
+	// Direct is the UDP address the consumer's direct links to other consumers use (":0" for any port); "" keeps every
+	// frame on the relay. Gateway is the NAT to ask for a port mapping: its address, "auto" to find it, "" not to ask.
+	// STUN is where to ask which address the socket sends from: "" for the bridge's own address, whose UDP port of the
+	// same number answers, unless something between the two maps its ports apart.
+	Direct  string
+	Gateway string
+	STUN    string
+
+	// PassTimeout is how long one engine pass may take before the device counts as hung (0: forever); OnHang is then
+	// called, and should end the process: a pass that does not return cannot be stopped.
+	PassTimeout time.Duration
+	OnHang      func(time.Duration)
+}
+
+const (
+	// queueLen is how many passes may wait for the worker before stages block.
+	queueLen = 64
+	// maxPause caps the pause before redialing a bridge that keeps refusing this consumer.
+	maxPause     = time.Minute
+	helloTimeout = 10 * time.Second
+)
+
+var (
+	errNoFiles  = errors.New("this consumer does not serve files")
+	errSeedOnly = errors.New("this consumer only seeds its chunk's files: it hosts no sessions")
+)
+
+// Consumer serves one chunk to one bridge connection at a time.
+type Consumer struct {
+	cfg    Config
+	mesh   *mesh.Node       // its direct links; nil without any
+	bridge string           // the address Run dials
+	jobs   chan *job        // to the worker of the connection being served
+	now    func() time.Time // the session clock; tests swap it
+	redial time.Duration    // pause before redialing a bridge that hung up; tests shorten it
+
+	mu     sync.Mutex
+	busy   bool              // a connection is being served
+	stages map[uint64]*stage // the sessions it is a stage of, by session
+	dead   error             // the engine failed: nothing is served any more
+}
+
+// New returns a consumer serving cfg. One that hosts sessions and has cfg.Direct opens the socket of its direct links.
+func New(cfg Config) (*Consumer, error) {
+	cfg.MaxSessions = max(cfg.MaxSessions, 1)
+	cfg.MaxBatch = max(cfg.MaxBatch, 1)
+	cfg.Info.MaxSessions = cfg.MaxSessions
+	cfg.Info.ServesFiles = cfg.Files != nil
+	cfg.Info.Seed = cfg.Engine == nil
+	c := &Consumer{cfg: cfg, jobs: make(chan *job, queueLen), now: time.Now, redial: 2 * time.Second, stages: map[uint64]*stage{}}
+	if cfg.Direct != "" && cfg.Engine != nil {
+		var err error
+		if c.mesh, err = mesh.Listen(cfg.Direct, func(peer string, b []byte) { c.deliver(peer, b, true) }); err != nil {
+			return nil, fmt.Errorf("direct links: %w", err)
+		}
+	}
+	return c, nil
+}
+
+// CloseLinks closes the consumer's direct links for good: from then on its frames take the relay.
+func (c *Consumer) CloseLinks() {
+	if c.mesh != nil {
+		c.mesh.Close()
+	}
+}
+
+// Run dials the bridge at its address as key (role consumer, pinning the bridge's key in the known file), serves it
+// until it hangs up, and dials again, every 2 s while the bridge is unreachable or the key awaits approval (auth.Redial
+// logs each new reason once). A bridge that admits the key but refuses the chunk says why; it is redialed after a
+// pause that doubles up to a minute. Run returns nil when ctx ends, and the engine's error once the engine failed: the
+// device state is unknown then, so the caller should exit.
+func (c *Consumer) Run(ctx context.Context, bridge string, key ed25519.PrivateKey, known string) error {
+	c.bridge = bridge
+	pause := c.redial
+	for {
+		conn, err := auth.Redial(ctx, bridge, key, known, auth.RoleConsumer, c.redial)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		welcomed, err := c.ServeConn(ctx, conn)
+		stop()
+		if err := c.failed(); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if welcomed {
+			pause = c.redial
+			log.Printf("bridge %s hung up (%v); its sessions are released", bridge, err)
+		} else {
+			pause = min(2*pause, maxPause)
+			log.Printf("bridge %s does not take this chunk: %v; next try in %s", bridge, err, pause)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(pause):
+		}
+	}
+}
+
+// ServeConn serves one bridge connection until it ends, then ends every session, which the bridge has lost with it.
+// It reports whether the bridge welcomed the consumer, and why the connection ended. It serves one connection at a
+// time: a second one, and every one after the engine failed, is closed at once.
+func (c *Consumer) ServeConn(ctx context.Context, conn net.Conn) (welcomed bool, err error) {
+	c.mu.Lock()
+	if c.busy || c.dead != nil {
+		c.mu.Unlock()
+		conn.Close()
+		return false, errors.New("consumer: busy with another connection")
+	}
+	c.busy = true
+	c.mu.Unlock()
+
+	wc := wire.NewConn(conn)
+	quit, worked := make(chan struct{}), make(chan error, 1)
+	go func() { worked <- c.work(quit, func(err error) { wc.Close(err) }) }()
+	go wc.Serve(func(m *wire.Msg) { c.handle(wc, m) })
+	hctx, cancel := context.WithTimeout(ctx, helloTimeout)
+	r, err := wc.Call(hctx, &wire.Msg{Hello: &wire.Hello{Proto: wire.Proto, Info: &c.cfg.Info}})
+	cancel()
+	if err == nil && r.Welcome == nil {
+		err = errors.New("the bridge answered the hello with something else than a welcome")
+	}
+	if err == nil {
+		welcomed = true
+		log.Printf("joined the bridge as %s", r.Welcome.Node)
+		go c.upkeep(wc, conn)
+		<-wc.Done()
+		err = wc.Err()
+	}
+	wc.Close(err)
+
+	c.mu.Lock()
+	stages := c.stages
+	c.stages = map[uint64]*stage{}
+	c.mu.Unlock()
+	for _, st := range stages {
+		st.cancel()
+	}
+	for _, st := range stages {
+		<-st.done
+	}
+	close(quit)
+	werr := <-worked
+	c.mu.Lock()
+	c.busy, c.dead = false, werr
+	c.mu.Unlock()
+	return welcomed, err
+}
+
+// failed is the engine's error once it failed.
+func (c *Consumer) failed() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dead
+}
+
+// handle takes one message of the bridge. It runs between two reads of the connection, so it never waits: sessions
+// run in their stages' goroutines, and file calls in their own.
+func (c *Consumer) handle(wc *wire.Conn, m *wire.Msg) {
+	switch {
+	case m.Relay != nil:
+		c.deliver(m.From, m.Relay.Frame, false)
+	case m.Assign != nil:
+		c.assign(wc, m.Assign)
+	case m.Link != nil:
+		if c.mesh != nil {
+			if err := c.mesh.Link(m.Link); err != nil {
+				log.Printf("no direct link to %s: %v", m.Link.Peer, err)
+			}
+		}
+	case m.End != nil:
+		c.mu.Lock()
+		st := c.stages[m.End.Session]
+		delete(c.stages, m.End.Session)
+		c.mu.Unlock()
+		if st != nil {
+			st.cancel()
+		}
+	case m.Manifest != nil:
+		go func() {
+			if c.cfg.Files == nil {
+				wc.Reply(m, nil, errNoFiles)
+				return
+			}
+			files, err := c.cfg.Files.Manifest() // waits for the hashing
+			wc.Reply(m, &wire.Msg{Files: &wire.Manifest{Files: files}}, err)
+		}()
+	case m.Read != nil:
+		go func() {
+			data, err := c.read(m.Read)
+			wc.Reply(m, &wire.Msg{Data: &wire.ReadReply{Data: data}}, err)
+		}()
+	}
+}
+
+// read returns up to Len bytes of a served file from Off; a short read means the end of the file.
+func (c *Consumer) read(a *wire.ReadArgs) ([]byte, error) {
+	switch {
+	case c.cfg.Files == nil:
+		return nil, errNoFiles
+	case a.Len < 1 || a.Len > wire.ConsumerReadLen || a.Off < 0:
+		return nil, fmt.Errorf("bad read of %d bytes at %d (want 1..%d bytes at an offset >= 0)", a.Len, a.Off, wire.ConsumerReadLen)
+	}
+	buf := make([]byte, a.Len)
+	n, err := c.cfg.Files.ReadAt(a.Name, buf, a.Off)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+// assign makes the consumer a stage of a session and says so, or says why not: a seeder takes none, an assignment
+// that does not fit the chunk is refused, and so is one more session than MaxSessions (Busy: another consumer of the
+// range may have room).
+func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
+	in := &c.cfg.Info
+	reply := &wire.Assigned{Session: a.Session}
+	defer func() { wc.Send(&wire.Msg{Assigned: reply}) }()
+	switch s := a.Sampling; {
+	case c.cfg.Engine == nil:
+		reply.Err = errSeedOnly.Error()
+		return
+	case a.First != in.HasEmbed || a.Head != in.HasHead:
+		reply.Err = fmt.Sprintf("layers %s cannot be a stage with first=%v head=%v", in.Layers, a.First, a.Head)
+		return
+	case a.Pass < 1 || a.Pass > wire.MaxT || a.Index < 0 || a.Index > 255:
+		reply.Err = fmt.Sprintf("a stage %d with passes of %d tokens", a.Index, a.Pass)
+		return
+	case a.Head && (s == nil || s.MaxNew < 1 || s.Step0 < 0 || s.TopK < 0 || s.MaxToken < 0 || int(s.MaxToken) > in.Vocab):
+		reply.Err = "a head without usable sampling parameters"
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case c.stages[a.Session] != nil:
+		reply.Err = "the session is assigned here already"
+	case len(c.stages) >= c.cfg.MaxSessions:
+		reply.Busy = true
+	default:
+		st := newStage(c, wc, *a)
+		c.stages[a.Session] = st
+		go st.run()
+	}
+}
+
+// deliver hands a frame that came from the node from to the stage of its session. Frames of sessions the consumer is
+// no stage of (ended ones, mostly), frames from anyone but the stage's predecessor, and warm frames go nowhere. A
+// stage that is sent more than it can hold is being flooded, which ends its session.
+func (c *Consumer) deliver(from string, b []byte, direct bool) {
+	f, err := wire.ParseFrame(b)
+	if err != nil {
+		log.Printf("dropped what %q sent for a frame: %v", from, err) // its session stalls: better said than not
+		return
+	}
+	if f.Kind == wire.KindWarm {
+		return
+	}
+	c.mu.Lock()
+	st := c.stages[f.Session]
+	c.mu.Unlock()
+	if st == nil || from != st.a.Pred && !(st.a.First && from == "" && f.Kind == wire.KindTokens) {
+		return
+	}
+	select {
+	case st.inbox <- inFrame{f: f, recv: time.Now().UnixNano(), direct: direct}:
+	default:
+		c.fail(st, errors.New("more frames than a stage holds"))
+	}
+}
+
+// fail ends a session this stage cannot go on with, and tells the bridge why.
+func (c *Consumer) fail(st *stage, err error) {
+	c.mu.Lock()
+	known := c.stages[st.a.Session] == st
+	if known {
+		delete(c.stages, st.a.Session)
+	}
+	c.mu.Unlock()
+	if !known {
+		return
+	}
+	st.cancel()
+	st.conn.Send(&wire.Msg{Fail: &wire.Fail{Session: st.a.Session, Err: err.Error()}})
+}

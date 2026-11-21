@@ -1,0 +1,429 @@
+//go:build ggml
+
+package ggml
+
+// qwen4exp (Qwen3.8-Flash-Next), following llama.cpp's src/models/qwen4exp.cpp (v0.9.0): the Qwen3.5 mixers and
+// experts, with hyper-connections in place of the layer norms (hc residual streams per token, each block reading a
+// gated mix of them and writing back with a weight per stream), a PLE n-gram embedding at one layer, and sparse
+// attention (QSA) on the full-attention layers: a token attends to the best blocks of its context, as an indexer
+// scores them, plus its own incomplete block.
+
+/*
+#include <string.h>
+#include <ggml.h>
+#include <gguf.h>
+
+// gather_rows dequantizes rows of a table in ggml's type t into dst, k floats each.
+static void gather_rows(enum ggml_type t, const char *table, size_t row_size, const int32_t *rows, int n, int64_t k, float *dst) {
+	const struct ggml_type_traits *tr = ggml_get_type_traits(t);
+	for (int i = 0; i < n; i++) {
+		const char *src = table + (size_t) rows[i] * row_size;
+		if (t == GGML_TYPE_F32) {
+			memcpy(dst + i*k, src, k * sizeof(float));
+		} else {
+			tr->to_float(src, dst + i*k, k);
+		}
+	}
+}
+
+static int can_dequantize(enum ggml_type t) { return t == GGML_TYPE_F32 || ggml_get_type_traits(t)->to_float != NULL; }
+*/
+import "C"
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"os"
+	"syscall"
+	"unsafe"
+)
+
+// hcMixer is a hyper-connection mixer's weights: the per-stream norm gains (stored flat, [embd*hc]), the low-rank
+// gate projections, and the per-stream write-back projection (nil for the final mixer), or in place of down and inject
+// the two merged, [down rows | inject rows].
+type hcMixer struct{ norm, down, up, inject, downInject tensor }
+
+type pleWeights struct{ key, value, normKey, normQuery, normConv, conv tensor }
+
+func readQwen4exp(r *reader, hp *hparams) {
+	hp.gateSigmoid = true
+	hp.hc, hp.hcLowRank = r.u32("hyper_connection.count"), r.u32("hyper_connection.low_rank")
+	ratios := r.ints("attention.compress_ratios", true)
+	for _, ratio := range ratios {
+		if ratio > 0 && hp.kpool == 0 {
+			hp.kpool = int(ratio)
+		}
+		if ratio > 0 && ratio != uint64(hp.kpool) && r.err == nil {
+			r.err = fmt.Errorf("sparse attention layers with compress ratios %d and %d: llama.cpp takes one", hp.kpool, ratio)
+		}
+	}
+	if hp.kpool > 0 {
+		top := r.u32("attention.indexer.top_k")
+		hp.idxHeads, hp.idxDim = r.u32("attention.indexer.head_count"), r.u32("attention.indexer.key_length")
+		if r.err == nil && (hp.kpool < 2 || top%hp.kpool != 0 || hp.idxHeads <= 0 || hp.idxDim <= 0) {
+			r.err = fmt.Errorf("unsupported sparse attention: compress ratio %d, budget %d, indexer of %d heads of %d", hp.kpool, top, hp.idxHeads, hp.idxDim)
+		}
+		hp.idxTop = top / hp.kpool
+		hp.qsa = make([]bool, hp.nLayer)
+		for il := range hp.qsa {
+			hp.qsa[il] = il < len(ratios) && ratios[il] > 0
+		}
+	}
+	layers := r.ints("ple.layers", true)
+	if len(layers) == 0 || r.err != nil {
+		return
+	}
+	hp.ple, hp.pleNgram, hp.pleHeadsPerNgram = int(layers[0]), r.u32("ple.ngram_size"), r.u32("ple.heads_per_ngram")
+	hp.pleConvK, hp.pleDim, hp.pleEOS = r.u32("ple.conv_kernel"), r.u32("embedding_length_per_layer_input"), int64(r.u32("ple.eos_token_id"))
+	hp.pleMult, hp.pleOffsets, hp.pleVocab = r.ints("ple.layer_multipliers", false), r.ints("ple.head_offsets", false), r.ints("ple.head_vocab_sizes", false)
+	nh := (hp.pleNgram - 1) * hp.pleHeadsPerNgram
+	switch {
+	case r.err != nil:
+	case len(layers) != 1 || hp.hc < 2 || hp.pleNgram < 2 || hp.pleConvK < 1 || nh*hp.pleDim != hp.embd ||
+		len(hp.pleMult) < hp.pleNgram || len(hp.pleOffsets) < nh || len(hp.pleVocab) < nh:
+		r.err = errQwen4exp
+	}
+	for h := 0; r.err == nil && h < nh; h++ {
+		if hp.pleVocab[h] == 0 || hp.pleOffsets[h]+hp.pleVocab[h] > math.MaxInt32 {
+			r.err = errQwen4exp
+		}
+	}
+}
+
+var errQwen4exp = errors.New("unsupported qwen4exp hyper-connection or PLE metadata")
+
+// pleRows hashes each token's n-grams, the token and the pleNgram-1 before it (prev holds the previous passes' last
+// ones), into rows of the PLE table, as llama.cpp's llm_graph_input_qwen4exp_ple does. A missing predecessor (before
+// the sequence starts) reads as EOS, and so does everything at or before an EOS predecessor.
+func (c *Chunk) pleRows(prev, tokens []int32) []int32 {
+	hp := &c.hp
+	nh := (hp.pleNgram - 1) * hp.pleHeadsPerNgram
+	all := append(append(make([]int32, 0, len(prev)+len(tokens)), prev...), tokens...)
+	rows := make([]int32, nh*len(tokens))
+	ctx := make([]int64, hp.pleNgram)
+	for i := range tokens {
+		p := len(prev) + i
+		ctx[0] = int64(all[p])
+		cut := false
+		for s := 1; s < hp.pleNgram; s++ {
+			t := int64(-1)
+			if !cut && p-s >= 0 {
+				t = int64(all[p-s])
+			}
+			cut = cut || t < 0 || t == hp.pleEOS
+			ctx[s] = t
+			if cut {
+				ctx[s] = hp.pleEOS
+			}
+		}
+		for n := 2; n <= hp.pleNgram; n++ {
+			mixed := uint64(ctx[0]) * hp.pleMult[0]
+			for j := 1; j < n; j++ {
+				mixed ^= uint64(ctx[j]) * hp.pleMult[j]
+			}
+			for g := 0; g < hp.pleHeadsPerNgram; g++ {
+				h := (n-2)*hp.pleHeadsPerNgram + g
+				rows[i*nh+h] = int32(mixed%hp.pleVocab[h] + hp.pleOffsets[h])
+			}
+		}
+	}
+	return rows
+}
+
+// hostTable is the PLE n-gram table, read from the mapped model file on the host: a pass needs only nh rows per token
+// of a table too large for most devices (35 GB in Qwen3.8-Flash-Next's Q5_0), as llama.cpp keeps it too.
+type hostTable struct {
+	mm      []byte // the mapped file, unmapped by Close
+	data    []byte // the table within it
+	typ     C.enum_ggml_type
+	rowSize int
+	dim     int
+}
+
+// mapTable maps the PLE table and checks that every row the n-gram hash can produce lies inside it.
+func mapTable(shards []shard, hp *hparams) (*hostTable, error) {
+	const name = "per_layer_token_embd.weight"
+	i, t := metaTensor(shards, name)
+	if t == nil {
+		return nil, fmt.Errorf("missing tensor %s", name)
+	}
+	need := uint64(0)
+	for h := 0; h < (hp.pleNgram-1)*hp.pleHeadsPerNgram; h++ {
+		need = max(need, hp.pleOffsets[h]+hp.pleVocab[h])
+	}
+	if int(t.ne[0]) != hp.pleDim || uint64(t.ne[1]) < need || C.can_dequantize(t._type) == 0 {
+		return nil, fmt.Errorf("%s is %s [%d, %d], want rows of %d with at least %d of them", name,
+			C.GoString(C.ggml_type_name(t._type)), int64(t.ne[0]), int64(t.ne[1]), hp.pleDim, need)
+	}
+	f, err := os.Open(shards[i].path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	mm, err := syscall.Mmap(int(f.Fd()), 0, int(st.Size()), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return nil, fmt.Errorf("mmap %s: %w", shards[i].path, err)
+	}
+	g := shards[i].g
+	off := int(C.gguf_get_data_offset(g)) + int(C.gguf_get_tensor_offset(g, C.gguf_find_tensor(g, cstr(name))))
+	n := int(C.ggml_nbytes(t))
+	if off+n > len(mm) {
+		syscall.Munmap(mm)
+		return nil, fmt.Errorf("tensor %s lies outside %s", name, shards[i].path)
+	}
+	log.Printf("ggml: the %.2f GB n-gram table stays on the host, read from %s", float64(n)/1e9, shards[i].path)
+	return &hostTable{mm: mm, data: mm[off : off+n], typ: t._type, rowSize: int(C.ggml_row_size(t._type, t.ne[0])), dim: hp.pleDim}, nil
+}
+
+// gather returns the given rows of the table as floats, one after another.
+func (t *hostTable) gather(rows []int32) []float32 {
+	out := make([]float32, len(rows)*t.dim)
+	C.gather_rows(t.typ, (*C.char)(unsafe.Pointer(&t.data[0])), C.size_t(t.rowSize), (*C.int32_t)(unsafe.Pointer(&rows[0])),
+		C.int(len(rows)), C.int64_t(t.dim), (*C.float)(unsafe.Pointer(&out[0])))
+	return out
+}
+
+// buildHC runs the layers on the hc-stream residual: the embedding repeated into every stream on the first chunk,
+// else the previous chunk's streams. It returns the streams, or with head the logits (of the last row when crop).
+func (b *builder) buildHC(x tensor) tensor {
+	c, ctx, hp, T := b.c, b.ctx, &b.c.hp, b.T
+	D, hc := i64(hp.embd), i64(hp.hc)
+	var res tensor
+	if c.HasEmbed() {
+		res = C.ggml_repeat_4d(ctx, C.ggml_reshape_3d(ctx, x, D, 1, i64(T)), D, hc, i64(T), 1)
+	} else {
+		res = C.ggml_reshape_3d(ctx, x, D, hc, i64(T))
+	}
+	if c.ple != nil { // the heads' rows of a token side by side, as get_rows on the table would lay them out
+		b.pleEmb = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(hp.pleDim*(hp.pleNgram-1)*hp.pleHeadsPerNgram), i64(T)))
+	}
+	for i := range c.layers {
+		res = b.layerHC(i, res, i == len(c.layers)-1)
+	}
+	if !b.head {
+		return C.ggml_reshape_2d(ctx, res, D*hc, i64(T))
+	}
+	mixed, _ := b.hcMix(res, &c.hcHead, false) // the final mixer is the output norm
+	return C.ggml_mul_mat(ctx, c.output, mixed)
+}
+
+// layerHC is one block: the PLE where it sits, then each of the token mixer and the FFN reads a mix of the streams and
+// is added back into every stream with that stream's weight. In the last layer of a cropping pass the token mixer
+// still runs every row, for the session's state, and the rest runs the last row only, as in llama.cpp.
+func (b *builder) layerHC(i int, res tensor, last bool) tensor {
+	ctx, L, T := b.ctx, &b.c.layers[i], b.T
+	if L.ple != nil {
+		res = b.ple(i, L.ple, res)
+	}
+	cur, inject := b.hcMix(res, &L.hcAttn, true)
+	if L.recurrent {
+		cur = b.deltaNet(i, L, cur)
+	} else {
+		cur = b.attention(i, L, cur)
+	}
+	if last && b.crop {
+		lastRow := func(t tensor) tensor { return C.ggml_view_2d(ctx, t, t.ne[0], 1, t.nb[1], C.size_t(T-1)*t.nb[1]) }
+		cur, inject = lastRow(cur), lastRow(inject)
+		res = C.ggml_view_3d(ctx, res, res.ne[0], res.ne[1], 1, res.nb[1], res.nb[2], C.size_t(T-1)*res.nb[2])
+	}
+	res = b.hcCombine(res, cur, inject)
+	cur, inject = b.hcMix(res, &L.hcFFN, true)
+	return b.hcCombine(res, b.ffn(L, cur), inject)
+}
+
+// hcMix is build_hc_mix: an RMS norm per stream, a low-rank gate per element, the gated streams' mean as the block
+// input, and with an inject projection the block's write-back weights. Layers use the fused op, as llama.cpp does on
+// backends that have it; the final mixer the plain one.
+func (b *builder) hcMix(x tensor, m *hcMixer, fused bool) (mixed, inject tensor) {
+	ctx, hp := b.ctx, &b.c.hp
+	D, hc, T := x.ne[0], i64(hp.hc), x.ne[2]
+	inv := C.float(1 / float32(hp.hc))
+	xn := C.ggml_mul(ctx, C.ggml_rms_norm(ctx, x, C.float(hp.eps)), C.ggml_reshape_2d(ctx, m.norm, D, hc))
+	xn = C.ggml_reshape_2d(ctx, xn, D*hc, T)
+	var lo tensor
+	if m.downInject != nil { // one matmul, scaled, then the low-rank rows and the inject rows
+		li := C.ggml_scale(ctx, C.ggml_mul_mat(ctx, m.downInject, xn), inv)
+		nlo := li.ne[0] - hc
+		lo = C.ggml_view_2d(ctx, li, nlo, T, li.nb[1], 0)
+		inject = C.ggml_view_2d(ctx, li, hc, T, li.nb[1], C.ggml_row_size(li._type, nlo))
+	} else {
+		lo = C.ggml_scale(ctx, C.ggml_mul_mat(ctx, m.down, xn), inv)
+	}
+	gate := C.ggml_mul_mat(ctx, m.up, C.ggml_silu(ctx, lo))
+	if fused {
+		mixed = C.ggml_dsv4_hc_pre_gated(ctx, C.ggml_reshape_3d(ctx, xn, D, hc, T), C.ggml_reshape_3d(ctx, gate, D, hc, T), inv)
+	} else {
+		gated := C.ggml_reshape_3d(ctx, C.ggml_mul(ctx, xn, C.ggml_sigmoid(ctx, gate)), D, hc, T)
+		stride := C.ggml_row_size(gated._type, D) * C.size_t(hc)
+		mixed = C.ggml_cont(ctx, C.ggml_view_2d(ctx, gated, D, T, stride, 0))
+		for s := C.int64_t(1); s < hc; s++ {
+			mixed = C.ggml_add(ctx, mixed, C.ggml_view_2d(ctx, gated, D, T, stride, C.ggml_row_size(gated._type, D)*C.size_t(s)))
+		}
+		mixed = C.ggml_scale(ctx, mixed, inv)
+	}
+	if m.inject != nil {
+		inject = C.ggml_scale(ctx, C.ggml_mul_mat(ctx, m.inject, xn), inv)
+	}
+	return mixed, inject
+}
+
+// hcCombine is build_hc_combine: every stream adds the block output, weighted by 2*sigmoid of its inject value.
+func (b *builder) hcCombine(res, out, inject tensor) tensor {
+	ctx := b.ctx
+	return C.ggml_dsv4_hc_post(ctx, out, res, C.ggml_scale(ctx, C.ggml_sigmoid(ctx, inject), 2), nil)
+}
+
+// ple is build_ple: the n-gram embedding, gated per stream against the residual, plus a depthwise causal conv over it
+// (dilated by the n-gram size), whose input history each lane's session keeps.
+func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
+	ctx, hp, T := b.ctx, &b.c.hp, i64(b.T)
+	D, hc := i64(hp.embd), i64(hp.hc)
+	hcd := D * hc
+	grouped := func(x, g tensor) tensor { // RMS norm per stream, [embd, hc] gains stored flat
+		return C.ggml_mul(ctx, C.ggml_rms_norm(ctx, C.ggml_reshape_3d(ctx, x, D, hc, T), C.float(hp.eps)), C.ggml_reshape_2d(ctx, g, D, hc))
+	}
+	key := grouped(C.ggml_mul_mat(ctx, w.key, b.pleEmb), w.normKey)
+	value := C.ggml_mul_mat(ctx, w.value, b.pleEmb)
+	s := C.ggml_scale(ctx, C.ggml_sum_rows(ctx, C.ggml_mul(ctx, key, grouped(res, w.normQuery))), C.float(1/math.Sqrt(float64(hp.embd))))
+	mag := C.ggml_sqrt(ctx, C.ggml_clamp(ctx, C.ggml_abs(ctx, s), 1e-6, C.float(math.Inf(1))))
+	gate := C.ggml_sigmoid(ctx, C.ggml_mul(ctx, C.ggml_sgn(ctx, s), mag)) // sigmoid of a signed square root, per stream
+	gated := C.ggml_mul(ctx, C.ggml_repeat_4d(ctx, C.ggml_reshape_3d(ctx, value, D, 1, T), D, hc, T, 1), gate)
+	normalized := C.ggml_reshape_2d(ctx, grouped(C.ggml_reshape_2d(ctx, gated, hcd, T), w.normConv), hcd, T)
+
+	kern, dil := hp.pleConvK, hp.pleNgram
+	hist := i64((kern - 1) * dil)
+	taps := make([]tensor, kern)
+	for k := range taps {
+		wk := C.ggml_reshape_1d(ctx, C.ggml_cont(ctx, C.ggml_view_2d(ctx, w.conv, 1, hcd, w.conv.nb[1], C.size_t(k)*w.conv.nb[0])), hcd)
+		if wk._type != C.GGML_TYPE_F32 {
+			wk = C.ggml_cast(ctx, wk, C.GGML_TYPE_F32)
+		}
+		taps[k] = wk
+	}
+	var convs []tensor
+	for _, ln := range b.lanes {
+		Tl, hs := i64(ln.T), ln.S.pleConv
+		padded := C.ggml_concat(ctx, C.ggml_reshape_3d(ctx, hs, hist, hcd, 1), C.ggml_transpose(ctx, C.ggml_reshape_3d(ctx, b.cols(normalized, ln, 1), hcd, Tl, 1)), 0)
+		b.expand(C.ggml_cpy(ctx, C.ggml_view_3d(ctx, padded, hist, hcd, 1, padded.nb[1], padded.nb[2], C.ggml_row_size(padded._type, Tl)), hs))
+		var conv tensor
+		for k, wk := range taps { // tap k reads (kern-1-k)*dil positions back
+			start := hist - i64((kern-1-k)*dil)
+			shifted := C.ggml_cont(ctx, C.ggml_transpose(ctx, C.ggml_view_3d(ctx, padded, Tl, hcd, 1, padded.nb[1], padded.nb[2], C.ggml_row_size(padded._type, start))))
+			term := C.ggml_mul(ctx, shifted, wk)
+			if conv == nil {
+				conv = term
+			} else {
+				conv = C.ggml_add(ctx, conv, term)
+			}
+		}
+		convs = append(convs, conv)
+	}
+	conv := C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_silu(ctx, b.cat(convs, 1))), D, hc, T)
+	return C.ggml_add(ctx, res, C.ggml_add(ctx, gated, conv))
+}
+
+// qsaInputs are a sparse pass's inputs, shared by its sparse attention layers (llama.cpp's llm_graph_input_kpool for one
+// sequence whose cells are its positions).
+type qsaInputs struct {
+	nb int // complete blocks of kpool positions, the candidates
+	n  int // nb padded as llama.cpp pads it: the top-k sort's network depends on the row length, which
+	// decides between blocks of equal score (a block whose every head's dot product is negative scores 0)
+	blockPos tensor // where each block's pooled key is rotated to: its first position, in each M-RoPE section
+	poolMask tensor // f16 [n, T]: 0 where a token sees a block, -inf elsewhere and on the padding
+	cells    tensor // [kpool, n]: each block's positions, past the last cell for the padding
+	tail     tensor // [kpool-1, T]: each token's positions in its incomplete block, padded with one past the last
+	weights  tensor // the indexer heads' weights, all 1/sqrt(idxDim)
+}
+
+func (b *builder) newQSAInputs(ln *lane) *qsaInputs {
+	ctx, hp, T := b.ctx, &b.c.hp, i64(ln.T)
+	q := &qsaInputs{nb: (ln.pos + ln.T) / hp.kpool}
+	q.n = max(64, (q.nb+64)/64*64) // kpool_pad in llama.cpp's llama-memory-hybrid-idx.cpp
+	q.blockPos = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(4*q.nb)))
+	q.poolMask = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F16, i64(q.n), T))
+	q.cells = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, i64(hp.kpool), i64(q.n)))
+	q.tail = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, i64(hp.kpool-1), T))
+	// the reference sums the heads' rectified scores scaled by 1/sqrt(idxDim), which is the lightning indexer with that
+	// weight on every head
+	q.weights = C.ggml_fill(ctx, C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(hp.idxHeads), T), C.float(1/math.Sqrt(float64(hp.idxDim))))
+	return q
+}
+
+// set fills the inputs of T tokens from position pos0, as llama.cpp's set_input_kpool does for one sequence: block j
+// holds positions [kpool*j, kpool*j+kpool); a token at p sees the blocks that end at or before p, and its tail is p
+// and the positions before it in its own block, (p+1)%kpool of them. Cells at or past n, the mask's length, are
+// skipped by top_k_mask: they pad the padded blocks and tails.
+func (q *qsaInputs) set(hp *hparams, pos0, T, n int) {
+	kp, nb, npool, sentinel := hp.kpool, q.nb, q.n, int32(n)
+	bpos := make([]int32, 4*nb)
+	for i := range bpos {
+		bpos[i] = int32(kp * (i % nb))
+	}
+	cells := make([]int32, kp*npool)
+	for i := range cells {
+		cells[i] = int32(i)
+		if i >= kp*nb {
+			cells[i] = sentinel
+		}
+	}
+	tail, mask := make([]int32, (kp-1)*T), make([]uint16, npool*T)
+	for t := 0; t < T; t++ {
+		p := pos0 + t
+		for k := 0; k < kp-1; k++ {
+			tail[t*(kp-1)+k] = sentinel
+			if k < (p+1)%kp {
+				tail[t*(kp-1)+k] = int32(p - k)
+			}
+		}
+		for j := (p + 1) / kp; j < npool; j++ {
+			mask[t*npool+j] = 0xfc00 // f16 -inf
+		}
+	}
+	setInput(q.blockPos, bpos)
+	setInput(q.cells, cells)
+	setInput(q.tail, tail)
+	setInput(q.poolMask, mask)
+}
+
+// indexer is the sparse-attention indexer's projections of a layer's input: every row's raw key (no norm, no rope:
+// a block's keys are pooled first) and its queries, normed and rotated.
+func (b *builder) indexer(L *layer, cur tensor) (keys, queries tensor) {
+	ctx, hp := b.ctx, &b.c.hp
+	keys = C.ggml_mul_mat(ctx, L.idxK, cur) // [idxDim, T]
+	queries = b.rope(b.norm(C.ggml_reshape_3d(ctx, C.ggml_mul_mat(ctx, L.idxQ, cur), i64(hp.idxDim), i64(hp.idxHeads), i64(b.T)), L.idxQN))
+	return keys, queries
+}
+
+// sparseMask is build_qsa_sel for one lane. Every pass writes the lane's raw indexer keys to its session. A sparse
+// lane then pools each complete block's keys (their mean, normed and rotated to the block's first position), scores
+// the blocks each token sees with the lightning indexer, and keeps the cells of the idxTop best blocks plus the
+// token's tail. In a dense lane no token sees more than idxTop blocks, so it would keep them all: that is the causal
+// mask.
+// ponytail: a sparse lane pools every block again, reading all raw keys of the layer; keep the pooled keys in the
+// session if that shows in long-context decode.
+func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) tensor {
+	ctx, hp := b.ctx, &b.c.hp
+	d, kc := i64(hp.idxDim), ln.S.idx[i]
+	b.setRows(kc, b.cols(keys, ln, 1), ln)
+	q := ln.qsa
+	if q == nil {
+		return ln.mask
+	}
+	rows := C.ggml_view_3d(ctx, kc, d, i64(hp.kpool), i64(q.nb), kc.nb[1], C.size_t(hp.kpool)*kc.nb[1], 0) // [d, kpool, nb]
+	pooled := C.ggml_cont(ctx, C.ggml_view_2d(ctx, rows, d, i64(q.nb), rows.nb[2], 0))
+	for k := 1; k < hp.kpool; k++ {
+		pooled = C.ggml_add(ctx, pooled, C.ggml_view_2d(ctx, rows, d, i64(q.nb), rows.nb[2], C.size_t(k)*rows.nb[1]))
+	}
+	pooled = b.norm(C.ggml_scale(ctx, pooled, C.float(1/float32(hp.kpool))), L.idxKN)
+	pooled = b.ropeAt(C.ggml_reshape_3d(ctx, pooled, d, 1, i64(q.nb)), q.blockPos)
+	pooled = C.ggml_pad(ctx, pooled, 0, 0, C.int(q.n-q.nb), 0)                                    // zero keys for the padding, which the mask hides
+	score := C.ggml_lightning_indexer(ctx, b.cols(queries, ln, 2), pooled, q.weights, q.poolMask) // [n, T]
+	top := C.ggml_top_k(ctx, score, C.int(min(q.n, hp.idxTop)))
+	return C.ggml_top_k_mask(ctx, ln.mask, top, score, q.cells, q.tail)
+}

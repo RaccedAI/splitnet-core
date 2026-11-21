@@ -1,0 +1,101 @@
+package gguf
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// The random tiny qwen4exp of internal/ggml/testdata/tiny_qwen4exp.py and its split copy (see internal/ggml's tests).
+const (
+	tiny      = "../../models/tiny-qwen4exp/tiny-qwen4exp.gguf"
+	tinySplit = "../../models/tiny-qwen4exp-split/tiny-qwen4exp-00003-of-00004.gguf"
+)
+
+// TestChunk writes three chunk files of the tiny model and reads them back: each holds the tensors Keep picks for its
+// layers, byte for byte, carries its range, model id and vocabulary size, and has the whole model's config hash, as
+// the model's split files do. A chunk file gives chunks of its own layers only, and no range may put the PLE layer
+// outside the first chunk. ggml's tests load such files and check their logits.
+func TestChunk(t *testing.T) {
+	if _, err := os.Stat(tiny); err != nil {
+		t.Skip("needs " + tiny)
+	}
+	f, err := Open(tiny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.Arch != "qwen4exp" || f.NLayers != 8 || f.Hidden != 4*128 || f.PLE != 1 || f.Tied || f.Layer0 != 0 || f.Layer1 != 8 || f.Model != "" {
+		t.Fatalf("read %+v", *f)
+	}
+	if err := f.CheckRange(1, 4); err == nil {
+		t.Error("a chunk without layer 0 holding the PLE layer 1 was accepted")
+	}
+	dir := t.TempDir()
+	for _, r := range [][2]int{{0, 2}, {2, 5}, {5, 8}} {
+		im, err := f.Chunk(r[0], r[1], "tiny")
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, fmt.Sprintf("chunk%d.gguf", r[0]))
+		if err := im.WriteFile(path, nil); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if c.Layer0 != r[0] || c.Layer1 != r[1] || c.Model != "tiny" || c.Vocab != f.Vocab || c.NLayers != 8 || c.Hidden != f.Hidden || c.ConfigHash() != f.ConfigHash() {
+			t.Errorf("chunk %v read as layers [%d,%d) of %d, model %q, vocab %d (want %d), hidden %d (want %d), same hash %v", r, c.Layer0, c.Layer1,
+				c.NLayers, c.Model, c.Vocab, f.Vocab, c.Hidden, f.Hidden, c.ConfigHash() == f.ConfigHash())
+		}
+		want := map[string][]byte{}
+		for _, ti := range f.tensors {
+			if Keep(ti.name, r[0], r[1], f.NLayers, f.Tied, f.PLE) {
+				want[ti.name] = ti.data
+			}
+		}
+		if len(c.tensors) != len(want) {
+			t.Errorf("chunk %v holds %d tensors, want %d", r, len(c.tensors), len(want))
+		}
+		for _, ti := range c.tensors {
+			if w, ok := want[ti.name]; !ok || len(ti.data) < len(w) || !bytes.Equal(ti.data[:len(w)], w) {
+				t.Errorf("chunk %v: tensor %s is not the source's", r, ti.name)
+			}
+		}
+		if _, err := c.Chunk(r[0], r[1], "tiny"); err != nil {
+			t.Errorf("chunk %v of itself: %v", r, err)
+		}
+		if _, err := c.Chunk(0, 8, "tiny"); err == nil {
+			t.Errorf("chunk %v gave all 8 layers", r)
+		}
+	}
+	if s, err := Open(tinySplit); err == nil {
+		if s.Path != filepath.Join(filepath.Dir(tinySplit), "tiny-qwen4exp-00001-of-00004.gguf") || s.ConfigHash() != f.ConfigHash() || len(s.tensors) != len(f.tensors) {
+			t.Errorf("the split copy opens as %s with %d tensors, same hash %v", s.Path, len(s.tensors), s.ConfigHash() == f.ConfigHash())
+		}
+		s.Close()
+	}
+}
+
+// TestTruncated checks that a cut-off file is an error, not a panic.
+func TestTruncated(t *testing.T) {
+	b, err := os.ReadFile(tiny)
+	if err != nil {
+		t.Skip("needs " + tiny)
+	}
+	dir := t.TempDir()
+	for _, n := range []int{3, 4, 23, 24, 1000, 1 << 20, len(b) / 2} {
+		path := filepath.Join(dir, fmt.Sprintf("cut%d.gguf", n))
+		if err := os.WriteFile(path, b[:n], 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if f, err := Open(path); err == nil {
+			f.Close()
+			t.Errorf("the first %d bytes opened", n)
+		}
+	}
+}

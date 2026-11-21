@@ -1,0 +1,94 @@
+# What is not in splitmeshai
+
+Four lists: what splitnet had and this implementation leaves out, what meshpocai had and this one did not take, what
+is planned and not built, and what was built and not verified. Each entry says why, or what to do when it is wanted.
+The measurements behind the claims are in the README's last section.
+
+## 1. Left out of splitnet
+
+Dropped on purpose. The code is still in `~/splitnet`.
+
+| What | Why, and what replaces it |
+|---|---|
+| The own-kernel `gpu` engine (splitnet's Metal and CUDA kernels) and `consumer -engine` | You chose ggml and GGUF only. There is one engine, so no flag |
+| The MLX safetensors loader and every MLX 4-bit model dir | Same choice. Models are GGUF files |
+| `quantize` (an unquantized Hugging Face checkpoint to 4 bits) | It wrote MLX files. Quantized GGUFs are downloaded |
+| `consumer -prefill fp16` and `-kv fp16` | Options of the dropped engine. ggml keeps the KV cache as it does |
+| Built-in web search (`web_search_options`, `-search-key`, `-tool-rounds`) and the capture of the model's tool calls | You chose to leave it out. `tools` in a request is a 400, a `tool` message is refused, and `/health` has no `features` |
+| `deploy.sh`, `package.sh`, `vast.sh` | You chose to leave the ops scripts out. `build.sh` and `run.sh` remain, and the README's Build section has the Linux recipe |
+| The bridge driving every hop (`Consumer.Forward`) and sampling | Replaced by the ring: consumers hand frames to each other and the head samples. `sample_ns` and `round` are gone from the trace |
+| The bridge's `-ping` loop | Every connection now carries heartbeats both ways (5 s idle, dead after 20 s of silence) |
+| `bridge -batch` | Renamed `-pass` (prompt tokens per pass) |
+| A session being evicted when a consumer is over `-max-sessions` | A consumer now refuses one more session, and the bridge routes around it |
+| Rerunning a lost request only when nothing was sent yet | A lost session is now replayed from its tokens at any point, up to three times |
+| Compatibility with splitnet's network | Nothing speaks the old protocol, and state is in `~/.splitmesh`, not `~/.splitnet`. A splitnet bridge and this one cannot be mixed. Chunk files are compatible: they keep the `splitnet.*` metadata keys |
+
+Changed without being dropped, and worth knowing when reading old numbers: a trace hop's `ns` used to be the bridge's
+round trip to the consumer; it is now the time the frame spent at the stage, and the time between stages is
+`link_ns`. A consumer's id is now `<bridge fingerprint>:<key fingerprint>-<n>`.
+
+## 2. Not taken from meshpocai
+
+| What | Why |
+|---|---|
+| The low-TTL hole punch, for NATs that ban a sender after an unsolicited packet | Cutting it made link signalling one message instead of three. Such pairs stay on the relay |
+| The ICMP watcher that proved the low-TTL primers died on the way | It only served the low-TTL punch, and needed root |
+| The delay-based transfer window (its LEDBAT-like pacing of block requests) | A frame on a link is at most 64 blocks, all sent at once, so there is nothing to pace. Anything larger takes the relay |
+| Rounds, epochs and re-splitting the model among the peers present | Here a consumer hosts the layer range it was started with, as in splitnet |
+| The JSON-lines control plane and its telemetry events | The consumer's one TLS connection to its bridge carries the control messages |
+| Ping and pong datagrams | A message's acknowledgement gives the round trip |
+| The QEMU NAT lab | Not ported. The tests force the NAT kinds on loopback instead, and one run crossed two real NATs |
+
+## 3. Planned, not built
+
+From your note for later:
+
+| What | Where it would go |
+|---|---|
+| Prefetching and overlapping hops (hiding network latency) | One frame is under way per session today. A stage's loop in `internal/consumer/stage.go` and the position check are what would change |
+| Speculative decoding (using results locally before they are confirmed) | The head samples in `stage.close`; a draft model would sit next to it |
+| FP4 or binary compression of what goes between stages | A frame has an encoding byte (`wire.EncRaw` is the only value). Hidden states go as float32 |
+| Manual steering of the routers | The host-side pick (`internal/ggml/pick.go`, `Chunk.pickOnHost`) is the place: it sees every router's scores before the experts run |
+
+Found while building, and left for later:
+
+| What | Today |
+|---|---|
+| Large frames over direct links (the passes of a prompt, chunk downloads) | They take the relay. It needs a real congestion window |
+| Pulling a chunk from a consumer of another bridge | Refused with a message naming that bridge: pull from it |
+| Routing between bridges that do not peer, beyond a session's home | Two bridges reach each other only directly or through the home of the session. Nothing is advertised onward |
+| Choosing a path by network distance | The bridge picks the fewest hops and the least busy consumer. It does not know which consumers are near each other |
+| IPv6 for direct links | STUN, NAT-PMP and the links are IPv4. A consumer that reaches its bridge over IPv6 only stays on the relay |
+| New keys for a long-lived link | A link stops carrying messages after 2^30 data datagrams (days of full load); they take the relay until a consumer restarts |
+| Link keys vouched for by the consumers' own keys | The bridge passes the X25519 keys on and is trusted not to swap them |
+| A window against replayed datagrams | A replayed frame is dropped by its position; a replayed probe can keep a dead link looking alive until its next message times out |
+| Client tool calling | Not supported. The chat template code no longer renders tools |
+| Authentication of the chat endpoints | None, as in splitnet. Put a proxy in front |
+| Incentives, and checking another machine's work | A session can be replayed with the same seed and gives the same tokens, which is the hook. Nothing checks |
+| Passes that shrink while other sessions decode | One engine queue per consumer: a decode step waits behind a 128-token pass (measured: 9 ms becomes 88). `bridge -pass` is the only knob |
+| Finding the NAT's address properly | `/proc/net/route` on Linux, else a guess (`x.y.z.1`). `-natpmp <address>` names it. No PCP or UPnP |
+| Releasing a NAT port mapping at exit | It runs out by itself (an hour at most) |
+| More than three peer bridges or pull clients in the UI's graph | A fourth runs off the left edge |
+
+The smaller shortcuts are marked `ponytail:` in the code, each with its ceiling and the way up.
+
+## 4. Built, not verified
+
+| What | How far it was checked |
+|---|---|
+| NAT-PMP against a real gateway | Only against the test's own gateway. The one real router asked (a home router) refused the request, and the consumer fell back to hole punching as it should |
+| Hole punching | One pair of real NATs: a home router and a rented host's container NAT. Other kinds (symmetric NATs, carrier-grade NAT) were not met |
+| Links under real packet loss | Loss, duplication and reordering were injected on loopback. The one run across the internet lost too little to exercise repair |
+| Warm frames | Tested that they flow along relayed edges and stop with the session. Their effect on step time needs a distant relay and large frames, which was not set up |
+| Federation across machines | Two and three bridges in one process (tests) and two on one machine (`FED=1`). Never across two hosts |
+| A consumer dying under a real session | Tested with stand-in engines on a real bridge, and the server's replay with a stand-in bridge. Not with a real model |
+| Per-layer slot counts on a real model's speed | The allocator reproduces the research repo's stored result for Flash-Next, and the engine gives the same logits with unequal slots (Metal and V100). Whether prompts get faster or slower end to end was not measured |
+| Qwen3.8-Flash-Next (`qwen4exp`) end to end | The engine's tests pass on the tiny `qwen4exp` models in three layouts. The 120 GB model itself was not run in this implementation |
+| CUDA beyond one Tesla V100 | One card, one host. No other GPU, no multi-GPU host (`GPUS=n` in `run.sh` is untested here) |
+| The last change to `TestHostRouting` | It now holds one copy of the model at a time, so it fits a 32 GB Mac. That arrangement ran on Metal; on the V100 the same checks ran in their earlier arrangement |
+| Long runs | Nothing ran for hours: NAT mappings kept alive by the 20 s announcements, reconnects after long outages, memory over time |
+| A security review | None. The mesh tests cover tampered, forged and replayed datagrams; nobody attacked it |
+
+On CUDA the host-side pick and the device's own top-k disagree where two experts' scores are closer than the
+rounding of their softmax: on the 35B-A3B in 2 of 10000 picks. The outputs then differ like those of two pass sizes
+do there (logits up to 0.5 apart, the same best token). `TestHostRouting` documents and bounds it.

@@ -1,0 +1,210 @@
+package bridge
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"splitmeshai/internal/wire"
+)
+
+// quiet reports whether no consumer of the bridge is a stage of a session any more.
+func (n *network) quiet() bool {
+	for _, c := range n.b.registry.own() {
+		if c.sessions.Load() != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Two bridges that peer share their consumers: a session of either runs through both, its frames over direct links
+// between consumers of different bridges once those are up, and a bridge that leaves takes the sessions through its
+// consumers with it.
+func TestFederation(t *testing.T) {
+	a := newNetwork(t)
+	b := a.bridge("bridge2")
+	b.dials(a)
+	a.startConsumer("c1", 0, 8, direct, wide(300))
+	b.startConsumer("c2", 8, 16, direct, wide(300), slow(time.Millisecond))
+	a.startConsumer("c3", 16, 24, direct, wide(300))
+	srvA, srvB := a.server("server"), b.server("server2")
+	a.awaitComplete(true)
+	b.awaitComplete(true)
+	await(t, "the announcements", func() bool {
+		for _, n := range []*network{a, b} {
+			for _, g := range n.b.Composition().Models[0].Chunks {
+				if g.Consumers[0].NAT != wire.NATDirect {
+					return false
+				}
+			}
+		}
+		return true
+	})
+
+	// Each bridge lists the other as a peer, and the consumer it only knows through it as that bridge's.
+	comp := a.b.Composition()
+	if len(comp.Peers) != 1 || comp.Peers[0].ID != b.b.fp || comp.Peers[0].Role != "bridge" || comp.Peers[0].Host == "" {
+		t.Fatalf("the home bridge's peers: %+v", comp.Peers)
+	}
+	for i, g := range comp.Models[0].Chunks {
+		want := map[bool]string{true: b.b.fp, false: ""}[i == 1]
+		if c := g.Consumers[0]; c.Bridge != want || strings.HasPrefix(c.ID, b.b.fp+":") != (i == 1) || c.Addr != "" && i == 1 {
+			t.Errorf("chunk %d: consumer %+v, want it attached to bridge %q", i, c, want)
+		}
+	}
+	if peers := b.b.Composition().Peers; len(peers) != 1 || peers[0].ID != a.b.fp {
+		t.Fatalf("the other bridge's peers: %+v", peers)
+	}
+
+	// A session of each bridge, through the consumers of both.
+	sa := generate(t, srvA, []int32{1, 2, 3}, 12)
+	if !slices.Equal(sa.ids(), echo(3, 12)) || len(sa.path) != 3 || !strings.HasPrefix(sa.path[1], b.b.fp+":") || !strings.HasPrefix(sa.path[0], a.b.fp+":") {
+		t.Fatalf("a session of the first bridge: tokens %v (want %v), path %v", sa.ids(), echo(3, 12), sa.path)
+	}
+	sb := generate(t, srvB, []int32{4}, 40)
+	if !slices.Equal(sb.ids(), echo(4, 40)) || sb.end.Why != wire.WhyLength {
+		t.Fatalf("a session of the second bridge: tokens %v, ended %+v", sb.ids(), sb.end)
+	}
+	// By now the links are up: the hidden states of the last steps went from consumer to consumer, across bridges.
+	for _, tk := range sb.got[30:] {
+		if len(tk.Hops) != 3 || !tk.Hops[1].Direct || !tk.Hops[2].Direct {
+			t.Fatalf("a late step's hops: %+v", tk.Hops)
+		}
+	}
+	await(t, "the consumers to be free again", func() bool { return a.quiet() && b.quiet() })
+
+	// The second bridge leaves in the middle of a session of the first: the session is lost (its server would replay
+	// it), the bridge's consumer is gone from the first one's view, and the model is incomplete.
+	long, err := start(srvA, []int32{1}, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := long.read(5); err != nil {
+		t.Fatal(err)
+	}
+	b.stop()
+	if err := long.read(2001); err != nil || long.end.Why != wire.WhyLost || !strings.HasPrefix(long.end.Err, wire.ErrSessionLost) {
+		t.Fatalf("after the peer left: %v, ended %+v after %d tokens", err, long.end, len(long.got))
+	}
+	long.free()
+	a.awaitComplete(false)
+	if comp := a.b.Composition(); len(comp.Peers) != 0 || len(comp.Models[0].Chunks) != 2 {
+		t.Errorf("after the peer left: peers %+v, %d chunks", comp.Peers, len(comp.Models[0].Chunks))
+	}
+	await(t, "the first bridge's consumers to be free again", a.quiet)
+}
+
+// Two bridges that only peer with a third reach each other's consumers through it, for its sessions: every frame
+// between them goes by way of the session's home.
+func TestFederationViaHome(t *testing.T) {
+	home := newNetwork(t)
+	x, y := home.bridge("x"), home.bridge("y")
+	x.dials(home)
+	y.dials(home)
+	x.startConsumer("c1", 0, 12)
+	y.startConsumer("c2", 12, 24, slow(time.Millisecond))
+	srv := home.server("server")
+	home.awaitComplete(true)
+	if len(x.b.Composition().Peers) != 1 || len(y.b.Composition().Models) != 1 || y.b.Composition().Models[0].Complete {
+		t.Fatalf("the outer bridges see more than their own consumers and the home: %+v", y.b.Composition())
+	}
+	s := generate(t, srv, []int32{1, 2, 3}, 30)
+	if !slices.Equal(s.ids(), echo(3, 30)) || !strings.HasPrefix(s.path[0], x.b.fp+":") || !strings.HasPrefix(s.path[1], y.b.fp+":") {
+		t.Fatalf("tokens %v (want %v), path %v", s.ids(), echo(3, 30), s.path)
+	}
+	// Two sessions at once, and both bridges' consumers are free again when they are over.
+	s1, err1 := start(srv, []int32{5}, 20)
+	s2, err2 := start(srv, []int32{6}, 20)
+	if err1 != nil || err2 != nil {
+		t.Fatal(err1, err2)
+	}
+	if err := s1.read(21); err != nil || !slices.Equal(s1.ids(), echo(5, 20)) {
+		t.Fatalf("the first of two: %v, %v", s1.ids(), err)
+	}
+	if err := s2.read(21); err != nil || !slices.Equal(s2.ids(), echo(6, 20)) {
+		t.Fatalf("the second of two: %v, %v", s2.ids(), err)
+	}
+	s1.free()
+	s2.free()
+	await(t, "the consumers to be free again", func() bool { return x.quiet() && y.quiet() })
+	await(t, "the bridges to forget the sessions' edges", func() bool {
+		left := 0
+		for _, n := range []*network{home, x, y} {
+			n.b.edges.mu.Lock()
+			left += len(n.b.edges.m)
+			n.b.edges.mu.Unlock()
+		}
+		return left == 0
+	})
+}
+
+// Two bridges that dial each other end up with one connection, the one the bridge with the lower fingerprint dialed,
+// and it works.
+func TestPeersDialEachOther(t *testing.T) {
+	a := newNetwork(t)
+	b := a.bridge("bridge2")
+	a.dials(b)
+	b.dials(a)
+	a.startConsumer("c1", 0, 12)
+	b.startConsumer("c2", 12, 24)
+	srv := a.server("server")
+	a.awaitComplete(true)
+	settled := func() bool {
+		pa, pb := a.b.peerOf(b.b.fp), b.b.peerOf(a.b.fp)
+		return pa != nil && pb != nil && pa.dialed == (a.b.fp < b.b.fp) && pb.dialed == (b.b.fp < a.b.fp)
+	}
+	await(t, "the two to agree on a connection", settled)
+	time.Sleep(3 * redialPeer / 2) // the loser of the two dials would try again by now, if it did
+	if !settled() || len(a.b.peerList()) != 1 || len(b.b.peerList()) != 1 {
+		t.Fatalf("the peers did not keep the lower fingerprint's connection")
+	}
+	a.awaitComplete(true)
+	if s := generate(t, srv, []int32{1, 2, 3}, 8); !slices.Equal(s.ids(), echo(3, 8)) {
+		t.Fatalf("tokens %v, want %v", s.ids(), echo(3, 8))
+	}
+}
+
+// A peer speaks for its own consumers only: of what it tells, a node under another bridge's name, one that repeats,
+// and one that no consumer could be are left out; a consumer it stops listing leaves.
+func TestPeerSnapshot(t *testing.T) {
+	ev := newEvents(time.Now)
+	r := newRegistry("aaaa", ev, time.Now)
+	p := &peer{fp: "bbbb"}
+	told := func(id string, l0, l1 int) wire.Node {
+		info := echoInfo("far", l0, l1)
+		info.ID, info.Addr = id, "203.0.113.5:999"
+		return wire.Node{Info: info, Sessions: 3, Joined: time.Now(),
+			Announce: &wire.Announce{Addr: "203.0.113.5:4000", Local: "10.0.0.2:4000", Kind: wire.NATStun, Pub: make([]byte, 32)}}
+	}
+	bad := told("bbbb:k-9", 8, 16)
+	bad.Info.Hidden = 0
+	odd := told("bbbb:k-3", 16, 24)
+	odd.Announce.Kind = "teleport"
+	r.sync(p, []wire.Node{told("bbbb:k-1", 0, 8), told("aaaa:k-2", 8, 16), told("cccc:k-1", 8, 16), told("bbbb:k-1", 8, 16), bad, odd}, time.Now())
+	if len(r.byID) != 2 || len(r.of(p)) != 2 {
+		t.Fatalf("registered %d nodes, want the peer's two", len(r.byID))
+	}
+	n := r.get("bbbb:k-1")
+	if n == nil || n.local() || n.sessions.Load() != 3 || n.info.Addr != "" || n.info.Layers.Layer1 != 8 || n.status().Bridge != "bbbb" || n.status().NAT != wire.NATStun {
+		t.Fatalf("the peer's consumer: %+v", n)
+	}
+	if o := r.get("bbbb:k-3"); o == nil || o.announced() != nil {
+		t.Errorf("a consumer with a bad announcement: %+v", o)
+	}
+	// Another connection may not take over a node that this one told of.
+	q := &peer{fp: "bbbb"}
+	r.sync(q, []wire.Node{told("bbbb:k-1", 0, 8)}, time.Now())
+	if r.get("bbbb:k-1").peer != p || len(r.of(q)) != 0 {
+		t.Error("a second connection took over the first one's consumer")
+	}
+	var dropped []string
+	r.onDrop = func(n *node) { dropped = append(dropped, n.id) }
+	one := told("bbbb:k-1", 0, 8)
+	one.Sessions = 0
+	r.sync(p, []wire.Node{one}, time.Now())
+	if !slices.Equal(dropped, []string{"bbbb:k-3"}) || r.get("bbbb:k-1").sessions.Load() != 0 {
+		t.Errorf("after the next snapshot: dropped %v, sessions %d", dropped, r.get("bbbb:k-1").sessions.Load())
+	}
+}

@@ -1,0 +1,42 @@
+package consumer
+
+// Session is one sequence's state on the engine: its next position and the device memory it holds. The consumer
+// releases every session it creates exactly once.
+type Session interface {
+	Pos() int
+	Bytes() int64
+	BytesAt(n int) int64 // what the session will hold once it reaches n positions, cache growth included
+	Release()
+}
+
+// Request is one session's share of an engine pass: T tokens (Tokens on the chunk with the embedding, else T*Hidden
+// floats of X) at the session's position, and what to return for the last row. Head asks the chunk with the output
+// layer for it: the TopK best candidates below MaxToken (0: no limit) when TopK > 0, in falling order of logit, else
+// every logit. The engine fills Hidden (Head false), Logits (Head, TopK 0) or TopIDs and TopLogits (Head, TopK > 0),
+// or Err when it rejected this request.
+type Request struct {
+	Session  Session
+	Tokens   []int32
+	X        []float32
+	T        int
+	Head     bool
+	TopK     int
+	MaxToken int32
+
+	Hidden, Logits []float32
+	TopIDs         []int32
+	TopLogits      []float32
+	Err            error
+}
+
+// Engine runs a chunk's layers. The consumer calls it from one goroutine at a time.
+type Engine interface {
+	// NewSession allocates the state of a new sequence at position 0.
+	NewSession() (Session, error)
+	// Forward runs every request of batch in one pass and advances each session by its T. len(batch) > 1 only when
+	// every T == 1, the sessions are distinct and they share Head and MaxToken. A request the engine rejects gets Err; a
+	// non-nil return means the device failed (the sessions are undefined then), and the consumer stops.
+	Forward(batch []*Request) error
+	// KVBytesPerPos is the device memory one more position costs a session.
+	KVBytesPerPos() int64
+}

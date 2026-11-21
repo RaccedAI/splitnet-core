@@ -1,0 +1,149 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/rpc"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"splitmeshai/internal/auth"
+	"splitmeshai/internal/wire"
+)
+
+// tlsBridge is a bridge listening on 127.0.0.1 that admits server keys according to verdict and serves fb to them.
+func tlsBridge(t *testing.T, fb *fakeBridge, verdict *atomic.Int32) string {
+	key, err := auth.LoadKey(filepath.Join(t.TempDir(), "key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	adm := &auth.Admitter{Key: key, Decide: func(p auth.Peer) auth.Verdict {
+		if p.Role != auth.RoleServer {
+			return auth.Refused
+		}
+		return auth.Verdict(verdict.Load())
+	}}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				c, _, err := adm.Admit(conn)
+				if err != nil {
+					return
+				}
+				srv := rpc.NewServer()
+				srv.RegisterName("Bridge", fb)
+				srv.ServeConn(c)
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// New loads everything from the model dir and the key files, and dials the bridge over TLS only when asked.
+func TestNew(t *testing.T) {
+	testTokenizer(t) // skips without the model
+	fb := newFake(t)
+	var verdict atomic.Int32
+	verdict.Store(int32(auth.Pending))
+	dir := t.TempDir()
+	cfg := Config{ModelDir: modelDir, BridgeAddr: tlsBridge(t, fb, &verdict), KeyFile: filepath.Join(dir, "key"),
+		AdminToken: filepath.Join(dir, "admin_token"), MaxBody: 1 << 20, MaxPromptTokens: 100, MaxTokensLimit: 10,
+		DefaultMaxTokens: 1000, MaxConcurrent: 1}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := filepath.Base(modelDir) // a model file's id is its directory's name
+	if s.model != id || s.cfg.DefaultMaxTokens != 10 || s.nlayers != 24 || len(s.ids.eos) < 2 {
+		t.Errorf("model %q (want %q), default max_tokens %d, %d layers, end tokens %v", s.model, id, s.cfg.DefaultMaxTokens, s.nlayers, s.ids.eos)
+	}
+	if fi, err := os.Stat(cfg.AdminToken); err != nil || fi.Mode().Perm() != 0o600 || len(s.adminToken) != 64 {
+		t.Errorf("admin token file %v, %v", fi, err)
+	}
+	key, err := auth.LoadKey(cfg.KeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb.mu.Lock()
+	fb.comp = wire.Composition{Models: []wire.ModelComposition{{ID: id, NLayers: 24, Complete: true}}}
+	fb.mu.Unlock()
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	health := func() (int, string, string) {
+		code, b := do(t, http.MethodGet, ts.URL+"/health", nil, "")
+		var h struct {
+			Status string
+			Error  *apiError
+		}
+		json.Unmarshal(b, &h)
+		msg := ""
+		if h.Error != nil {
+			msg = h.Error.Message
+		}
+		return code, h.Status, msg
+	}
+	if code, status, msg := health(); code != 503 || status != "bridge_unauthorized" || !strings.Contains(msg, auth.Public(key)) {
+		t.Errorf("pending key: HTTP %d %s %q", code, status, msg)
+	}
+	verdict.Store(int32(auth.Admitted))
+	if code, status, msg := health(); code != 200 || status != "ok" {
+		t.Errorf("admitted key: HTTP %d %s %q", code, status, msg)
+	}
+	if _, err := os.Stat(auth.KnownBridges(cfg.KeyFile)); err != nil { // the bridge's key, pinned on first contact
+		t.Error(err)
+	}
+}
+
+// Run serves until its context ends, then shuts down even with an event stream open.
+func TestRun(t *testing.T) {
+	fb := newFake(t)
+	s, _ := newTest(t, fb, nil)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.Listen = ln.Addr().String()
+	ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- s.Run(ctx) }()
+	var resp *http.Response
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if resp, err = http.Get("http://" + s.cfg.Listen + "/v1/events"); err == nil || time.Now().After(deadline) {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if line, _ := bufio.NewReader(resp.Body).ReadString('\n'); !strings.Contains(line, kindHello) {
+		t.Fatalf("first line %q", line)
+	}
+	cancel()
+	select {
+	case err := <-ran:
+		if err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return")
+	}
+}

@@ -1,0 +1,319 @@
+# splitmeshai
+
+One large language model, run by many ordinary machines. A model is cut into layer ranges; each machine hosts one
+range on its GPU and passes its result straight to the machine with the next range, and the last one picks the token
+and hands it back to the first. Nobody holds the whole model, and nobody has to: a 35B mixture of experts runs across
+two cards that could not load it alone.
+
+The idea, from the product notes this implementation follows: AI the way torrents work. You seed a slice of a model
+and run the whole thing together with others. The machines are yours or those of people you chose, every one is
+approved by a person before it joins, and nothing leaves that circle. There is no meter and no policy that changes
+under you. What a network computes can be run again and checked, and the open problems (how to split, what to send,
+how to keep it fast across the internet) are worked on in the open.
+
+The Go code has no third-party modules. The GPU work goes through [ggml](https://github.com/ggml-org/ggml)
+by cgo: Metal on macOS, CUDA on Linux. Models are GGUF files of the Qwen3.5 and Qwen3.8 families, dense or mixtures of
+experts. It serves an OpenAI-compatible API and a web UI.
+
+What was left out of this implementation, what is planned and what has not been verified is in
+[docs/LEFT-OUT.md](docs/LEFT-OUT.md).
+
+## Quick start
+
+```sh
+brew install ggml go node          # macOS; Linux: see Build
+mkdir -p models/Qwen3.5-0.8B-Q4_K_M && cd models/Qwen3.5-0.8B-Q4_K_M
+curl -LO https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/main/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
+for f in config.json tokenizer.json tokenizer_config.json chat_template.jinja; do
+  curl -LO https://huggingface.co/Qwen/Qwen3.5-0.8B/resolve/main/$f
+done
+cd ../.. && ./run.sh models/Qwen3.5-0.8B-Q4_K_M 3
+```
+
+A model dir is one `.gguf` file (or the shards of a split one) next to the config, tokenizer and chat template files
+of the model's original repository, which the server reads.
+
+`run.sh` builds everything and starts a bridge, three consumers that share this machine's GPU, and the server with
+the web UI on <http://localhost:8080/>. `FED=1 ./run.sh ...` starts two bridges that peer, with every second consumer
+on the second one. `DIRECT=0` keeps every frame on the relay. The file's header lists the other switches.
+
+```sh
+curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Name three primary colors."}], "temperature": 0}'
+```
+
+## How it works
+
+| Binary | What it does |
+|---|---|
+| `consumer` | Hosts one layer range of a model on the GPU, or only seeds its files. One connection to its bridge, one UDP socket for links to other consumers |
+| `bridge` | Admits everything that connects, knows who hosts what, plans each session's path, helps consumers link up, relays what cannot go direct, peers with other bridges, relays downloads |
+| `server` | The OpenAI-compatible HTTP API: tokenizer, chat template, streaming, replay of lost sessions; serves the web UI |
+| `split`, `pull` | Cut a GGUF model into chunk files; fetch a model from Hugging Face or one chunk through a bridge |
+
+**A session.** The server sends the prompt's tokens to its bridge. The bridge picks one consumer per layer range (the
+chain with the fewest hops, the least busy consumer of each range, one of its own before a peer's), tells each one
+its place (`Assign`) and, once all have answered, hands the prompt to the first. From there the consumers run the
+session among themselves, as a ring. The first cuts the prompt into passes of 128 tokens. Each stage runs its layers
+and hands the hidden states to the next. The last stage, the head, samples the token, reports it to the bridge and
+sends it to the first stage, which starts the next step. The bridge is not in that loop. The server long-polls the
+bridge for the tokens and streams them.
+
+One frame is under way per session at any time, and each frame carries its position. A stage drops a frame behind its
+position and ends the session on a gap, so a frame that arrives twice is harmless.
+
+**Links.** Every consumer opens one UDP socket and asks its bridge which address it sends from (STUN, on the UDP port
+with the number of the bridge's TCP port). Behind a NAT it also asks the NAT for a port mapping (NAT-PMP). When a
+session runs through two consumers, their bridge tells both how to reach the other. One that can be dialled waits
+for the other; two behind NATs send at once to punch a hole; two behind the same NAT also try each other's own
+address. Every datagram is sealed with AES-256-GCM under keys that only the two consumers have (X25519), so a bridge
+can neither read nor forge a link's traffic.
+
+A frame of up to 64 KiB (any decode step) goes over the link as blocks of 1 KiB, all at once; the receiver asks once
+for what is missing and confirms the whole. A frame that is not confirmed in time is sent again through the bridge,
+and two in a row take the link down until the two ends find each other again. Larger frames (the passes of a prompt)
+and consumers without a link use the relay. A frame of one datagram is sent both ways at once. While an edge is
+relayed, a tiny warm frame goes along it ten times a second, so that no TCP connection on the way falls back to its
+starting window between two steps.
+
+**Federation.** `bridge -peer host:port` connects two bridges. Each tells the other of its own consumers, and a
+session of either may then run through both. The bridge whose server started a session is its home: it plans, signals
+the links and collects the tokens, and the other bridge passes messages on to its consumers. Two bridges that only
+share a peer reach each other's consumers through it, for its sessions. A bridge relays a frame only along an edge of
+a session it knows, and a peer only speaks for its own consumers.
+
+**Trust.** Peering with a bridge means trusting the consumers it admits with your users' prompts, and it trusting
+yours. A bridge is trusted to pass consumers' link keys on unchanged. The chat endpoints take no token: put a proxy
+in front of a server that faces the internet.
+
+**When something fails.** A consumer or a peer bridge that goes away takes its sessions with it. The server then
+starts a new session from the prompt and the tokens it already has, and the answer continues in the same HTTP
+response (up to three times). The sampler draws step k from the request's seed and k alone, so the new head
+continues the same sequence. A session without progress for `-stall` counts as lost too.
+
+**Mixtures of experts.** `-gpu-weights 8GiB` keeps only as many of each layer's routed experts on the GPU as fit, and
+loads the others from the mapped file when a token picks them. `-slot-profile layers.csv` gives the layers that load
+more a larger share (the file comes from the routing recordings of splitnet-moe-research). `-expert-bias 0.5` makes
+the router lean to the experts that are already on the GPU: far fewer loads for a small change in the output. With a
+bias the picks are made on the host, between two parts of the pass: the place where steering will go.
+
+## Setup
+
+### Build
+
+`./build.sh` builds `bin/{bridge,consumer,server,split,pull}` and the web UI (when npm is installed). The consumer
+needs ggml where pkg-config finds it: `brew install ggml` on macOS; on Linux, ggml v0.29.0 built with
+`cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70` (70: V100) and installed to `/usr/local`. Without ggml
+everything still builds, and a consumer can only seed files.
+
+### Run the processes by hand
+
+```sh
+bin/bridge                                                              # :7100, TCP and UDP
+bin/consumer -model models/Qwen3.5-0.8B-Q4_K_M -layers 0:12
+bin/consumer -model models/Qwen3.5-0.8B-Q4_K_M -layers 12:24
+bin/server -model models/Qwen3.5-0.8B-Q4_K_M -ui web/dist               # :8080
+```
+
+Or split first, so that each consumer host only needs its own chunk:
+
+```sh
+bin/split -model models/Qwen3.5-0.8B-Q4_K_M -out chunks/small -n 2
+bin/consumer -model chunks/small/chunk1
+```
+
+Any number of consumers can host the same range, and consumers of different splits of one model can mix. Consumers
+can sit on other machines and behind NATs: they dial the bridge, so only the bridge's port must be reachable (TCP for
+everything, UDP for STUN). On a host that maps the two to different outside ports, tell the consumers with
+`-stun host:port`. A consumer on the bridge's own machine that should link with consumers elsewhere needs a public
+STUN server (`-stun stun.l.google.com:19302`), since the bridge only sees its loopback address.
+
+### Approval
+
+Everything that connects to a bridge does so over TLS 1.3 as an ed25519 key, in one of four roles (`consumer`,
+`server`, `pull`, `bridge`). The bridge admits its own key (`~/.splitmesh/key`, which every binary creates on first
+start, so one user's processes on one machine need no setup) and the keys its `~/.splitmesh/authorized_keys` lists
+for the role: `[roles=consumer,server ]<key> [comment]` per line. A key it does not know becomes a connection
+request, which an admin approves or denies in the web UI or over HTTP with the admin token
+(`~/.splitmesh/admin_token`):
+
+```sh
+T=$(cat ~/.splitmesh/admin_token)
+curl -H "Authorization: Bearer $T" localhost:8080/v1/network/requests
+curl -X POST -H "Authorization: Bearer $T" localhost:8080/v1/network/requests/<id>/approve
+```
+
+A client that is not admitted logs the line to add. In turn a client only talks to a bridge that holds its own key or
+the key pinned for that address in `known_bridges`, which pins the first key an address shows, as ssh does.
+
+### Peering two bridges
+
+```sh
+bin/bridge -print-key                         # on bridge A: its line
+echo "roles=bridge <that line>" >> ~/.splitmesh/authorized_keys      # on bridge B
+bin/bridge -peer bridge-b.example:7100        # on bridge A
+```
+
+Either side may dial, or both: they keep one connection.
+
+### Pull through a bridge
+
+```sh
+bin/pull -bridge bridgehost:7100 -list
+bin/pull -bridge bridgehost:7100 -model Qwen3.5-0.8B-Q4_K_M -chunk 2
+```
+
+A consumer serves its chunk's files to pull clients through the bridge (`-serve-files`, on by default), and one
+started with `-seed-only` does only that: no weights loaded, no GPU, no sessions. Every file is checked against the
+hash its source lists, and a cut-off download resumes.
+
+## Reference
+
+### API
+
+| Endpoint | What |
+|---|---|
+| `POST /v1/chat/completions` | chat, whole or streamed; `"trace": true` adds a trace chunk per token |
+| `POST /v1/completions` | a raw prompt |
+| `GET /v1/models`, `GET /health` | the model served; 200 when the consumers tile it, else 503 with what is missing |
+| `GET /v1/network` | the bridge's view: peers, models with their chunk groups and consumers, servers, downloads |
+| `GET /v1/network/requests`, `POST …/{id}/approve`, `…/deny` | connection requests (admin token) |
+| `GET /v1/events` | server-sent events of what happens on the bridge |
+
+Chat requests take `messages`, `temperature`, `top_p`, `top_k`, `seed`, `max_tokens`, `stop` and `stream`;
+`chat_template_kwargs: {"enable_thinking": true}` switches thinking on, and the `<think>` block comes back as
+`reasoning_content`. Tool calling is not supported: `tools` in a request is a 400.
+
+A trace chunk describes one token's trip round the ring (Qwen3.5-0.8B, three consumers on one M1 Pro):
+
+```json
+{"attempt": 1, "pos": 24, "tokens_in": 1, "token": 1814, "piece": " world", "step_ns": 8653000,
+ "hops": [{"chunk": 0, "consumer": "9ee4938f7fa8:9ee4938f7fa8-2", "layers": {"layer0": 0, "layer1": 8}, "pos": 24, "t": 1,
+           "in_bytes": 4, "out_bytes": 4096, "ns": 2195000, "compute_ns": 2186000, "link_ns": 79000, "direct": true},
+          {"chunk": 1, "…": "…"}, {"chunk": 2, "…": "…"}]}
+```
+
+`ns` is the time the frame spent at the stage and `compute_ns` the engine pass in it, both on that consumer's clock.
+`link_ns` is the time from the stage before handing the frame off to this one receiving it, across two machines'
+clocks: only its sum round the ring is exact. `direct` says the frame came over the two consumers' link. `step_ns`
+is the time from the token before, on the head's clock. `attempt` is above 1 after a replay. A consumer's id is
+`<its bridge's fingerprint>:<its key's fingerprint>-<n>`.
+
+Errors come as `{"error": {"type", "message"}}`: 400 `invalid_request_error`, `context_length_exceeded`,
+`unsupported`; 401 `unauthorized`; 404 `not_found`; 408 `request_timeout`; 413 `request_too_large`; 429
+`rate_limited`; 502 `bridge_error`; 503 `pipeline_incomplete`, `pipeline_busy`, `session_lost` (after the replays),
+`bridge_unavailable`, `bridge_unauthorized`, `too_many_streams`.
+
+### Web UI
+
+Served at `/` with `server -ui web/dist`. The chat on the left; on the right the network as a graph (browser, server,
+bridge, peer bridges above it, the model's consumers by layer range with how each can be reached over UDP), with the
+consumers of the running chat highlighted, each token flying round the ring, and direct links drawn as arcs. Under
+it: downloads, connection requests, and per-chunk latency cards with the step log (compute, link time, how many hops
+went direct), exportable as JSON or CSV. `cd web && npm run dev` for development, `npm test` for its tests.
+
+### Flags
+
+`-h` lists every flag. The ones that change behaviour:
+
+| Binary | Flag | Default | Meaning |
+|---|---|---|---|
+| `consumer` | `-layers` | the chunk's own range, else all | layer range `a:b` of a full model |
+| `consumer` | `-direct`, `-udp` | true, `:0` | link up with neighbouring consumers over UDP; the socket's address |
+| `consumer` | `-natpmp` | `auto` | the NAT to ask for a port mapping: an address, `auto` (a guess), `off` |
+| `consumer` | `-stun` | the bridge's address | where to ask which address the UDP socket sends from |
+| `consumer` | `-batch`, `-max-sessions` | 8, 8 | single-token steps of different sessions per GPU pass; sessions at once |
+| `consumer` | `-max-pos`, `-max-kv-bytes` | 65536, 4GiB | positions a session may reach; GPU memory all sessions may hold |
+| `consumer` | `-gpu-weights` | everything on the GPU | most GPU memory for the weights; routed experts that do not fit are loaded when picked |
+| `consumer` | `-slot-profile` | the same number per layer | a `layers.csv` of expert loads by layer and slot count |
+| `consumer` | `-expert-bias` | 0 | added to the router's score of the experts on the GPU; `100` loads none |
+| `consumer` | `-serve-files`, `-seed-only` | true, false | let pull clients fetch this chunk; do only that |
+| `bridge` | `-listen` | `:7100` | TCP for everything that dials in, UDP for STUN |
+| `bridge` | `-peer` | none | a bridge to peer with (repeatable) |
+| `bridge` | `-pass` | 128 | prompt tokens per pass |
+| `bridge` | `-stall`, `-session-idle` | 2m, 10m | a session without progress is lost; one nobody polls is ended |
+| `bridge` | `-print-key` | | print this bridge's key line and exit |
+| `server` | `-model`, `-bridge`, `-listen`, `-ui` | | the model dir (tokenizer, template), its bridge, the HTTP address, the UI's files |
+| `server` | `-thinking`, `-max-tokens`, `-max-concurrent` | false, 1024, 8 | defaults and limits of a request |
+
+State lives in `~/.splitmesh` (`key`, `authorized_keys`, `known_bridges`, `admin_token`). For measurements the
+consumer reads `SPLITMESH_ROUTES` (a file that gets every router pick), `SPLITMESH_PAGE_LOG` and `SPLITMESH_MAX_ROWS`.
+
+### Test
+
+```sh
+go test ./...                          # no GPU needed: the network runs with a stand-in engine
+go test -race ./...
+go test -tags ggml ./internal/ggml     # the engine, on this machine's GPU; needs the models in models/
+SPLITMESH_TEST_35B=1 go test -tags ggml -run /35B ./internal/ggml
+cd web && npm test
+```
+
+The engine's tests compare its logits with llama.cpp's on the same files (`internal/ggml/testdata`), on Metal and,
+with their own references, on CUDA. Model tests skip when their file is missing.
+
+### Layout
+
+```
+cmd/{bridge,consumer,server,split,pull}   flags and wiring
+internal/bridge  consumer  server  hub    what each binary does
+internal/mesh                             the UDP socket: STUN, NAT-PMP, links, sealed datagrams, message transfer
+internal/wire                             everything that crosses a connection: rpc types, messages, frames
+internal/ggml                             the engine (cgo, build tag ggml)
+internal/gguf  tok  chat  auth  sample    GGUF files, tokenizer, chat template, keys, sampler
+web/                                      the React UI
+```
+
+Dependencies point inward: `cmd` uses the packages of the second row, which use the ones below. Chunk files keep the
+`splitnet.*` metadata keys of the implementation this one follows, so chunks cut by it still load.
+
+## Measured
+
+On an M1 Pro (32 GB) unless said otherwise, greedy decoding, medians of the decode steps of one answer.
+
+**The ring (Qwen3.5-0.8B Q4_K_M).** One consumer: 8.5 ms per token. Three consumers on one machine: 9.4 through the
+relay, 9.3 over direct links, 9.3 across two peered bridges; the answers are the same text. With the bridge 20 ms
+away from the consumers (a delaying proxy in between): 156.5 ms per token through the relay, 10.6 over direct links.
+A prompt of 6312 tokens goes through three consumers in 4.5 s.
+
+**Across the internet, through two NATs.** The first half of the 0.8B on this Mac behind a home router, the second
+on a rented V100 in a container in Minnesota: the two consumers punched a link, 50 of 50 hidden-state frames went
+over it, a token took 155.8 ms (two crossings of 73 and 68 ms plus 14 ms of compute), and the answer was the same
+text as on the Mac alone.
+
+**A link that loses blocks** (loopback, a decode frame of 17 blocks, 2000 frames, from send to delivery):
+
+| Blocks lost | Median | 99th percentile | Frames repaired | Not confirmed in time |
+|---|---|---|---|---|
+| 0% | 0.21 ms | 0.44 ms | 0 | 0 |
+| 0.1% | 0.21 ms | 0.45 ms | 32 | 0 |
+| 1% | 0.24 ms | 0.46 ms | 284 | 0 |
+| 5% | 0.26 ms | 19.1 ms | 1121 | 0 |
+
+A repair costs one round trip, or 15 ms when the last block is among the lost.
+
+**Two sessions on one pipeline.** Decode alone: 9.1 ms per token. While another session runs prompts of 6312
+tokens: 88 ms, almost all of it waiting in each consumer's one engine queue behind 128-token passes (20 to 39 ms
+at a stage against 3 to 11 ms of compute). The links stay at 0.2 ms. `bridge -pass` trades the two.
+
+**A request that is cancelled.** The ring runs ahead of its server. With the bridge 20 ms away and 10.6 ms per
+token, a client that hangs up leaves 8 to 12 tokens sampled and never delivered.
+
+**Router bias, Qwen3.5-35B-A3B Q2_K, half of each layer's 256 experts on the device** (4 texts, 255 decode steps
+each; ms per token):
+
+| Device | Bias | ms/token | of it loading | Loads per token | NLL per token |
+|---|---|---|---|---|---|
+| M1 Pro | 0 | 52.5 | 7.9 | 19.1 | 0.737 |
+| M1 Pro | 0.5, picked on the host | 47.1 | 2.0 | 5.9 | 0.758 |
+| M1 Pro | 0.5, added in the graph | 47.9 | 2.2 | 5.9 | 0.758 |
+| V100 | 0 | 22.8 | 7.3 | 18.9 | 0.738 |
+| V100 | 0.5, picked on the host | 18.4 | 2.4 | 5.9 | 0.764 |
+| V100 | 0.5, added in the graph | 18.3 | 2.4 | 5.9 | 0.757 |
+
+The two ways of adding the bias cost the same within the noise of the runs (0.5 to 1.3 ms), on both devices. The
+host-side pick is the one kept; the in-graph one was measured and removed.
+
+**The 35B-A3B on one V100 (32 GB), as a pipeline.** One consumer with the whole model (12.6 GB) on the GPU: 8.2 ms
+per token. Two consumers with 134 of 256 experts each (7.5 GB together): 31.2 ms per token and the same text; with
+`-expert-bias 0.5`: 25.8 ms.
