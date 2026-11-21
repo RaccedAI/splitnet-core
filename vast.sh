@@ -15,6 +15,9 @@
 # from that Hugging Face repo and hosts layer range i of N (N instances, the layer count from models/<model id>/config.json,
 # the server's model dir), so only its consumer request comes to the bridge. DISK must then hold the whole model:
 #   HF='bartowski/Qwen3.8-Flash-Next-GGUF Qwen3.8-Flash-Next-Q4_K_M/*.gguf' DISK=160 ./vast.sh run Qwen3.8-Flash-Next-Q4_K_M
+# HOPS=k, with HF, cuts the layers into k ranges instead of one per instance: instance i hosts range i mod k + 1, so a
+# token's path is k consumers long and the instances make N / k such paths. Half of Flash-Next does not fit a 32 GB card,
+# so HOPS=2 goes with CONSUMER_FLAGS='-gpu-weights 29GiB': the routed experts that do not fit stay in host memory.
 # GEO is a regex the offer's location ("Poland, PL") must match: every token goes round all the instances, so one across an
 # ocean slows every token. GEO='(PL|GB|DE|BG)$' keeps them in those four countries.
 # CONSUMER_FLAGS is passed to every consumer, e.g. CONSUMER_FLAGS="-gpu-weights 29GiB -expert-stats".
@@ -122,9 +125,10 @@ run() {
   if [ -n "$HF" ]; then # the largest num_hidden_layers, as run.sh reads it
     L=$(grep -o '"num_hidden_layers": *[0-9]*' "models/$MODEL/config.json" 2> /dev/null | grep -o '[0-9]*$' | sort -n | tail -n 1 || true)
     [ -n "$L" ] || die "HF needs the server's model dir models/$MODEL with its config.json, for the layer count"
-    [ "$L" -ge "$n" ] || die "$MODEL has $L layers; scenario $scen has $n instances"
-    nchunks=$n
-    echo "$MODEL from Hugging Face ($HF): $L layers in $n ranges"
+    nchunks=${HOPS:-$n}
+    [[ $nchunks =~ ^[1-9][0-9]*$ ]] && [ "$nchunks" -le "$n" ] && [ "$nchunks" -le "$L" ] ||
+      die "HOPS is the layer ranges of a path, 1 to $n (scenario $scen's instances) and at most $MODEL's $L layers, not $nchunks"
+    echo "$MODEL from Hugging Face ($HF): $L layers in $nchunks ranges"
   else
     echo "chunks of $MODEL on $BRIDGE (if this machine's key is new there, approve its pull request):"
     list=$(go run ./cmd/pull -bridge "$BRIDGE" -list)
@@ -135,12 +139,13 @@ run() {
     [ "$nchunks" -ge 1 ] && [ "$nchunks" -le "$n" ] || die "$MODEL has $nchunks chunks; scenario $scen has $n instances"
   fi
 
-  # every V100S is unverified, so those stay in; deverified hosts, which failed vast's checks, do not
+  # every V100S is unverified, so those stay in; deverified hosts, which failed vast's checks, do not, and neither do
+  # hosts that bill over $0.01 per GB downloaded: every instance pulls its weights (one asked $4.69 for Flash-Next's 120 GB)
   q='{"gpu_name": {"in": ["Tesla V100S", "Tesla V100"]}, "gpu_ram": {"gte": 32000}, "num_gpus": {"eq": 1},
       "disk_space": {"gte": '$DISK'}, "cuda_max_good": {"gte": 12.4}, "cpu_arch": {"eq": "amd64"}, "rentable": {"eq": true},
       "rented": {"eq": false}, "type": "on-demand", "allocated_storage": '$DISK', "limit": 200}'
   offers=$(vast POST /v0/bundles/ -d "$q" | jq -r --arg geo "$GEO" '.offers
-    | map(select(.verification != "deverified" and (.geolocation // "" | test($geo))))
+    | map(select(.verification != "deverified" and (.geolocation // "" | test($geo)) and .inet_down_cost <= 0.01))
     | sort_by(.gpu_name != "Tesla V100S", .dph_total) | .[] | [.id, .gpu_name, (.dph_total * 1000 | round / 1000)] | @tsv')
   have=$(grep -c . <<< "$offers" || true)
   [ "$have" -ge "$n" ] || die "vast.ai has $have fitting V100S / V100 32GB offers; scenario $scen needs $n"
