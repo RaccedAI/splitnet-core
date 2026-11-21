@@ -21,9 +21,6 @@ const (
 	KindWarm
 )
 
-// EncRaw is the only payload encoding so far: little-endian int32 token ids, or little-endian float32 hidden states.
-const EncRaw = 0
-
 const (
 	frameVersion = 1
 	frameHeader  = 28
@@ -36,7 +33,7 @@ const (
 //
 //	0  u8  version (1)         12 u32 pos: the position of the first row, which orders a session's frames
 //	1  u8  kind                16 u32 T: rows
-//	2  u8  encoding            20 u32 payload bytes
+//	2  u8  encoding (Enc...)   20 u32 payload bytes
 //	3  u8  flags (1: last)     24 u16 hop records
 //	4  u64 session             26 u16 reserved
 //	28 payload, then the hop records
@@ -103,7 +100,7 @@ func ParseFrame(b []byte) (Frame, error) {
 	f := Frame{Kind: Kind(b[1]), Enc: b[2], Last: b[3]&1 != 0, Session: le.Uint64(b[4:]), Pos: int(le.Uint32(b[12:])), T: int(le.Uint32(b[16:]))}
 	n, hops := int(le.Uint32(b[20:])), int(le.Uint16(b[24:]))
 	switch {
-	case f.Kind > KindWarm || f.Enc != EncRaw || b[3]&^1 != 0:
+	case f.Kind > KindWarm || f.Enc > EncFP4 || f.Enc != EncRaw && f.Kind != KindHidden || b[3]&^1 != 0:
 		return Frame{}, errors.New("a frame of an unknown kind, encoding or flag")
 	case hops > MaxHops || n != len(b)-frameHeader-hopLen*hops:
 		return Frame{}, fmt.Errorf("a frame of %d bytes that claims %d of payload and %d hops", len(b), n, hops)

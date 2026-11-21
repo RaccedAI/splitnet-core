@@ -28,8 +28,8 @@ const (
 
 // send hands a stage's frame to its successor: over their direct link when one is up and the frame fits it, through
 // the bridges when not, or when the link does not confirm the frame in time. A frame of one datagram goes both ways
-// at once, since losing it would cost the session that whole time. The stage after takes whichever copy comes first
-// and drops the other by its position.
+// at once, since losing it would cost the session that whole time; the link does not hold one that it lost against
+// itself. The stage after takes whichever copy comes first and drops the other by its position.
 func (c *Consumer) send(st *stage, f *wire.Frame) error {
 	b := f.Append(make([]byte, 0, f.Size()))
 	succ := st.a.Succ

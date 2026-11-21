@@ -63,7 +63,8 @@ func (r Range) Valid(n int) bool { return 0 <= r.Layer0 && r.Layer0 < r.Layer1 &
 // only serves the chunk's files to pull clients: it loaded no weights and takes no sessions. Arch, Context, Experts
 // and ExpertsUsed describe the model for whoever looks at the network: its architecture, its context length, and the
 // routed experts of each layer with how many a token runs (0 for a dense model, and from a consumer older than
-// these fields, which says none of the four).
+// these fields, which says none of the four). Encs is how it reads hidden states besides raw, a bit per encoding
+// (bit EncFP4 for EncFP4): none from a consumer older than the encodings, to which every stage then sends raw.
 type Info struct {
 	ID          string `json:"id"`
 	Key         string `json:"key,omitempty"`
@@ -84,6 +85,7 @@ type Info struct {
 	Context     int    `json:"context,omitempty"`
 	Experts     int    `json:"experts,omitempty"`
 	ExpertsUsed int    `json:"experts_used,omitempty"`
+	Encs        uint8  `json:"encs,omitempty"`
 }
 
 // FileInfo describes one file a consumer serves.

@@ -50,7 +50,7 @@ type link struct {
 	top     uint32        // the newest message delivered
 	win     uint64        // bit i: message top-i was delivered
 	srtt    time.Duration // smoothed time from a message's first block to its ack
-	misses  int           // messages in a row that were not confirmed in time
+	misses  int           // messages of more than one datagram in a row that were not confirmed in time
 	spent   int           // data datagrams sealed
 }
 
@@ -163,7 +163,10 @@ func (n *Node) Keep(inUse func(peer string) bool) {
 // Send carries msg to peer over their link and returns once the peer has confirmed all of it. ErrNoLink says no link
 // could carry it, ErrTimeout that the peer did not confirm in time; either way the caller sends it another way, and
 // after ErrTimeout the peer may get it twice. Two messages in a row that are not confirmed take the link down, until
-// the two ends find each other again.
+// the two ends find each other again. A message of one datagram does not count among them: the peer cannot ask again
+// for what it never saw, so one that is lost says little of the link, and on a path that loses a datagram now and
+// then two in a row would take a working link down. A caller for whom that matters sends such a message another way
+// as well, as a stage does.
 func (n *Node) Send(ctx context.Context, peer string, msg []byte) error {
 	if len(msg) == 0 || len(msg) > MaxMsg {
 		return ErrNoLink
@@ -213,7 +216,12 @@ func (n *Node) Send(ctx context.Context, peer string, msg []byte) error {
 	delete(l.sending, seq)
 	if err == ErrTimeout {
 		n.missed.Add(1)
-		if l.misses++; l.misses >= 2 && l.up {
+		// ponytail: a link that died and carries nothing but messages of one datagram is found out by its silence
+		// (deadAfter), not by them; count them for less than a whole miss if those seconds of relayed frames matter.
+		if blocks > 1 {
+			l.misses++
+		}
+		if l.misses >= 2 && l.up {
 			l.down(time.Now())
 		}
 	}

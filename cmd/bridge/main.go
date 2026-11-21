@@ -16,6 +16,7 @@ import (
 	"splitmeshai/internal/auth"
 	"splitmeshai/internal/bridge"
 	"splitmeshai/internal/mesh"
+	"splitmeshai/internal/wire"
 )
 
 func main() {
@@ -24,6 +25,8 @@ func main() {
 	keyFile := flag.String("key", auth.KeyFile, "this host's key file, created if missing: the bridge presents it to peers and admits it without listing")
 	authorized := flag.String("authorized-keys", auth.AuthorizedFile, "keys admitted, one per line (read on every connection, appended on approval)")
 	pass := flag.Int("pass", 128, "prompt tokens per pass through the pipeline")
+	hidden := flag.String("hidden", "deflate", "how the stages of a session send each other hidden states: deflate (float32, compressed: about "+
+		"a sixth smaller and the same values), raw (float32 as they are) or fp4 (4-bit floats, about a seventh of the bytes: the output changes a little)")
 	maxHandshakes := flag.Int("max-handshakes", 32, "concurrent admissions (and 4 per address)")
 	maxRequests := flag.Int("max-requests", 64, "pending connection requests kept")
 	stall := flag.Duration("stall", 2*time.Minute, "a session without a token or a pass of its prompt for this long counts as lost")
@@ -41,6 +44,10 @@ func main() {
 		return nil
 	})
 	flag.Parse()
+	enc, ok := map[string]uint8{"raw": wire.EncRaw, "deflate": wire.EncDeflate, "fp4": wire.EncFP4}[*hidden]
+	if !ok {
+		log.Fatalf("-hidden %s: it takes raw, deflate or fp4", *hidden)
+	}
 	key, err := auth.LoadKey(*keyFile)
 	if err != nil {
 		log.Fatal(err)
@@ -50,7 +57,7 @@ func main() {
 		return
 	}
 	log.Printf("bridge key %s (from %s, pinned by peers on first contact); admitting it and the keys listed in %s", auth.Public(key), *keyFile, *authorized)
-	b, err := bridge.New(bridge.Config{Key: key, Authorized: auth.NewAuthorized(*authorized), Known: auth.KnownBridges(*keyFile), Pass: *pass,
+	b, err := bridge.New(bridge.Config{Key: key, Authorized: auth.NewAuthorized(*authorized), Known: auth.KnownBridges(*keyFile), Pass: *pass, Enc: enc,
 		MaxHandshakes: *maxHandshakes, MaxRequests: *maxRequests, Stall: *stall, SessionIdle: *sessionIdle})
 	if err != nil {
 		log.Fatal(err)
@@ -59,7 +66,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Printf("bridge listening on %s", *listen)
+	log.Printf("bridge listening on %s; its sessions' hidden states go between stages as %s", *listen, *hidden)
 	// Consumers ask this port which address their UDP socket sends from, which is what their direct links are made
 	// to. Without it they still work: every frame then takes the relay.
 	if ua, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(hostOf(*listen), portOf(ln))); err != nil {

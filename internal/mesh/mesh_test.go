@@ -462,6 +462,46 @@ func TestLossOfEverything(t *testing.T) {
 	t.Logf("30%% of all datagrams lost: %d of 60 confirmed, %d delivered; stats %+v", len(confirmed), len(seen)-1, a.Stats())
 }
 
+// Messages of one datagram that are lost do not take their link down, however many in a row: the peer cannot ask
+// for what it never saw, and a stage sends such a frame through its bridge as well. Two lost messages of more
+// datagrams still do.
+func TestOneDatagramLost(t *testing.T) {
+	stun := stunServer(t)
+	var bad atomic.Bool
+	data := func(d []byte) bool { return bad.Load() && len(d) > 200 }
+	a, b := newEnd(t, "a", "", stun, lossy(4, 1, 0, 0, data)), newEnd(t, "b", "", stun, nil)
+	connect(t, a, b)
+	ctx := context.Background()
+	if err := a.Send(ctx, "b", message(0, 500)); err != nil {
+		t.Fatal(err)
+	}
+	bad.Store(true)
+	for i := range uint32(5) {
+		if err := a.Send(ctx, "b", message(1+i, 500)); !errors.Is(err, ErrTimeout) {
+			t.Fatalf("lost message %d of one datagram: %v", i, err)
+		}
+	}
+	if st := a.Stats(); !a.Up("b") || st.Missed != 5 {
+		t.Fatalf("after five lost messages of one datagram the link is up: %v, stats %+v", a.Up("b"), st)
+	}
+	bad.Store(false)
+	if err := a.Send(ctx, "b", message(6, 500)); err != nil {
+		t.Fatalf("once the path is back: %v", err)
+	}
+	bad.Store(true)
+	for i := range uint32(2) {
+		if err := a.Send(ctx, "b", message(7+i, 2000)); !errors.Is(err, ErrTimeout) {
+			t.Fatalf("lost message %d of two datagrams: %v", i, err)
+		}
+	}
+	if a.Up("b") {
+		t.Error("two lost messages of two datagrams in a row left the link up")
+	}
+	if got := len(b.received()); got != 2 {
+		t.Errorf("%d messages arrived, want the two sent while nothing was lost", got)
+	}
+}
+
 // Datagrams that were changed on the way, made up, or recorded and sent again deliver nothing.
 func TestTamperAndReplay(t *testing.T) {
 	stun := stunServer(t)

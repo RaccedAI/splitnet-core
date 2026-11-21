@@ -98,8 +98,10 @@ func (st *stage) take(in inFrame) error {
 		}
 		st.pending = append(st.pending, ids...)
 	case a.First && f.Kind == wire.KindNext && len(st.pending) > 0:
-	case !a.First && f.Kind == wire.KindHidden && f.T > 0 && len(f.Payload) == 4*f.T*st.c.cfg.Info.Hidden:
-		p.x, p.T = wire.FloatsOf(f.Payload), f.T
+	case !a.First && f.Kind == wire.KindHidden && f.T > 0:
+		if p.x, p.T = wire.HiddenOf(f.Enc, f.Payload, f.T, st.c.cfg.Info.Hidden), f.T; p.x == nil {
+			return fmt.Errorf("a frame of %d bytes in encoding %d, which is not %d rows of hidden states", len(f.Payload), f.Enc, f.T)
+		}
 	default:
 		return fmt.Errorf("a frame of kind %d with %d rows and %d bytes, which this stage does not take", f.Kind, f.T, len(f.Payload))
 	}
@@ -135,7 +137,8 @@ func (st *stage) take(in inFrame) error {
 	if a.Head {
 		return st.close(res.req, append(hops, rec), last)
 	}
-	out := wire.Frame{Kind: wire.KindHidden, Last: last, Session: a.Session, Pos: p.pos, T: p.T, Payload: wire.Floats(res.req.Hidden)}
+	out := wire.Frame{Kind: wire.KindHidden, Last: last, Session: a.Session, Pos: p.pos, T: p.T}
+	out.Enc, out.Payload = wire.Hidden(a.Enc, res.req.Hidden, st.c.cfg.Info.Hidden)
 	rec.Out, rec.Send = uint32(len(out.Payload)), time.Now().UnixNano()
 	out.Hops = append(hops, rec)
 	return st.send(&out)

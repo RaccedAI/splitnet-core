@@ -124,6 +124,15 @@ func (b *Bridge) passFor(hidden int) int {
 	return max(1, min(b.cfg.Pass, (wire.MaxFrame-4096)/(4*hidden)))
 }
 
+// encFor is how a stage encodes the hidden states it sends to next: the bridge's setting, or raw when next does not
+// say it reads that, as a consumer older than the encodings does not. An older stage sends raw whatever it is told.
+func (b *Bridge) encFor(next *node) uint8 {
+	if next.info.Encs>>b.cfg.Enc&1 == 0 {
+		return wire.EncRaw
+	}
+	return b.cfg.Enc
+}
+
 // assign has every stage take the session, then feeds the tokens to the first: only then, so that no frame can reach
 // a stage before its Assign. It returns the node that had no room, if that is why it failed.
 func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *node, err error) {
@@ -134,7 +143,8 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 	b.edges.ring(r.id, ids)
 	n := len(r.path)
 	for i, st := range r.path {
-		as := &wire.Assign{Session: r.id, Index: i, Pred: ids[(i+n-1)%n], Succ: ids[(i+1)%n], First: i == 0, Head: i == n-1, Pass: b.passFor(st.info.Hidden)}
+		as := &wire.Assign{Session: r.id, Index: i, Pred: ids[(i+n-1)%n], Succ: ids[(i+1)%n], First: i == 0, Head: i == n-1, Pass: b.passFor(st.info.Hidden),
+			Enc: b.encFor(r.path[(i+1)%n])}
 		if as.Head {
 			s := a.Sampling
 			as.Sampling = &s

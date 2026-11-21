@@ -10,6 +10,7 @@
 # DIRECT=0 keeps every frame on the bridge's relay (no direct links between the consumers).
 # GPUS=n, on a host with n NVIDIA GPUs, runs consumer i on GPU i mod n (CUDA_VISIBLE_DEVICES).
 # CONSUMER_FLAGS is passed to every consumer, e.g. CONSUMER_FLAGS="-gpu-weights 8GiB -expert-bias 0.5".
+# BRIDGE_FLAGS is passed to the bridges it starts, e.g. BRIDGE_FLAGS="-hidden fp4".
 # Keys: every process here shares ~/.splitmesh/key (created on first start) and a bridge admits its own key, so nothing
 # has to be approved for a local run.
 # BRIDGE=host[:7100] uses the bridge that is already running there instead of starting one: the consumers and the server
@@ -28,6 +29,7 @@ FED=${FED:-0}
 GPUS=${GPUS:-}
 DIRECT=${DIRECT:-1}
 CONSUMER_FLAGS=${CONSUMER_FLAGS:-}
+BRIDGE_FLAGS=${BRIDGE_FLAGS:-}
 [ -z "$GPUS" ] || [[ $GPUS =~ ^[1-9][0-9]{0,2}$ ]] || { echo "GPUS must be a GPU count, not $GPUS"; exit 1; }
 [ "$DIRECT" = 1 ] || CONSUMER_FLAGS="-direct=false $CONSUMER_FLAGS"
 # the largest num_hidden_layers: Qwen3.8-Flash-Next's config lists its MTP block's (1) before the text model's
@@ -62,10 +64,13 @@ if [ "$FED" = 1 ]; then
   echo "roles=bridge $(bin/bridge -key $F/b2.key -print-key 2> /dev/null)" > $F/b1.authorized_keys
   echo "roles=consumer,server,bridge $(bin/bridge -key $F/b1.key -print-key 2> /dev/null)" > $F/b2.authorized_keys
   KEY="-key $F/b1.key"
-  start bridge bin/bridge -listen ":$BASE" -key $F/b1.key -authorized-keys $F/b1.authorized_keys
-  start bridge2 bin/bridge -listen ":$((BASE + 1))" -key $F/b2.key -authorized-keys $F/b2.authorized_keys -peer "localhost:$BASE"
+  # shellcheck disable=SC2086
+  start bridge bin/bridge -listen ":$BASE" -key $F/b1.key -authorized-keys $F/b1.authorized_keys $BRIDGE_FLAGS
+  # shellcheck disable=SC2086
+  start bridge2 bin/bridge -listen ":$((BASE + 1))" -key $F/b2.key -authorized-keys $F/b2.authorized_keys -peer "localhost:$BASE" $BRIDGE_FLAGS
 elif [ -z "$BRIDGE" ]; then
-  start bridge bin/bridge -listen ":$BASE"
+  # shellcheck disable=SC2086
+  start bridge bin/bridge -listen ":$BASE" $BRIDGE_FLAGS
 fi
 for i in $(seq 0 $((N - 1))); do
   CB=$B

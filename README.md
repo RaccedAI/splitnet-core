@@ -36,7 +36,8 @@ quantization. It checks each file against the size and hash the Hub lists, and a
 
 `run.sh` builds everything and starts a bridge, three consumers that share this machine's GPU, and the server with
 the web UI on <http://localhost:8080/>. `FED=1 ./run.sh ...` starts two bridges that peer, with every second consumer
-on the second one. `DIRECT=0` keeps every frame on the relay. The file's header lists the other switches.
+on the second one. `DIRECT=0` keeps every frame on the relay, and `BRIDGE_FLAGS='-hidden fp4'` gives the bridge
+flags. The file's header lists the other switches.
 
 ```sh
 curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -75,9 +76,20 @@ can neither read nor forge a link's traffic.
 A frame of up to 64 KiB (any decode step) goes over the link as blocks of 1 KiB, all at once; the receiver asks once
 for what is missing and confirms the whole. A frame that is not confirmed in time is sent again through the bridge,
 and two in a row take the link down until the two ends find each other again. Larger frames (the passes of a prompt)
-and consumers without a link use the relay. A frame of one datagram is sent both ways at once. While an edge is
-relayed, a tiny warm frame goes along it ten times a second, so that no TCP connection on the way falls back to its
-starting window between two steps.
+and consumers without a link use the relay. A frame of one datagram is sent both ways at once, and one that the link
+loses does not count against it: nothing can ask for it again. While an edge is relayed, a tiny warm frame goes
+along it ten times a second, so that no TCP connection on the way falls back to its starting window between two
+steps.
+
+**What goes between stages.** `bridge -hidden` sets how the stages of that bridge's sessions send each other hidden
+states. `raw` is their float32 values as they are: 4 KB a token on the 0.8B, 40 KB on Flash-Next. `deflate`, the
+default, sends the same values compressed, a sixth smaller, and the output stays what it was to the bit. `fp4`
+sends four bits a value, in blocks of 32 that share a scale, and of every 256 values of a row the largest as it is,
+because a model's hidden states have a few values tens or hundreds of times the others: 4.75 bits a value, about a
+seventh of the bytes. A decode step of the 0.8B is then one datagram and a pass of up to 107 tokens of its prompt
+fits a link. FP4 changes the output: the next token's distribution moves a little (see Measured), and a greedy
+answer takes another wording after a few tokens. A stage sends what its bridge tells it and reads whatever way a
+frame says it is in, and a consumer from before the encodings is sent raw ones.
 
 **Federation.** `bridge -peer host:port` connects two bridges. Each tells the other of its own consumers, and a
 session of either may then run through both. The bridge whose server started a session is its home: it plans, signals
@@ -178,7 +190,7 @@ hash its source lists, and a cut-off download resumes.
 
 | Script | What it does |
 |---|---|
-| `./deploy.sh [user@host]` | Installs the bridge on a Linux host as the systemd service `splitmesh-bridge` on port 7100 (TCP, and UDP for STUN). Rerun to update: its key and the keys it admits stay |
+| `./deploy.sh [user@host]` | Installs the bridge on a Linux host as the systemd service `splitmesh-bridge` on port 7100 (TCP, and UDP for STUN). Rerun to update: its key and the keys it admits stay. `BRIDGE_FLAGS='-hidden fp4'` gives it flags, for as long as every run has them |
 | `./package.sh` | Puts `consumer` (built for this host) and `split` and `pull` (macOS and Linux) in `dist/`, and builds Docker images of the bridge and of the server with the web UI |
 | `./vast.sh run <model> [A\|B]` | Rents 8 or 4 V100 instances on vast.ai. Each builds ggml and the consumer, pulls its chunk through the bridge (with `HF=`, the whole model from Hugging Face) and hosts it. `./vast.sh cleanup` destroys every instance on the account |
 
@@ -208,14 +220,15 @@ A trace chunk describes one token's trip round the ring (Qwen3.5-0.8B, three con
 ```json
 {"attempt": 1, "pos": 24, "tokens_in": 1, "token": 1814, "piece": " world", "step_ns": 8653000,
  "hops": [{"chunk": 0, "consumer": "9ee4938f7fa8:9ee4938f7fa8-2", "layers": {"layer0": 0, "layer1": 8}, "pos": 24, "t": 1,
-           "in_bytes": 4, "out_bytes": 4096, "ns": 2195000, "compute_ns": 2186000, "link_ns": 79000, "ping_ns": 212000,
+           "in_bytes": 4, "out_bytes": 3462, "ns": 2195000, "compute_ns": 2186000, "link_ns": 79000, "ping_ns": 212000,
            "direct": true},
           {"chunk": 1, "…": "…"}, {"chunk": 2, "…": "…"}]}
 ```
 
 `ns` is the time the frame spent at the stage and `compute_ns` the engine pass in it, both on that consumer's clock.
 `link_ns` is the time from the stage before handing the frame off to this one receiving it, across two machines'
-clocks: only its sum round the ring is exact. `direct` says the frame came over the two consumers' link. `ping_ns`
+clocks: only its sum round the ring is exact. `in_bytes` and `out_bytes` are the payloads as they were sent, so
+they show the bridge's `-hidden`. `direct` says the frame came over the two consumers' link. `ping_ns`
 is the round trip between the two stages by the way the frame came: for a direct hop the link's own, which the
 sending consumer measures from a frame to its confirmation and tells its bridge (at once for a new link, then every
 2 s while it changes); for a relayed hop the sum
@@ -273,6 +286,7 @@ tests.
 | `bridge` | `-listen` | `:7100` | TCP for everything that dials in, UDP for STUN |
 | `bridge` | `-peer` | none | a bridge to peer with (repeatable) |
 | `bridge` | `-pass` | 128 | prompt tokens per pass |
+| `bridge` | `-hidden` | `deflate` | how stages send each other hidden states: `deflate` (float32 compressed, a sixth smaller and the same values), `raw` (float32 as they are), `fp4` (4-bit floats, a seventh of the bytes: the output changes a little) |
 | `bridge` | `-stall`, `-session-idle` | 2m, 10m | a session without progress is lost; one nobody polls is ended |
 | `bridge` | `-print-key` | | print this bridge's key line and exit |
 | `server` | `-model`, `-bridge`, `-listen`, `-ui` | | the model dir (tokenizer, template), its bridge, the HTTP address, the UI's files |
@@ -311,7 +325,9 @@ Dependencies point inward: `cmd` uses the packages of the second row, which use 
 
 ## Measured
 
-On an M1 Pro (32 GB) unless said otherwise, greedy decoding, medians of the decode steps of one answer.
+On an M1 Pro (32 GB) unless said otherwise, greedy decoding, medians of the decode steps of one answer. Outside the
+paragraph that compares them, the hidden states went raw: what is now `-hidden raw` was the only way then, and
+`deflate`, today's default, adds 0.1 ms to a token of the 0.8B on one machine.
 
 **The ring (Qwen3.5-0.8B Q4_K_M).** One consumer: 8.5 ms per token. Three consumers on one machine: 9.4 through the
 relay, 9.3 over direct links, 9.3 across two peered bridges; the answers are the same text. With the bridge 20 ms
@@ -333,6 +349,58 @@ text as on the Mac alone.
 | 5% | 0.26 ms | 19.1 ms | 1121 | 0 |
 
 A repair costs one round trip, or 15 ms when the last block is among the lost.
+
+**What goes between stages** (`bridge -hidden`; the 0.8B as three consumers and the 35B-A3B as two with
+`-gpu-weights 4GiB`, one greedy chat with a prompt of 201 tokens under each):
+
+| | `raw` | `deflate` | `fp4` |
+|---|---|---|---|
+| Bytes a token and hop, 0.8B | 4096 | 3460 | 608 |
+| Bytes a token and hop, 35B-A3B | 8192 | 6880 | 1216 |
+| The prompt between the 0.8B's stages | 1.65 MB | 1.38 MB | 0.24 MB |
+| ms per token, 0.8B | 9.8 | 9.9 | 9.9 |
+| The answer | | raw's, token for token | another wording from the 4th token on (0.8B), the 18th (35B-A3B) |
+
+On one machine the time stays, since bytes cost nothing there; what fewer bytes do to a link with latency or loss
+was not measured. Over 16 prompts and two cuts FP4 moves the next token's distribution by 0.008 nats on the 0.8B (KL
+divergence; 0.036 at most), its most likely token staying in 15, and by 0.003 (0.009) on the 35B-A3B, staying in all
+16 (`TestEncodings`). While the format was chosen, the 35B-A3B's moved twice as far without the exact values.
+Encoding a prompt pass of Flash-Next's size (128 tokens of 10240 floats, 5.2 MB) takes 8 ms deflated and 9 ms in
+FP4, decoding it 12 ms and 1.4 ms, against 1.7 ms each way raw. With a consumer built before the encodings in a ring
+under `fp4`, the frames to and from it stay raw and the other edge carries FP4.
+
+Over a slow relay: a proxy between each consumer and the bridge adds latency and caps the rate, each way, and there
+are no direct links, so a frame between two stages crosses two such links. The 0.8B as three consumers, a prompt of
+926 tokens in 8 passes (7.6 MB of hidden states raw, 6.3 deflated, 1.1 in FP4):
+
+| Each link | | `raw` | `deflate` | `fp4` |
+|---|---|---|---|---|
+| 10 ms, 300 Mbit/s | the first token | 1.62 s | 1.57 s | 1.29 s |
+| | each token after | 95 ms | 96 ms | 95 ms |
+| 30 ms, 100 Mbit/s | the first token | 3.49 s | 3.33 s | 2.52 s |
+| | each token after | 218 ms | 220 ms | 221 ms |
+| 30 ms, 20 Mbit/s | the first token | 8.52 s | 7.56 s | 3.29 s |
+| | each token after | 225 ms | 225 ms | 223 ms |
+
+A decode step is six links of latency whatever its bytes, and a prompt is bytes. The proxy stands for a link's rate
+and latency and not for TCP on a real path (no slow start, no loss), which favours large frames.
+
+Over a direct link that loses blocks, with 20 ms added each way (two ends on loopback behind the lossy network of
+the links' tests; frames the size of each model's decode step, 300 of each, the mean time from send to delivery):
+
+| Blocks lost | A decode step of | `raw` | `deflate` | `fp4` |
+|---|---|---|---|---|
+| 1% | the 0.8B (5, 4, 1 blocks) | 22.6 ms | 22.8 ms | 20.4 ms |
+| | the 35B-A3B (9, 7, 2) | 23.9 ms | 23.9 ms | 21.8 ms |
+| | Flash-Next (41, 34, 7) | 34.9 ms | 33.3 ms | 23.2 ms |
+| 5% | the 0.8B | 27.8 ms | 28.4 ms | 20.4 ms |
+| | the 35B-A3B | 34.6 ms | 33.4 ms | 24.7 ms |
+| | Flash-Next | 58.8 ms | 58.7 ms | 31.5 ms |
+
+Without loss each takes 20.5 to 22.6 ms. A repair costs a round trip, and a frame of fewer blocks needs one less
+often: of Flash-Next's raw frames 31% were repaired at 1% and 87% at 5%, of its FP4 frames 6% and 25%. A frame of
+one block that is lost is not repaired by its link: it comes through the relay, where it is sent as well (0.7% and
+3.3% of the 0.8B's FP4 frames here), and it no longer counts toward taking the link down.
 
 **Two sessions on one pipeline.** Decode alone: 9.1 ms per token. While another session runs prompts of 6312
 tokens: 88 ms, almost all of it waiting in each consumer's one engine queue behind 128-token passes (20 to 39 ms

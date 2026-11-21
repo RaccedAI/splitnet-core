@@ -14,13 +14,16 @@
 # startup, and the end of this script shows that line). Consumers can stop and start again, or be replaced by another split or
 # model, without a bridge restart. Another bridge peers with this one by dialing it (bridge -peer bridge-ai.racccoin.org:7100):
 # its request is approved like any other. Rerun to update. Logs: journalctl -u splitmesh-bridge.
+# BRIDGE_FLAGS is added to the bridge's command line, e.g. BRIDGE_FLAGS="-hidden fp4" ./deploy.sh. The unit is written
+# anew by every run, so one without the variable takes its flags away again.
 set -euo pipefail
 cd "$(dirname "$0")"
 HOST=${1:-ubuntu@racccoin.org}
 ARCH=$(ssh "$HOST" uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH go build -trimpath -o "dist/bridge-linux-$ARCH" ./cmd/bridge
 scp -q "dist/bridge-linux-$ARCH" "$HOST:splitmesh-bridge"
-ssh "$HOST" sudo sh -e <<'EOF'
+# the lines for the host have nothing for this shell to expand but the flags
+ssh "$HOST" sudo sh -e <<EOF
 install -m 755 splitmesh-bridge /usr/local/bin/ && rm splitmesh-bridge
 cat > /etc/systemd/system/splitmesh-bridge.service <<'UNIT'
 [Unit]
@@ -29,7 +32,7 @@ Description=splitmesh bridge (consumers, servers, pull clients and peer bridges 
 [Service]
 # creates the file as the service user, so approvals can append to it even when root added a line to it first
 ExecStartPre=/usr/bin/touch /var/lib/splitmesh-bridge/authorized_keys
-ExecStart=/usr/local/bin/splitmesh-bridge -listen :7100 -authorized-keys /var/lib/splitmesh-bridge/authorized_keys -key /var/lib/splitmesh-bridge/key
+ExecStart=/usr/local/bin/splitmesh-bridge -listen :7100 -authorized-keys /var/lib/splitmesh-bridge/authorized_keys -key /var/lib/splitmesh-bridge/key${BRIDGE_FLAGS:+ $BRIDGE_FLAGS}
 DynamicUser=yes
 StateDirectory=splitmesh-bridge
 Restart=always

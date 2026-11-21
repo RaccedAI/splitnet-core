@@ -84,7 +84,8 @@ type Registry struct {
 // Assign makes a consumer a stage of a session: it takes frames from Pred, runs its layers and hands the result to
 // Succ. First cuts the tokens it is fed into passes of at most Pass; Head samples (Sampling) and closes the ring by
 // sending each token, and "next" after a pass that is not the prompt's last, to its Succ, the first stage. Index is
-// the stage's place on the path. The consumer answers with Assigned.
+// the stage's place on the path, and Enc how it encodes the hidden states it sends (EncRaw, EncDeflate, EncFP4): what
+// Succ reads, by its Info. The consumer answers with Assigned.
 type Assign struct {
 	Session     uint64
 	Home        string // the bridge that runs the session, as the forwarding bridge fills it in
@@ -92,6 +93,7 @@ type Assign struct {
 	Pred, Succ  string
 	First, Head bool
 	Pass        int
+	Enc         uint8
 	Sampling    *Sampling
 }
 

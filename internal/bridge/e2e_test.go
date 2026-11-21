@@ -185,9 +185,13 @@ func serveBridge(t *testing.T, dir, name string, cfg Config) (b *Bridge, addr st
 	}
 }
 
-func newNetwork(t *testing.T) *network {
+func newNetwork(t *testing.T, opts ...func(*Config)) *network {
 	dir := t.TempDir()
-	b, addr, up, stop := serveBridge(t, dir, "bridge", Config{Pass: 2, RequestTTL: 10 * time.Second})
+	cfg := Config{Pass: 2, RequestTTL: 10 * time.Second}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	b, addr, up, stop := serveBridge(t, dir, "bridge", cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
 	return &network{t: t, b: b, addr: addr, dir: dir, known: auth.KnownBridges(filepath.Join(dir, "x.key")), ctx: ctx, up: up, stop: stop}
@@ -734,6 +738,72 @@ func TestLongPrompt(t *testing.T) {
 	if hops := s.got[0].Hops; len(hops) != 4096 || hops[0].Pos != 0 || hops[4095].Pos != 4094 || hops[4095].Index != 1 {
 		t.Errorf("the prompt's %d hops end with %+v", len(hops), hops[len(hops)-1])
 	}
+}
+
+// The bridge's setting is how the stages of its sessions send each other hidden states: every hop carries that many
+// bytes, and the tokens are those of raw ones. Deflating changes no value, and FP4 sends a row's largest value as it
+// is, which here is the first, the one the echo engine reads. A stage that does not say it reads an encoding, as a
+// consumer older than the encodings does not, is sent raw ones.
+func TestEncodings(t *testing.T) {
+	old, cur := &node{}, &node{info: wire.Info{Encs: wire.Encs}}
+	for _, enc := range []uint8{wire.EncRaw, wire.EncDeflate, wire.EncFP4} {
+		if b := (&Bridge{cfg: Config{Enc: enc}}); b.encFor(old) != wire.EncRaw || b.encFor(cur) != enc {
+			t.Errorf("a bridge set to encoding %d sends an older consumer %d and one of this build %d", enc, b.encFor(old), b.encFor(cur))
+		}
+	}
+	const hidden = 300
+	_, row := wire.Hidden(wire.EncFP4, make([]float32, hidden), hidden)
+	check := func(what string, s *session, enc uint8) {
+		t.Helper()
+		if !slices.Equal(s.ids(), echo(3, 6)) {
+			t.Fatalf("%s: tokens %v, want %v", what, s.ids(), echo(3, 6))
+		}
+		hops := 0
+		for _, tk := range s.got {
+			for i, h := range tk.Hops {
+				if h.Index == 0 {
+					continue
+				}
+				hops++
+				ok := h.InBytes == 4*hidden*h.T
+				switch enc {
+				case wire.EncDeflate:
+					ok = h.InBytes > 0 && h.InBytes < 4*hidden*h.T
+				case wire.EncFP4:
+					ok = h.InBytes == len(row)*h.T
+				}
+				if !ok || h.InBytes != tk.Hops[i-1].OutBytes {
+					t.Fatalf("%s: %d rows of %d floats came to stage %d in %d bytes, sent in %d (encoding %d; an FP4 row is %d)",
+						what, h.T, hidden, h.Index, h.InBytes, tk.Hops[i-1].OutBytes, enc, len(row))
+				}
+			}
+		}
+		if hops != 2*(len(s.got)+1) { // two stages take hidden states: of the prompt's two passes, then of each step
+			t.Errorf("%s: %d hops of hidden states for %d tokens", what, hops, len(s.got))
+		}
+	}
+	for name, enc := range map[string]uint8{"deflate": wire.EncDeflate, "FP4": wire.EncFP4} {
+		n := newNetwork(t, func(c *Config) { c.Enc = enc })
+		srv := n.server("server")
+		for i, c := range []string{"c1", "c2", "c3"} {
+			n.startConsumer(c, 8*i, 8*i+8, wide(hidden))
+		}
+		n.awaitComplete(true)
+		check("a session of a bridge set to "+name, generate(t, srv, []int32{1, 2, 3}, 6), enc)
+	}
+	// Across two bridges a session's home decides. Its setting reaches the other bridge's consumer in the Assign that
+	// bridge passes on, and what that consumer reads reached the home with the other's registry.
+	home := newNetwork(t, func(c *Config) { c.Enc = wire.EncFP4 })
+	x := home.bridge("x")
+	x.dials(home)
+	home.startConsumer("c1", 0, 8, wide(hidden))
+	x.startConsumer("c2", 8, 16, wide(hidden))
+	home.startConsumer("c3", 16, 24, wide(hidden))
+	srv, srvX := home.server("server"), x.server("server2")
+	home.awaitComplete(true)
+	x.awaitComplete(true)
+	check("a session of the bridge set to FP4, through a consumer of its peer", generate(t, srv, []int32{1, 2, 3}, 6), wire.EncFP4)
+	check("a session of the peer, which is set to nothing", generate(t, srvX, []int32{1, 2, 3}, 6), wire.EncRaw)
 }
 
 // Consumers with UDP link up directly when a session runs through them: its hidden states then skip the bridge, the

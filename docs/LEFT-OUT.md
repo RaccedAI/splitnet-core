@@ -46,10 +46,12 @@ From your note for later:
 |---|---|
 | Prefetching and overlapping hops (hiding network latency) | One frame is under way per session today. A stage's loop in `internal/consumer/stage.go` and the position check are what would change |
 | Speculative decoding (using results locally before they are confirmed) | The head samples in `stage.close`; a draft model would sit next to it |
-| FP4 or binary compression of what goes between stages | A frame has an encoding byte (`wire.EncRaw` is the only value). Hidden states go as float32 |
 
-Manual steering of the routers, the fourth of that note, is built: `Chunk.Steer` and the offsets of `pickRow`, set
-through `POST /v1/moe/steer`. What it leaves out is in the next list.
+Two of that note are built. Compression of what goes between stages, the third: `bridge -hidden deflate`, the
+default, sends the hidden states' float32 compressed, a sixth smaller and the same to the bit, and `-hidden fp4` as
+4-bit floats, a seventh of the bytes (`wire.Hidden`, the frame's encoding byte). Manual steering of the routers, the fourth:
+`Chunk.Steer` and the offsets of `pickRow`, set through `POST /v1/moe/steer`. What they leave out is in the next
+list.
 
 Found while building, and left for later:
 
@@ -59,6 +61,10 @@ Found while building, and left for later:
 | Pulling a chunk from a consumer of another bridge | Refused with a message naming that bridge: pull from it |
 | Routing between bridges that do not peer, beyond a session's home | Two bridges reach each other only directly or through the home of the session. Nothing is advertised onward |
 | Choosing a path by network distance | The bridge picks the fewest hops and the least busy consumer. It knows round trips now (its consumers', their links') and does not route by them |
+| Deflate on top of FP4 | They are two values of one flag. FP4's codes are close to evenly used, so deflating its frames of real hidden states makes a decode step 1% larger and a prompt pass 2 to 4% smaller (0.8B, 35B-A3B) |
+| The encoding per request, or per edge by how fast it is | `bridge -hidden`, for all its sessions. A request's own would travel in `RunArgs` and `Assign`, as the pass size does |
+| FP4 read on the GPU | It is decoded on the host into the float32 the engine takes. ggml has 4-bit float types (MXFP4, NVFP4), neither with a row's exact values |
+| The encoding in the trace | A hop has its bytes, and the UI tells the encoding from the bytes a value |
 | Steering one request | Steering is a consumer's: it holds for every session through it, a peer bridge's too. A request's own offsets would travel in `Assign` to every stage and apply per row in `Chunk.pickOnHost` |
 | Steering a consumer with every expert on the GPU | Its routers pick in the graph, and `Chunk.Steer` refuses. `-gpu-weights` under the weights' size is the way today; picking on the host without paging needs the per-layer weight table that only a paged layer has |
 | Reports and steering of a peer bridge's consumers | `Bridge.MoE` asks its own consumers and lists a peer's with that bridge's name. A federated model is steered bridge by bridge, each through its own server |
@@ -100,6 +106,10 @@ The smaller shortcuts are marked `ponytail:` in the code, each with its ceiling 
 | A security review | None. The mesh tests cover tampered, forged and replayed datagrams; nobody attacked it |
 | Steering beyond one expert on one Mac | On an M1 Pro, through a real bridge and server: of the 35B-A3B's layer 1 the most picked expert was muted and never picked again, a rarely picked one boosted and picked by every token, the text changed, and with the steering taken back the same prompt gave the same text as before it. `TestSteer` checks the same on the tiny models. Nothing ran on CUDA, nobody looked at what many offsets or large ones do to a text, and a layer range with two consumers was never steered |
 | The web UI's screens on a real network | The four screens ran in one browser against one machine's network: the tiny model, and the 35B-A3B with half its experts on the GPU (chat with thinking, the times chart, the heat map of 40 layers by 256 experts, a steering from the screen, a connection request approved from Connect). Not against a remote bridge, a peered one, a model with a missing range, or more than two consumers |
+| `-hidden fp4` on what a model writes | The next token's distribution over 16 prompts of the 0.8B and the 35B-A3B on Metal (`TestEncodings`), and one greedy answer of each through a real bridge, read by eye: as coherent as raw's, in another wording. No long texts, no perplexity, nothing on CUDA. Flash-Next never ran with it: its random tiny stand-in moves three times as far as the 0.8B, which says little about the real one, and its four streams a token may want more exact values than one in 256 |
+| `-hidden deflate` and `fp4` on time | On one machine: a relay slowed by a proxy (latency and a rate, no direct links) with the 0.8B, and a direct link with 40 ms of round trip and lost blocks carrying frames of each model's size (README, Measured). Never over real links, where TCP's slow start and real loss come in, never with Flash-Next itself, and never with a slow relay and direct links at once |
+| A network with consumers older than the encodings | The bridge's choice has a test, and four runs had a consumer built before them among three stages (the first, the middle and the last under `fp4`, the last under `deflate`): the frames to and from it stayed raw, and the sessions ran. No older bridge was tried: by gob's rules it drops the setting, and its sessions stay raw |
+| `BRIDGE_FLAGS` in `deploy.sh` | The unit it writes was read, with and without the variable. It was not deployed |
 | Round trips between machines | The bridge's probes and the links' reports ran on loopback only (tests, `run.sh`), where both are under a millisecond. A probe waits behind the frames its connection relays, so under load it says more than the network's latency |
 
 On CUDA the host-side pick and the device's own top-k disagree where two experts' scores are closer than the

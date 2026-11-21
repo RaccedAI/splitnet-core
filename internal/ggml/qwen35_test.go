@@ -110,6 +110,10 @@ func load(t *testing.T, path string, l0, l1 int) *Chunk {
 	return c
 }
 
+// between, when a test sets it, stands for the wire between two chunks in run: it gets the hidden states one chunk
+// hands the next, as rows of width floats, and returns what the next chunk is fed.
+var between func(x []float32, width int) []float32
+
 // run feeds tokens through the chunks in order, as the bridge does, in passes of up to pass tokens, and returns the
 // last position's logits.
 func run(t *testing.T, chunks []*Chunk, tokens []int32, pass int) []float32 {
@@ -137,6 +141,8 @@ func run(t *testing.T, chunks []*Chunk, tokens []int32, pass int) []float32 {
 			}
 			if x = res[0].Hidden; head {
 				x = res[0].Logits
+			} else if between != nil {
+				x = between(x, c.Hidden())
 			}
 		}
 		out = x

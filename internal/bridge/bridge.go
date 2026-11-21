@@ -28,6 +28,7 @@ type Config struct {
 	Authorized         *auth.Authorized
 	Known              string        // the file that pins the keys of the bridges this one dials as a peer
 	Pass               int           // prompt tokens per pass through the pipeline (128)
+	Enc                uint8         // how the stages of its sessions send each other hidden states (wire.EncRaw; cmd/bridge asks for EncDeflate)
 	MaxHandshakes      int           // concurrent admissions (32)
 	MaxHandshakesPerIP int           // concurrent admissions from one address (4)
 	MaxRequests        int           // pending connection requests kept (64)
@@ -94,6 +95,9 @@ type Bridge struct {
 func New(cfg Config) (*Bridge, error) {
 	if cfg.Key == nil || cfg.Authorized == nil {
 		return nil, errors.New("bridge: Key and Authorized are required")
+	}
+	if cfg.Enc > wire.EncFP4 {
+		return nil, fmt.Errorf("bridge: no encoding %d of hidden states", cfg.Enc)
 	}
 	cfg.defaults()
 	cfg.Pass = min(cfg.Pass, wire.MaxT)

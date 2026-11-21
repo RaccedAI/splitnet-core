@@ -26,7 +26,8 @@ function timed(legs) {
  * the bridge. A hop that arrived over a direct link is one flight along the ring's side (side: true); a relayed one
  * goes through the two stages' bridges (via maps a consumer to its bridge's node; the home bridge when it has none).
  * Each flight lasts the link time plus the receiving stage's time. The token then goes head → home bridge → server →
- * browser. hidden only labels the payloads.
+ * browser. hidden only labels the payloads. How the hidden states of a hop were sent is not in the trace: their bytes
+ * a value tell (4 raw, about 3.4 deflated, 0.6 in FP4).
  */
 export function stepFlights(step, { hidden = 0 } = {}, via = new Map()) {
   const hops = step.hops ?? []
@@ -37,7 +38,8 @@ export function stepFlights(step, { hidden = 0 } = {}, via = new Map()) {
     const prompt = i === 0 && step.pos === 0 // a session's first frame: its prompt, from the server
     const from = prompt ? 'server' : i === 0 ? head : hops[i - 1].consumer
     if (from === h.consumer) return // a one-stage ring loops inside its consumer
-    const label = `${h.chunk ? `${h.t}×${hidden} f32` : `${h.t} tok`} · ${fmtB(h.in_bytes)}`
+    const per = h.in_bytes / (h.t * hidden), enc = !(per < 4) ? 'f32' : per > 1 ? 'f32 deflate' : 'fp4'
+    const label = `${h.chunk ? `${h.t}×${hidden} ${enc}` : `${h.t} tok`} · ${fmtB(h.in_bytes)}`
     const ns = h.link_ns + h.ns, back = !prompt && h.chunk === 0 // back: the leg that closes the ring
     if (h.direct && !prompt) {
       legs.push({ from, to: h.consumer, side: true, back, ns, label })

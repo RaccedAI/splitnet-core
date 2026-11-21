@@ -25,6 +25,18 @@ test('stepFlights: a relayed decode step goes head > bridge > first stage and on
   assert.deepEqual(fs.map(f => [f.delay, f.dur]), fs.map((_, i) => [150 * i, 150]), 'sub-ms legs get the minimum flight, end to end')
 })
 
+test('stepFlights: a hop of hidden states is labelled by how it was sent, which its bytes tell', () => {
+  const sent = bytes => {
+    const step = decode(true)
+    step.hops[1].in_bytes = bytes
+    return stepFlights(step, model)[1].label
+  }
+  assert.equal(sent(608), '1×1024 fp4 · 608 B')
+  assert.equal(sent(3452), '1×1024 f32 deflate · 3.4 KB')
+  assert.equal(sent(4096), '1×1024 f32 · 4.0 KB')
+  assert.equal(stepFlights(decode(true))[1].label, '1×0 f32 · 4.0 KB', 'a model of unknown width')
+})
+
 test('stepFlights: direct hops fly along the ring, one flight each; peers relay through their own bridges', () => {
   assert.deepEqual(route(stepFlights(decode(true), model)), [
     'c3a>c0a side back', 'c0a>c1b side', 'c1b>c3a side', 'c3a>bridge back', 'bridge>server back', 'server>browser back',

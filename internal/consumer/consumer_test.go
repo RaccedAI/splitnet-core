@@ -112,11 +112,17 @@ func next(t *testing.T, msgs <-chan *wire.Msg, wait time.Duration) (m *wire.Msg,
 }
 
 func hidden(session uint64, pos int, rows ...float32) *wire.Msg {
+	return hiddenAs(wire.EncRaw, session, pos, rows...)
+}
+
+// hiddenAs is the frame of rows of hidden states, each one value twice, as the stage before sends it in an encoding.
+func hiddenAs(enc uint8, session uint64, pos int, rows ...float32) *wire.Msg {
 	x := make([]float32, 0, len(rows)*fakeHidden)
 	for _, r := range rows {
 		x = append(x, r, r)
 	}
-	f := wire.Frame{Kind: wire.KindHidden, Session: session, Pos: pos, T: len(rows), Payload: wire.Floats(x)}
+	f := wire.Frame{Kind: wire.KindHidden, Session: session, Pos: pos, T: len(rows)}
+	f.Enc, f.Payload = wire.Hidden(enc, x, fakeHidden)
 	return &wire.Msg{From: "p", Relay: &wire.Relay{Session: session, Frame: f.Append(nil)}}
 }
 
@@ -167,6 +173,59 @@ func TestStage(t *testing.T) {
 	}
 	if m, warm := next(t, msgs, 3*warmEvery); m != nil || warm > 1 {
 		t.Errorf("after the session failed: %+v, %d warm frames", m, warm)
+	}
+}
+
+// A stage sends hidden states the way its assignment says and reads them the way each frame says: deflated rows are
+// the same values, FP4 moves a value by under 1% each time here, where a row is one value twice. A frame that is not
+// the rows it says ends the session.
+func TestStageEncodings(t *testing.T) {
+	rows := make([]float32, 64) // enough of them for deflating to pay
+	for i := range rows {
+		rows[i] = float32(i + 1)
+	}
+	for _, enc := range []uint8{wire.EncDeflate, wire.EncFP4} {
+		wc, msgs := bridged(t, &fakeEngine{}, 8, 16)
+		wc.Send(&wire.Msg{Assign: &wire.Assign{Session: 7, Index: 1, Pred: "p", Succ: "s", Pass: 4, Enc: enc}})
+		if m, _ := next(t, msgs, 5*time.Second); m == nil || m.Assigned == nil || m.Assigned.Err != "" {
+			t.Fatalf("encoding %d: the answer to the assignment: %+v", enc, m)
+		}
+		pos := 0
+		for _, in := range []uint8{wire.EncRaw, enc} {
+			wc.Send(hiddenAs(in, 7, pos, rows...))
+			m, _ := next(t, msgs, 5*time.Second)
+			if m == nil || m.Relay == nil {
+				t.Fatalf("encoding %d, after rows in encoding %d: %+v", enc, in, m)
+			}
+			f, err := wire.ParseFrame(m.Relay.Frame)
+			got := wire.HiddenOf(f.Enc, f.Payload, f.T, fakeHidden)
+			if err != nil || f.Enc != enc || f.Pos != pos || got == nil || int(f.Hops[0].Out) != len(f.Payload) || len(f.Payload) >= 4*len(got) {
+				t.Fatalf("encoding %d, after rows in encoding %d: frame %+v, %v", enc, in, f, err)
+			}
+			for i, r := range rows {
+				tol := float32(0)
+				if enc == wire.EncFP4 {
+					tol = 0.02 * r
+				}
+				if d := got[i*fakeHidden] - (r + 1); d < -tol || d > tol {
+					t.Fatalf("encoding %d, after rows in encoding %d: row %d is %g, want %g", enc, in, i, got[i*fakeHidden], r+1)
+				}
+			}
+			pos += len(rows)
+		}
+		m := hiddenAs(enc, 7, pos, rows...)
+		f, _ := wire.ParseFrame(m.Relay.Frame)
+		f.T++ // a row more than its bytes hold
+		m.Relay.Frame = f.Append(nil)
+		wc.Send(m)
+		if m, _ := next(t, msgs, 5*time.Second); m == nil || m.Fail == nil || m.Fail.Session != 7 {
+			t.Fatalf("encoding %d, after a frame that is not its rows: %+v", enc, m)
+		}
+	}
+	wc, msgs := bridged(t, &fakeEngine{}, 8, 16)
+	wc.Send(&wire.Msg{Assign: &wire.Assign{Session: 7, Index: 1, Pred: "p", Succ: "s", Pass: 4, Enc: wire.EncFP4 + 1}})
+	if m, _ := next(t, msgs, 5*time.Second); m == nil || m.Assigned == nil || m.Assigned.Err == "" {
+		t.Fatalf("the answer to an assignment with an unknown encoding: %+v", m)
 	}
 }
 

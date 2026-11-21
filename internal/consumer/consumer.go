@@ -25,7 +25,7 @@ import (
 // Config is what a Consumer serves, and its limits.
 type Config struct {
 	Engine Engine    // runs the chunk; nil only seeds Files and refuses every session
-	Info   wire.Info // what it tells the bridge; New fills in MaxSessions, ServesFiles and Seed from the other fields
+	Info   wire.Info // what it tells the bridge; New fills in MaxSessions, ServesFiles, Seed and Encs
 	Files  *Files    // what pull clients may fetch through the bridge; nil serves nothing
 
 	MaxSessions int           // sessions it is a stage of at once; one more is refused (at least 1)
@@ -87,6 +87,7 @@ func New(cfg Config) (*Consumer, error) {
 	cfg.Info.MaxSessions = cfg.MaxSessions
 	cfg.Info.ServesFiles = cfg.Files != nil
 	cfg.Info.Seed = cfg.Engine == nil
+	cfg.Info.Encs = wire.Encs
 	c := &Consumer{cfg: cfg, jobs: make(chan *job, queueLen), now: time.Now, redial: 2 * time.Second, stages: map[uint64]*stage{}}
 	if cfg.Direct != "" && cfg.Engine != nil {
 		var err error
@@ -304,6 +305,9 @@ func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
 		return
 	case a.Pass < 1 || a.Pass > wire.MaxT || a.Index < 0 || a.Index > 255:
 		reply.Err = fmt.Sprintf("a stage %d with passes of %d tokens", a.Index, a.Pass)
+		return
+	case a.Enc > wire.EncFP4:
+		reply.Err = fmt.Sprintf("a stage that sends hidden states in encoding %d, which this consumer does not know", a.Enc)
 		return
 	case a.Head && (s == nil || s.MaxNew < 1 || s.Step0 < 0 || s.TopK < 0 || s.MaxToken < 0 || int(s.MaxToken) > in.Vocab):
 		reply.Err = "a head without usable sampling parameters"
