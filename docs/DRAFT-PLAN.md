@@ -321,6 +321,7 @@ The port in the appendix passed that test on 4,000 vectors.
 | The trusted machine | Your laptop or the bridge host. It holds the keys, runs `sync_pull.sh` and receives everything. No rented machine gets a credential that can write anywhere |
 | `versions.env` filled in | llama.cpp tag (b12675 or newer; the MTP files need b11564), image, the revision hash of every model and dataset repo |
 | A decision on your own prompts | They go to machines owned by third parties. Leave the 10% out, or rent only datacenter hosts |
+| Credit forms sent (section 5.7) | The programmes that fit take days to answer, and most are for new customers only |
 
 ### 5.2 Machines
 
@@ -493,6 +494,34 @@ about $5, and the run then ends after about 20.
 **What does lower the bill** is vast.ai's interruptible rental for the long stage of the one-teacher schedule:
 often half the on-demand price. An outbid instance is paused with its disk intact, the shards resume, and the pulls
 have already copied what was written. It trades hours for dollars, so it does not suit the fast path.
+
+### 5.7 Credits
+
+Read on the providers' own pages on 2026-11-24. The run costs $65 to $175, so a programme is worth its form only
+if it needs no move to another provider, or if you will use what is left over.
+
+| Programme | What it gives | Who can get it | For this run |
+|---|---|---|---|
+| vast.ai Startup Program | Credits that match your verified spend, dollar for dollar. Its examples go to $2,500. "No upfront giveaways. No free trials" | Startups already running workloads. A form; criteria and review time are not stated | The first to apply for. Nothing in the plan changes, and what this run and the mesh's consumers cost comes back as credit |
+| RunPod startup programme, Starter | $1,000, valid one year | Raised under $1M. A live website, a company email on its own domain, LinkedIn, an AI product with real GPU workloads. Not yet a RunPod customer | Would pay for the whole run. Pods have SSH, and prices are close to vast.ai's (A100 80 GB $1.19 to $2.19, H200 $3.59 to $5.29 per GPU-hour). `infra/vast.sh` needs a RunPod twin |
+| Modal, Starter plan | $30 every month, no application. GPUs need a payment method on file | Anyone | Two H200s cost about $11 an hour there with CPU and memory, so $30 buys the 2.6 hours of section 5.6's vLLM trial. It runs functions, not SSH sessions, so the trial needs a small wrapper |
+| AWS Activate, Founders | $1,000, for some up to $5,000. An answer in 5 to 10 business days | Self-funded, before Series B, founded within 10 years | Enough money, but a new account's GPU quota is 0 and list prices are several times vast.ai's. Worth it only if you want AWS credits anyway |
+| Microsoft for Startups | $200 on identity verification, $5,000 once the company is verified as a legal entity | A registered company | The same: GPU capacity is "subject to availability" and quota comes by request |
+| Lightning AI | 30 credits: 5 at sign-up, 25 more with a card | Anyone | One GPU per session, and 4-hour sessions on large GPUs. The trainer at most |
+
+Looked at and not useful here:
+
+- **The big clouds' free trials.** Google's $300 cannot buy GPUs or request quota until the account is upgraded. AWS
+  gives up to $200 and Azure $200, with the same quota wall.
+- **Nebius.** Its $5,000 and $50,000 offers need $5M or more raised from approved investors, and its sign-up
+  credits are for its token API, not for GPUs.
+- **What NVIDIA Inception unlocks** (a third-party guide lists $1,000 at Lambda). Inception excludes crypto-related
+  companies and consultancies.
+- **AMD's developer programme.** 100 free hours, on single Radeon GPUs of its China site.
+- **Grants for researchers**: Modal up to $10,000, Lambda up to $5,000, RunPod case by case. Third-party guides
+  also list EuroHPC for companies in the EU. All need a lab or an EU company behind the application.
+- **The vendor's hosted API** (`qwen3.8-flash`, $0.47 per million output tokens). It returns at most 5 candidates
+  per token, and not for this model, so it cannot stand in for the teacher at any price.
 
 ## 6. Execution
 
@@ -821,6 +850,16 @@ def pick(ids, lg, temp, top_p, seed, step):
   [server docs](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/),
   [CLI reference](https://docs.vllm.ai/en/latest/cli/serve.html)
 - vast.ai [rental types](https://docs.vast.ai/documentation/reference/faq/rental-types)
+- Credits: [vast.ai startup programme](https://vast.ai/startup),
+  [RunPod startup programme](https://www.runpod.io/startup-program), [RunPod prices](https://www.runpod.io/pricing),
+  [Modal prices](https://modal.com/pricing), [Modal for startups](https://modal.com/startups),
+  [AWS Activate](https://aws.amazon.com/startups/credits),
+  [AWS instance quotas](https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-quotas.html),
+  [Microsoft for Startups](https://learn.microsoft.com/en-us/startups/microsoft-for-startups/unlock-more-benefits),
+  [Google Cloud free trial](https://docs.cloud.google.com/free/docs/free-cloud-features),
+  [Lightning AI](https://lightning.ai/pricing), [Nebius offer](https://nebius.com/nebius-nvidia-inception-credit-offering),
+  [Lambda research grant](https://lambda.com/research),
+  [Alibaba Cloud API reference](https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions)
 - [DistillSpec](https://arxiv.org/abs/2310.08461) (Zhou et al., ICLR 2024)
 - [Coupling without Communication and Drafter-Invariant Speculative Decoding](https://arxiv.org/abs/2408.07978)
   (Daliri, Musco, Suresh)
