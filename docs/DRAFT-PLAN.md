@@ -27,8 +27,13 @@ Written 2026-11-24. Nothing here has run on the real models. What was checked wh
   91.8 ms, of which about 69 ms is links between machines. That part is paid once per pass, however many tokens the
   pass checks, and that is where a draft pays.
 - **Pilot first.** A pilot of 2M recorded tokens costs about a day and $20 to $40 and ends in a go/no-go gate.
-  The full run (20M tokens by default) is about two more days and brings the total to roughly $75 to $160, under
+  The full run (20M tokens by default) is about two more days and brings the total to roughly $80 to $175, under
   the assumptions of section 5.5.
+- **A day can be bought back.** NVIDIA's cloud does not make this cheaper: its free catalog does not host the
+  target, and its GPU rental is not below vast.ai's. But the engine inside NVIDIA's container for this model, vLLM,
+  writes rollouts several times faster than llama.cpp. Used for the train shards only, behind a check that its FP8
+  labels serve as well as Q4_K_M ones, it ends the run after about 24 machine-hours instead of 44, for about the
+  same money (section 5.6).
 - **Nothing is lost at cleanup.** A trusted machine pulls the run directory from the rented machines every 15
   minutes. Before anything is destroyed, `collect.sh verify` compares every file with the manifest's checksums.
   The new repository destroys only the instances it labelled. `./vast.sh cleanup` of this repository destroys every
@@ -72,6 +77,8 @@ flowchart LR
 | llama.cpp on hybrid models | Open issue, 2026-11-22: with the stock 0.8B drafting three tokens a pass for Qwen3.5-4B and 9B, 52 to 56% of the drafted tokens are accepted and the server runs at 0.41 to 0.60 of the no-draft speed. A non-hybrid control loses 10 to 18%. Rolling back Gated DeltaNet state is done by checkpoint and restore | [issue #32776](https://github.com/ggml-org/llama.cpp/issues/32776), [PR #19493](https://github.com/ggml-org/llama.cpp/pull/19493) |
 | vast.ai billing | Storage is billed while an instance exists, stopped or not. Destroying removes everything. At zero credit instances stop, and without a payment method they are scheduled for deletion | [pricing](https://docs.vast.ai/documentation/instances/pricing) |
 | vast.ai copy | `vastai copy C.<id>:/path local:/path` uses rsync. Do not copy to `/root` or `/` | [copy reference](https://docs.vast.ai/cli/reference/copy.md) |
+| NVIDIA's offer | The hosted API catalog does not list Flash-Next (its Qwen language models are Qwen2.5-Coder-32B, Qwen3-Next-80B and QwQ-32B). The self-hosted container `vllm-model-free-nim:2.1.4-qwen3.8-flash-next` runs vLLM, with a tuned FP8 recipe for two H200 or two B200 GPUs. It is free for development under the Developer Program, on up to 16 GPUs | [hosted LLM list](https://docs.api.nvidia.com/nim/reference/llm-apis), [NIM guide](https://docs.nvidia.com/nim/large-language-models/2.1.4/get-started/advanced/get-started-qwen3.8-flash-next), [NIM FAQ](https://docs.api.nvidia.com/nim/docs/product) |
+| vLLM with this model | Needs vLLM 0.30 or later. The FP8 weights are 172.78 GiB, and the n-gram table can stay in 51 GB of host RAM. The recipe reports 1,282 to 1,831 output tokens/s at 32 concurrent requests on one to eight MI355X GPUs. `--max-logprobs` lifts the cap of 20, `--logprobs-mode raw_logprobs` (the default) reports values before temperature and truncation, and `--return-tokens-as-token-ids` gives ids | [recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next), [server docs](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/), [CLI](https://docs.vllm.ai/en/latest/cli/serve.html) |
 | Licences | Target: Qwen Community License 1.0, gated repo. It states no restriction on training with the model's outputs. A "Model as a Service or AI Work Assistant business" needs a separate licence for commercial use of the software or derivative works. Draft base: Apache-2.0 | [LICENSE](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
 
 ## 3. What a draft does in the mesh, and what to optimise
@@ -320,8 +327,11 @@ The port in the appendix passed that test on 4,000 vectors.
 | Role | What it does | Offer filter | Third-party price snapshot, Nov 2026 |
 |---|---|---|---|
 | teacher | llama-server with the target: rollouts, then level 2 | 2 to 4 GPUs, at least 46 GB each and 150 GB together; 120 GB RAM; 400 GB NVMe; 500 Mbit/s down, 200 up; at most $0.01 per GB either way; reliability above 0.98; on-demand; rentable for 4 days | 2 × A100 80 GB: $1.70 to $2.90/h (two trackers disagree). 2 × H100: about $3.90/h |
-| trainer | fine-tune, replay, export | 1 GPU of 24 GB or more (48 GB halves the time); 48 GB RAM; 120 GB disk | RTX 4090: about $0.50/h at the median |
+| trainer | the pilot's sweep, learning curve and replay | 1 GPU of 24 GB or more (48 GB halves the time); 48 GB RAM; 120 GB disk | RTX 4090: about $0.50/h at the median |
 | rehearsal | the whole pipeline at 1% with a small stand-in target | 1 GPU of 24 GB, or your Mac | as the trainer |
+
+The final training does not run on the trainer. Once the rollouts are written the teacher's GPUs are free, and it
+must stay rented for level 2 anyway, so it trains the final model itself.
 
 By the file's layout, about 85 GB of the target goes to the GPUs: the 35 GB n-gram table stays in the file and is
 read on demand, as `internal/ggml/qwen4exp.go` notes of llama.cpp. So the teacher needs RAM for the page cache and
@@ -357,7 +367,8 @@ llama-server -m models/target/Qwen3.8-Flash-Next-Q4_K_M/Qwen3.8-Flash-Next-Q4_K_
 ```
 
 `bootstrap_trainer.sh`: the Python environment with torch and the pinned transformers, the base model, the mesh's
-tokenizer and template files, and llama.cpp built for CPU (for the converter and `llama-quantize`).
+tokenizer and template files, and llama.cpp built for CPU (for the converter and `llama-quantize`). It runs on the
+trainer, and again on the teacher machine before stage 5.
 
 Everything a run writes goes under `/workspace/run/` on each machine. That one directory is what gets pulled.
 
@@ -390,20 +401,98 @@ Every figure below is an assumption until stage 2 measures the first one.
 | Eval rollouts (0.9M tokens) and pilot (2M) | 4 h teacher | $7 to $16 |
 | Pilot sweep, learning curve, replay | 8 h trainer | $4 |
 | Full rollouts (18M more tokens) | 25 h teacher | $43 to $98 |
-| Final training and export | 5 h trainer | $3 |
+| Final training and export, on the teacher machine | 5 h teacher | $9 to $20 |
 | Level 2 | 3 h teacher | $5 to $12 |
 | Mesh measurements for level 3 | 2 h of four V100s | $2 |
 | Disk and traffic | 400 GB for 3 days, 125 GB down, 25 GB up | $5 to $10 |
 | **Pilot only** (the first four rows, the mesh row, a day of disk) | about 1 day | **about $20 to $40** |
-| **Everything** | about 3 days | **about $75 to $160** |
+| **Everything** | about 3 days | **about $80 to $175** |
 
 The full rollouts are the row that moves: at 100 tokens/s they take 50 hours, at 400 tokens/s 13, which puts the
-total anywhere from $55 to $255. Two teacher machines halve the wall clock for the same money.
+total anywhere from $60 to $275. Two teacher machines halve the wall clock for the same money.
 
 While the trainer sweeps, the teacher is rented and has nothing to do. By default it keeps writing train shards,
-which are the start of stage 4 if G3 passes. If G3 fails, those hours (8 at most, $14 to $31) come on top of the
-pilot figure. Stopping the instance instead saves them and risks losing the machine: a stopped instance keeps its
-disk, not its GPUs.
+which are the start of stage 4 if G3 passes. If G3 fails, those hours (six in section 6's schedule, $10 to $23)
+come on top of the pilot figure. Stopping the instance instead saves them and risks losing the machine: a stopped
+instance keeps its disk, not its GPUs.
+
+### 5.6 Buying time: a faster teacher
+
+Can NVIDIA's cloud make this cheaper or faster? What it offers for this model, as of 2026-11-24:
+
+| Offer | What it is | Use here |
+|---|---|---|
+| Hosted API catalog | Free endpoints for prototyping. Flash-Next is not among them | None. There is no free teacher |
+| NIM container | vLLM with a tuned FP8 recipe for two H200 or two B200 GPUs, free for development | The engine is the useful part, and vLLM installs with pip on any rented machine |
+| Brev, DGX Cloud Lepton | GPU instances resold from partner clouds. Their prices could not be read. Trackers put such clouds at roughly $3 to $6 per H100 or H200 hour, against $1.70 to $3.00 per H100 on vast.ai | A place to rent two H200s on a day vast.ai has none |
+| Inception | A startup programme with cloud credits, amounts not stated. It excludes consultancies, crypto-related companies and cloud providers | It would cover the run if you qualify. Approval is not instant |
+
+So the bill does not come down through NVIDIA. The hours do, through the engine.
+
+**Why the engine matters.** llama.cpp decodes a handful of sequences side by side, and this plan assumes 200
+tokens/s from it. vLLM batches hundreds. For this model its recipe reports 1,282 to 1,831 output tokens/s at 32
+concurrent requests on one to eight MI355X GPUs, and NVIDIA reports above 16,000 per GPU on GB300 with TensorRT-LLM.
+vLLM also returns what the recorder needs: up to 40 log-probs per token, taken before temperature and truncation,
+and tokens as ids.
+
+**What it does not serve** is the Q4_K_M file: the recipe and NVIDIA's container run the FP8 weights. So its
+labels are not exactly those of the model the mesh serves. Two rules keep that honest.
+
+1. vLLM writes train shards only. The eval and transfer rollouts and all of level 2 stay on llama.cpp with the
+   Q4_K_M file, so every result is still measured against the served model.
+2. A label check decides. The pilot is written twice: 2M tokens by vLLM and 1M by llama.cpp. The winning
+   configuration is trained once on 1M tokens of each. If the draft trained on FP8 labels is within 1% of the other
+   in the primary score, on the Q4_K_M eval set, the full run uses vLLM's shards. If not, stage 4 runs as planned.
+
+The two quantisations differ by little next to the distance between a 0.8B draft and its target, so the check is
+expected to pass. It costs about an hour, which is cheap enough not to assume.
+
+**The fast path** rents a second teacher at stage 2: two H200 or two B200, 300 GB of disk, 96 GB of RAM, vLLM 0.30
+or later.
+
+```sh
+vllm serve Qwen/Qwen3.8-Flash-Next-FP8 --tensor-parallel-size 2 --enable-expert-parallel \
+  --engram-config '{"cpu_offload":true}' --max-num-seqs 128 --max-model-len 8192 --generation-config vllm \
+  --max-logprobs 40 --return-tokens-as-token-ids --host 127.0.0.1 --port 8000
+```
+
+`teacher.py` gets a second backend for `/v1/completions`: the prompt as ids, `"logprobs": 40`, `"top_k": 20`, the
+profile's temperature and top_p, a seed. The recorded log-probs are raw either way, so a difference between the
+two engines' sampler order could only change which text gets written. The shards keep their columns and gain one,
+`teacher` (`q4_k_m` or `fp8`).
+
+Its part of G2: at least 600 tokens/s with 40 log-probs per token, prompts accepted as ids, ids returned, and
+log-probs that do not move with temperature. Near 500 it writes no more tokens per dollar than llama.cpp at 200,
+so 600 leaves a margin. If this part of G2 fails, destroy the machine and continue as planned, two hours of rental
+poorer.
+
+The target's MTP head can speed the teacher up further:
+
+```sh
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+```
+
+Use it only if the recorded log-probs are the same with and without it.
+
+Its schedule, in hours from the first rental. Both teachers come up from hour 3. vLLM has written the pilot by 5.6
+and the 18M train tokens by 10.6, and is destroyed. llama.cpp has written the eval rollouts and its 1M pilot tokens
+by 8.7, and is destroyed. The sweep and the label check end at 15, which is G3. The trainer runs the final training
+from 15 to 20. A llama.cpp teacher is rented again at 17 for level 2, which runs from 20 to 23. Collection ends at
+24.
+
+| Stage 4 written by | The run ends after | Cost | Spent before G3 decides | New risk |
+|---|---|---|---|---|
+| one llama.cpp teacher (sections 5.5 and 6) | 44 h | $80 to $175 | $10 to $23 | none |
+| four llama.cpp teachers, three of them rented at G3 | 32 h | $100 to $215 | $10 to $23 | none |
+| a vLLM teacher at 1,000 tokens/s, at $4 to $10/h | 24 h | $65 to $140 | $20 to $50 | FP8 labels, behind the label check |
+
+At 500 tokens/s the last row costs $90 to $200 and ends after 25 hours. At 2,000 it costs $55 to $115. With vLLM
+the sweep on the trainer becomes the longest step: three trainer GPUs instead of one cut it from 9 hours to 3 for
+about $5, and the run then ends after about 20.
+
+**What does lower the bill** is vast.ai's interruptible rental for the long stage of the one-teacher schedule:
+often half the on-demand price. An outbid instance is paused with its disk intact, the shards resume, and the pulls
+have already copied what was written. It trades hours for dollars, so it does not suit the fast path.
 
 ## 6. Execution
 
@@ -414,7 +503,7 @@ disk, not its GPUs.
 | 2 | teacher | Rent, bootstrap, start the server. Calibrate: tokens/s at 1, 4, 8, 16, 32 slots. Record the no-draft baseline | **G2** |
 | 3 | teacher + trainer | Eval rollouts first, then 2M pilot tokens. Replay the stock 0.8B. Sweep, learning curve. Measure `T_ring(k)` and the draft step on the mesh | **G3** |
 | 4 | teacher | The rest of the rollouts, to the size G3 set. It starts while stage 3's sweep runs (section 5.5) | all shards written and pulled |
-| 5 | trainer | Train the chosen configuration on everything. Select the checkpoint. Export | **G4** |
+| 5 | teacher | Train the chosen configuration on everything, on the teacher's free GPUs. Select the checkpoint. Export | **G4** |
 | 6 | teacher | Level 2 with every arm. Final replay and projection. Write the report | report complete |
 | 7 | trusted machine | `collect.sh pull`, `collect.sh verify` | **G5** |
 | 8 | trusted machine | `infra/vast.sh destroy <run>`. Publish the model. Commit reports and manifests | no labelled instance left |
@@ -450,8 +539,8 @@ draftkit report runs/$RUN
 |---|---|---|
 | G0 | The token tables are equal id for id | The plan's main assumption is wrong. Stop |
 | G1 | Every artefact exists; the server's accepted share is within 5 points of what replay predicts for the same requests; `collect.sh verify` passes; no labelled instance is left after destroy | Fix the code. Nothing big has been rented yet |
-| G2 | At least 100 tokens/s; the server accepts ids, returns 40 log-probs per token and they do not move with temperature; every flag this plan names exists in `--help` | Another machine (more or newer GPUs), or the fallback teacher of section 11 |
-| G3 | (a) The tuned draft beats the stock one by 10% in the primary score on `eval` and 5% on `transfer`. (b) With the measured `T_ring(k)` and draft step, and no rollback cost, the projection for the pilot's tuned draft gives at least 1.2 times the no-draft speed. (c) The learning curve sets the full size: stop where doubling the data adds under 1.5% | (a) Revisit loss and learning rate once, then stop. (b) Stop: no draft pays on this ring. (c) Skip stage 4 |
+| G2 | At least 100 tokens/s; the server accepts ids, returns 40 log-probs per token and they do not move with temperature; every flag this plan names exists in `--help`. On the fast path, section 5.6's conditions for vLLM as well | Another machine (more or newer GPUs), or the fallback teacher of section 11 |
+| G3 | (a) The tuned draft beats the stock one by 10% in the primary score on `eval` and 5% on `transfer`. (b) With the measured `T_ring(k)` and draft step, and no rollback cost, the projection for the pilot's tuned draft gives at least 1.2 times the no-draft speed. (c) The learning curve sets the full size: stop where doubling the data adds under 1.5%. (d) On the fast path, the label check of section 5.6 | (a) Revisit loss and learning rate once, then stop. (b) Stop: no draft pays on this ring. (c) Skip stage 4. (d) Stage 4 runs on llama.cpp |
 | G4 | The GGUF loads in llama.cpp and in `bin/consumer`; Q4_K_M agrees with bf16 on the top token within 1 point | Ship Q8_0 |
 | G5 | Every file in the manifests is on the trusted machine with the same sha256, and every row of section 9's inventory is present | Do not destroy. Pull again |
 
@@ -575,9 +664,9 @@ Everything below is under `/workspace/run/` on one of the two machines and is pu
 | `rollouts/train/*.parquet` | teacher | 4 to 6 GB |
 | `rollouts/eval/`, `rollouts/transfer/` | teacher | 0.3 GB |
 | `teacher/`: server logs, calibration, `/metrics` scrapes | teacher | under 1 GB |
-| `train/<config>/`: config, `metrics.jsonl`, every checkpoint as bf16 safetensors (about 1.6 GB each) | trainer | 10 to 20 GB |
-| `export/`: the draft as bf16, Q8_0 and Q4_K_M GGUF, the quantisation check | trainer | 3 GB |
-| `replay/`: per-position acceptance (Parquet), τ tables (CSV) | trainer | under 1 GB |
+| `train/<config>/`: config, `metrics.jsonl`, every checkpoint as bf16 safetensors (about 1.6 GB each) | trainer, teacher | 10 to 20 GB |
+| `export/`: the draft as bf16, Q8_0 and Q4_K_M GGUF, the quantisation check | teacher | 3 GB |
+| `replay/`: per-position acceptance (Parquet), τ tables (CSV) | trainer, teacher | under 1 GB |
 | `bench/`: per-request JSONL, per-token times, server logs, counters, `nvidia-smi` logs | teacher | under 0.5 GB |
 | `mesh/`: the trace chunks behind `T_ring(k)` and `t_draft` | trusted machine | MBs |
 | `report/` | trusted machine | MBs |
@@ -622,13 +711,13 @@ Read the target's licence before the draft is made public (section 2).
   zero when the student equals the teacher, and finite gradients with bf16 inputs and at its clamps.
 
 Not checked: any flag against a built llama.cpp, the target under llama.cpp on a rented machine, any throughput,
-any price beyond third-party snapshots, the transformers version that trains the 0.8B.
+any price beyond third-party snapshots, the transformers version that trains the 0.8B, vLLM with this model.
 
 ## 11. Risks and open decisions
 
 | Risk | What the plan does about it |
 |---|---|
-| llama.cpp is too slow with the target, or a named flag has moved | G2. Fallback: the official FP8 weights under vLLM on 4 × 80 GB, which costs more and aligns the draft to a slightly different quantisation than the mesh serves |
+| llama.cpp is too slow with the target, or a named flag has moved | G2. Section 5.6's vLLM teacher is also the fallback. Its labels come from FP8 weights, a slightly different quantisation than the mesh serves, which is what its label check is for |
 | The mesh's engine and llama.cpp disagree on Flash-Next (their logits were never compared, per `LEFT-OUT.md`) | Before stage 4, 50 greedy prompts through the mesh and through llama.cpp: the share of equal tokens bounds what the mesh can accept from a draft aligned to llama.cpp |
 | Passes of k rows cost the ring close to k single steps | Measured in stage 3, before the money is spent. G3 (b) stops the project |
 | The draft learns the prompts, not the target | The `transfer` split, and G3 (a)'s second condition |
@@ -646,6 +735,8 @@ Decisions that are yours:
 3. **The size of the full run.** 20M tokens is a default. G3 (c) replaces it with what the learning curve says.
 4. **Which acceptance rule the mesh will build.** The report gives G, A, B and C side by side. Rule C changes what
    a seed produces.
+5. **Whether to try the fast path of section 5.6.** It saves about 20 machine-hours and adds a second engine to
+   write a recorder for. Trying it costs two hours of a two-H200 machine if vLLM disappoints.
 
 Out of scope here, and needed before the mesh can use any draft: a pass whose rows the head samples one by one,
 rollback of positions on every stage, and the draft's place next to the head. For Gated DeltaNet layers rollback
@@ -717,7 +808,19 @@ def pick(ids, lg, temp, top_p, seed, step):
   [search offers](https://docs.vast.ai/cli/reference/search-offers.md),
   [create instance](https://docs.vast.ai/cli/reference/create-instance.md),
   [copy](https://docs.vast.ai/cli/reference/copy.md)
-- Prices: [markaicode.com snapshot of 2026-11-16](https://markaicode.com/pricing/vast-ai-pricing/)
+- Prices: [markaicode.com snapshot of 2026-11-16](https://markaicode.com/pricing/vast-ai-pricing/),
+  [H200 trackers](https://www.thundercompute.com/blog/nvidia-h200-pricing),
+  [GPU price index](https://uvik.net/blog/gpu-price-index/)
+- NVIDIA: [hosted LLM list](https://docs.api.nvidia.com/nim/reference/llm-apis),
+  [NIM guide for Flash-Next](https://docs.nvidia.com/nim/large-language-models/2.1.4/get-started/advanced/get-started-qwen3.8-flash-next),
+  [NIM FAQ](https://docs.api.nvidia.com/nim/docs/product),
+  [blog on GB300](https://developer.nvidia.com/blog/experiment-with-qwen3-8-flash-next-on-nvidia-gb300-nvl72-for-agentic-coding/),
+  [DGX Cloud Lepton](https://www.nvidia.com/en-us/data-center/dgx-cloud-lepton/),
+  [Inception](https://www.nvidia.com/en-us/startups/)
+- vLLM: [recipe for Flash-Next](https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next),
+  [server docs](https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/),
+  [CLI reference](https://docs.vllm.ai/en/latest/cli/serve.html)
+- vast.ai [rental types](https://docs.vast.ai/documentation/reference/faq/rental-types)
 - [DistillSpec](https://arxiv.org/abs/2310.08461) (Zhou et al., ICLR 2024)
 - [Coupling without Communication and Drafter-Invariant Speculative Decoding](https://arxiv.org/abs/2408.07978)
   (Daliri, Musco, Suresh)
