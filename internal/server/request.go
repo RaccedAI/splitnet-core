@@ -64,6 +64,7 @@ type genParams struct {
 	max        int // completion tokens
 	stop       []string
 	thinking   bool // the prompt opens a think block, so the output starts as reasoning
+	mark       int  // where the generation prompt starts: sessions mark their state there (0: nowhere)
 }
 
 // decode reads the JSON body into v, at most cfg.MaxBody bytes of it within s.bodyTimeout (the server has no

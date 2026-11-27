@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"splitmeshai/internal/sample"
@@ -17,7 +18,8 @@ import (
 // prompt) and from the head (each sampled token), and cuts what it is fed into passes; the head samples, and closes
 // the ring by sending the first stage the token, or "next" after a pass that is not the prompt's last. One frame is
 // under way per session at any time, so a stage is a loop in a goroutine of its own, around the worker all sessions
-// share.
+// share. Every stage marks the session's state after the passes that end at its assignment's marks, which the first
+// stage cuts its passes at. A stage that continues a kept session (Assign.At) first brings its state back to At.
 type stage struct {
 	c      *Consumer
 	conn   *wire.Conn // the bridge connection the session came over
@@ -26,6 +28,7 @@ type stage struct {
 	cancel context.CancelFunc
 	inbox  chan inFrame
 	done   chan struct{}
+	keep   atomic.Bool // the bridge asked to keep the session's state (Keep): the stage stops, and exit keeps it
 
 	pos     int           // positions the chunk has run
 	pending []int32       // first stage: tokens fed and not run yet
@@ -46,7 +49,7 @@ type inFrame struct {
 const inboxLen = 8
 
 func newStage(c *Consumer, conn *wire.Conn, a wire.Assign) *stage {
-	st := &stage{c: c, conn: conn, a: a, inbox: make(chan inFrame, inboxLen), done: make(chan struct{})}
+	st := &stage{c: c, conn: conn, a: a, inbox: make(chan inFrame, inboxLen), done: make(chan struct{}), pos: a.At}
 	st.ctx, st.cancel = context.WithCancel(context.Background())
 	if a.Sampling != nil {
 		st.step = a.Sampling.Step0
@@ -54,12 +57,15 @@ func newStage(c *Consumer, conn *wire.Conn, a wire.Assign) *stage {
 	return st
 }
 
-// run is the stage's loop, until the session ends or fails. It leaves the session's state released.
+// run is the stage's loop, until the session ends, fails or is kept. It leaves the session's state released, or kept.
 func (st *stage) run() {
 	defer close(st.done)
-	defer st.c.do(context.Background(), &job{pass: pass{session: st.a.Session}, free: true}) // after its last pass
+	defer st.exit()
 	if s := st.a.Sampling; st.a.Head && s != nil {
 		defer func() { log.Printf("session %x ended after %d tokens sampled here", st.a.Session, st.step-s.Step0) }()
+	}
+	if st.a.At > 0 && !st.resume() {
+		return
 	}
 	for {
 		select {
@@ -74,6 +80,52 @@ func (st *stage) run() {
 			return
 		}
 	}
+}
+
+// resume brings the kept state of the session back to At for a continue, and answers the assignment, which the bridge
+// waits for before it feeds the session anything. A stage that cannot continue it says why and leaves; its state goes
+// with it.
+func (st *stage) resume() bool {
+	id, at := st.a.Session, st.a.At
+	var rerr error
+	res := st.c.do(st.ctx, &job{call: func(t *table) { rerr = t.resume(id, at, st.c.cfg.Engine) }})
+	err := res.err // the session ended meanwhile: the job may still run, and exit's release comes after it
+	if err == nil {
+		err = rerr
+	}
+	reply := &wire.Assigned{Session: id}
+	if err != nil {
+		reply.Err = fmt.Sprintf("cannot continue the session at %d: %v", at, err)
+		st.c.forget(st)
+	}
+	st.conn.Send(&wire.Msg{Assigned: reply})
+	return err == nil
+}
+
+// exit leaves the session's state behind the stage's last pass: released, or, when the bridge asked to keep it, kept
+// for a continue and reported. Queued after any pass the stage left with the worker, the keeping reads the position
+// the engine is at, which the stage's own may lag. Coming from the stage's goroutine, the report follows every token
+// and progress report the stage sent. A stage that its session's end or failure took out of the sessions meanwhile
+// keeps nothing.
+func (st *stage) exit() {
+	id := st.a.Session
+	free := &job{pass: pass{session: id}, free: true}
+	if !st.keep.Load() {
+		st.c.do(context.Background(), free)
+		return
+	}
+	k := &wire.Kept{Session: id}
+	if !st.c.forget(st) {
+		st.c.do(context.Background(), free)
+		k.Err = "the session ended"
+	} else {
+		var err error
+		st.c.do(context.Background(), &job{call: func(t *table) { k.Pos, k.Marks, err = t.keep(id) }})
+		if err != nil {
+			k.Err = err.Error()
+		}
+	}
+	st.conn.Send(&wire.Msg{Kept: k})
 }
 
 // take runs one frame through the chunk and hands the result on. A frame behind the stage's position is a copy of one
@@ -107,12 +159,15 @@ func (st *stage) take(in inFrame) error {
 	}
 	if a.First {
 		p.T = min(len(st.pending), a.Pass)
+		if i := slices.IndexFunc(a.Marks, func(m int) bool { return st.pos < m && m < st.pos+p.T }); i >= 0 {
+			p.T = a.Marks[i] - st.pos // a pass ends at each mark
+		}
 		p.tokens, last = st.pending[:p.T], p.T == len(st.pending)
 	}
 	if st.pos+p.T > st.c.cfg.MaxPos {
 		return fmt.Errorf("position %d is past the %d this consumer takes", st.pos+p.T, st.c.cfg.MaxPos)
 	}
-	p.session, p.pos = a.Session, st.pos
+	p.session, p.pos, p.mark = a.Session, st.pos, slices.Contains(a.Marks, st.pos+p.T)
 	if s := a.Sampling; a.Head && last {
 		p.head, p.topK, p.maxToken = true, sample.Want(s.Temp, s.TopK), s.MaxToken
 	}
@@ -192,8 +247,9 @@ func (st *stage) close(r *Request, hops []wire.HopRec, last bool) error {
 // maxHopsKept bounds the hop records a head keeps between two tokens.
 const maxHopsKept = 4096
 
-// send hands a frame to the stage's successor: to itself when the stage is the whole path.
+// send hands a frame of the stage's run to its successor: to itself when the stage is the whole path.
 func (st *stage) send(f *wire.Frame) error {
+	f.Run = st.a.Run
 	if st.a.First && st.a.Head {
 		select {
 		case st.inbox <- inFrame{f: *f, recv: time.Now().UnixNano(), direct: true}: // read by this goroutine, once it is back in run

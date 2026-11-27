@@ -31,6 +31,12 @@ func (a *serverAPI) Free(session uint64, _ *wire.Empty) error {
 	return nil
 }
 
+// Keep ends the run of a session of this connection and keeps its state on its consumers, for a Run that continues it.
+func (a *serverAPI) Keep(session uint64, r *wire.KeepReply) (err error) {
+	*r, err = a.b.keep(a.ctx, a.connID, session)
+	return err
+}
+
 // Requests lists the pending connection requests.
 func (a *serverAPI) Requests(_ wire.Empty, r *[]wire.ConnRequest) error {
 	*r = a.b.requests.list()

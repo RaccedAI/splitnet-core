@@ -24,6 +24,12 @@ func (e engine) NewSession() (consumer.Session, error) {
 
 func (e engine) KVBytesPerPos() int64 { return e.c.KVBytesPerPos() }
 
+// Mark and Rewind copy a session's recurrent state to the host and put it back, for continuing a kept session.
+func (e engine) Mark(s consumer.Session) consumer.Mark { return s.(*ggml.Session).Mark() }
+func (e engine) Rewind(s consumer.Session, m consumer.Mark) error {
+	return s.(*ggml.Session).Rewind(m.(*ggml.Mark))
+}
+
 // MoE and Steer make the engine a consumer.Router: the report of the chunk's routed experts, and their steering.
 func (e engine) MoE() wire.MoE            { return e.c.MoE() }
 func (e engine) Steer(s wire.Steer) error { return e.c.Steer(s) }

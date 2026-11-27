@@ -19,6 +19,7 @@ type sessEdges struct {
 	home  *peer             // the bridge that runs the session; nil for this one
 	succ  map[string]string // a stage's node id: the node id of the stage after it
 	local []*node           // of another bridge's session: this bridge's consumers that are stages of it
+	kept  []*node           // and those that keep its state for a continue, which no longer count among their sessions
 }
 
 // ring records a session this bridge is home to: every stage's frames go to the next, and the last one's to the first.
@@ -34,6 +35,7 @@ func (e *edges) ring(session uint64, path []string) {
 
 // learn records that the peer home made n, one of this bridge's consumers, a stage of its session, between pred and
 // succ: the two edges this bridge may be asked to carry frames along. It refuses a session that is another bridge's.
+// A stage that keeps the session's state is taking up a continue of it.
 func (e *edges) learn(session uint64, home *peer, n *node, pred, succ string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -45,42 +47,74 @@ func (e *edges) learn(session uint64, home *peer, n *node, pred, succ string) bo
 	if s.home != home || slices.Contains(s.local, n) {
 		return false
 	}
+	if i := slices.Index(s.kept, n); i >= 0 {
+		s.kept = slices.Delete(s.kept, i, i+1)
+		n.kept.Add(-1)
+	}
 	s.succ[n.id], s.succ[pred] = succ, n.id
 	s.local = append(s.local, n)
 	n.sessions.Add(1)
 	return true
 }
 
-// end takes n out of the session that the peer home runs, and reports whether it was a stage of it. The session's
-// edges go with its last stage here.
+// keep moves n, a stage of the session that the peer home runs, to the stages that keep its state, and reports whether
+// it was a stage of it: the session's edges stay, so that what n says of it still reaches home.
+func (e *edges) keep(session uint64, home *peer, n *node) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.m[session]
+	if s == nil || s.home != home || home == nil {
+		return false
+	}
+	i := slices.Index(s.local, n)
+	if i < 0 {
+		return false
+	}
+	s.local, s.kept = slices.Delete(s.local, i, i+1), append(s.kept, n)
+	n.sessions.Add(-1)
+	n.kept.Add(1)
+	return true
+}
+
+// end takes n out of the session that the peer home runs, and reports whether it was a stage of it, live or keeping
+// its state. The session's edges go with its last stage here.
 func (e *edges) end(session uint64, home *peer, n *node) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := e.m[session]
-	if s == nil || s.home != home || home == nil || !slices.Contains(s.local, n) {
+	if s == nil || s.home != home || home == nil {
 		return false
 	}
-	s.local = slices.DeleteFunc(s.local, func(x *node) bool { return x == n })
-	n.sessions.Add(-1)
-	if len(s.local) == 0 {
+	if i := slices.Index(s.local, n); i >= 0 {
+		s.local = slices.Delete(s.local, i, i+1)
+		n.sessions.Add(-1)
+	} else if i := slices.Index(s.kept, n); i >= 0 {
+		s.kept = slices.Delete(s.kept, i, i+1)
+		n.kept.Add(-1)
+	} else {
+		return false
+	}
+	if len(s.local)+len(s.kept) == 0 {
 		delete(e.m, session)
 	}
 	return true
 }
 
-// gone takes a consumer of this bridge that left out of the other bridges' sessions it was a stage of: their homes
-// hear that it left, and send no End for it.
+// gone takes a consumer of this bridge that left out of the other bridges' sessions it was a stage of or kept: their
+// homes hear that it left, and send no End for it.
 func (e *edges) gone(n *node) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for session, s := range e.m {
-		if s.local = slices.DeleteFunc(s.local, func(x *node) bool { return x == n }); s.home != nil && len(s.local) == 0 {
+		s.local = slices.DeleteFunc(s.local, func(x *node) bool { return x == n })
+		if s.kept = slices.DeleteFunc(s.kept, func(x *node) bool { return x == n }); s.home != nil && len(s.local)+len(s.kept) == 0 {
 			delete(e.m, session)
 		}
 	}
 }
 
-// homed removes the sessions the peer home runs, and returns this bridge's consumers that were stages of each.
+// homed removes the sessions the peer home runs, and returns this bridge's consumers that were stages of each or kept
+// its state.
 func (e *edges) homed(home *peer) map[uint64][]*node {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -90,7 +124,10 @@ func (e *edges) homed(home *peer) map[uint64][]*node {
 			for _, n := range s.local {
 				n.sessions.Add(-1)
 			}
-			out[session] = s.local
+			for _, n := range s.kept {
+				n.kept.Add(-1)
+			}
+			out[session] = append(s.local, s.kept...)
 			delete(e.m, session)
 		}
 	}

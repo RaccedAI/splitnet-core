@@ -16,23 +16,53 @@ import (
 const fakeHidden = 2
 
 // fakeEngine is an Engine without a device: a row's value is its input's plus one, and the head's one candidate is
-// the session's position. It records the sizes of its passes, and waits for gate before each when there is one.
+// the session's position. With memory, a session instead folds every row it runs, one by one, into a running value,
+// which is each row it hands on and the head's candidate: a session continued from the wrong state then answers
+// otherwise than one fed the whole prompt, however the passes are cut. It records the sizes of its passes and the
+// sessions released, and waits for gate before each pass when there is one.
 type fakeEngine struct {
-	gate    chan struct{}
-	entered atomic.Int32 // passes that began
-	mu      sync.Mutex
-	batches []int
+	memory   bool
+	gate     chan struct{}
+	entered  atomic.Int32 // passes that began
+	released atomic.Int32
+	mu       sync.Mutex
+	batches  []int
 }
 
-type fakeSession struct{ pos int }
+type fakeSession struct {
+	e        *fakeEngine
+	pos, run int
+}
 
 func (s *fakeSession) Pos() int            { return s.pos }
 func (s *fakeSession) Bytes() int64        { return int64(s.pos) }
 func (s *fakeSession) BytesAt(n int) int64 { return int64(n) }
-func (s *fakeSession) Release()            {}
+func (s *fakeSession) Release()            { s.e.released.Add(1) }
 
-func (e *fakeEngine) NewSession() (Session, error) { return &fakeSession{}, nil }
+type fakeMark struct {
+	s        *fakeSession
+	pos, run int
+}
+
+func (m fakeMark) Pos() int     { return m.pos }
+func (m fakeMark) Bytes() int64 { return 16 }
+
+func (e *fakeEngine) NewSession() (Session, error) { return &fakeSession{e: e}, nil }
 func (e *fakeEngine) KVBytesPerPos() int64         { return 1 }
+
+func (e *fakeEngine) Mark(s Session) Mark {
+	fs := s.(*fakeSession)
+	return fakeMark{fs, fs.pos, fs.run}
+}
+
+func (e *fakeEngine) Rewind(s Session, m Mark) error {
+	fs, fm := s.(*fakeSession), m.(fakeMark)
+	if fm.s != fs || fm.pos > fs.pos {
+		return errors.New("fake: a mark of another session, or past this one's position")
+	}
+	fs.pos, fs.run = fm.pos, fm.run
+	return nil
+}
 
 func (e *fakeEngine) Forward(batch []*Request) error {
 	e.entered.Add(1)
@@ -45,6 +75,23 @@ func (e *fakeEngine) Forward(batch []*Request) error {
 	for _, r := range batch {
 		s := r.Session.(*fakeSession)
 		s.pos += r.T
+		if e.memory {
+			r.Hidden = make([]float32, r.T*fakeHidden)
+			for i := range r.T {
+				in := r.Tokens
+				if in == nil {
+					in = []int32{int32(r.X[i*fakeHidden])}
+				} else {
+					in = in[i:]
+				}
+				s.run = (s.run*7 + int(in[0]) + 1) % 89
+				r.Hidden[i*fakeHidden], r.Hidden[i*fakeHidden+1] = float32(s.run), float32(s.run)
+			}
+			if r.Head {
+				r.Hidden, r.TopIDs, r.TopLogits = nil, []int32{int32(s.run)}, []float32{1}
+			}
+			continue
+		}
 		if r.Head {
 			r.TopIDs, r.TopLogits = []int32{int32(s.pos)}, []float32{1}
 			continue
@@ -70,7 +117,13 @@ func fakeInfo(l0, l1 int) wire.Info {
 // and what the consumer sends over it, after its hello.
 func bridged(t *testing.T, eng Engine, l0, l1 int) (*wire.Conn, <-chan *wire.Msg) {
 	t.Helper()
-	c, err := New(Config{Engine: eng, Info: fakeInfo(l0, l1), MaxSessions: 8, MaxPos: 1 << 16, MaxBatch: 8})
+	return bridgedWith(t, Config{Engine: eng, Info: fakeInfo(l0, l1), MaxSessions: 8, MaxPos: 1 << 16, MaxBatch: 8})
+}
+
+// bridgedWith is bridged for a consumer of any configuration.
+func bridgedWith(t *testing.T, cfg Config) (*wire.Conn, <-chan *wire.Msg) {
+	t.Helper()
+	c, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +290,7 @@ func TestCoalescing(t *testing.T) {
 		t.Fatal(err)
 	}
 	quit := make(chan struct{})
-	go c.work(quit, nil)
+	go c.work(quit, nil, nil)
 	defer close(quit)
 	var wg sync.WaitGroup
 	run := func(session uint64, pos, T int) {
@@ -354,5 +407,214 @@ func TestRouters(t *testing.T) {
 		if _, err := plain.Call(ctx, m); !errors.As(err, &re) {
 			t.Fatalf("an engine without routed experts: %v", err)
 		}
+	}
+}
+
+// await returns the consumer's next message that is not a progress report or a warm frame.
+func await(t *testing.T, msgs <-chan *wire.Msg) *wire.Msg {
+	t.Helper()
+	for {
+		m, _ := next(t, msgs, 5*time.Second)
+		switch {
+		case m == nil:
+			t.Fatal("no message from the consumer")
+		case m.Progress == nil:
+			return m
+		}
+	}
+}
+
+// ring plays the bridge of a consumer that is the whole model, so that every session is a ring of one stage.
+type ring struct {
+	t    *testing.T
+	wc   *wire.Conn
+	msgs <-chan *wire.Msg
+}
+
+func newRing(t *testing.T, cfg Config) *ring {
+	cfg.Info, cfg.MaxSessions, cfg.MaxPos, cfg.MaxBatch = fakeInfo(0, 24), 8, 1<<16, 8
+	wc, msgs := bridgedWith(t, cfg)
+	return &ring{t, wc, msgs}
+}
+
+// assign makes the stage take a run of the session, and returns its answer.
+func (r *ring) assign(session uint64, run uint16, at int, marks []int, maxNew int) *wire.Assigned {
+	r.t.Helper()
+	r.wc.Send(&wire.Msg{Assign: &wire.Assign{Session: session, First: true, Head: true, Pass: 4, At: at, Marks: marks, Run: run,
+		Sampling: &wire.Sampling{MaxNew: maxNew}}})
+	m := await(r.t, r.msgs)
+	if m.Assigned == nil || m.Assigned.Session != session {
+		r.t.Fatalf("the answer to the assignment of session %d: %+v", session, m)
+	}
+	return m.Assigned
+}
+
+// feed sends tokens of a run of the session from position at, as its bridge feeds a prompt.
+func (r *ring) feed(session uint64, run uint16, at int, tokens []int32) {
+	f := wire.Frame{Kind: wire.KindTokens, Session: session, Run: run, Pos: at, T: len(tokens), Payload: wire.Tokens(tokens)}
+	r.wc.Send(&wire.Msg{Relay: &wire.Relay{Session: session, Frame: f.Append(nil)}})
+}
+
+// generate runs a session from at to its maxNew tokens, and returns them with the records of the prompt's passes.
+func (r *ring) generate(session uint64, run uint16, at int, marks []int, tokens []int32, maxNew int) ([]int32, []wire.HopRec) {
+	r.t.Helper()
+	if a := r.assign(session, run, at, marks, maxNew); a.Err != "" || a.Busy {
+		r.t.Fatalf("session %d at %d: %+v", session, at, a)
+	}
+	r.feed(session, run, at, tokens)
+	var ids []int32
+	var hops []wire.HopRec
+	for len(ids) < maxNew {
+		m := await(r.t, r.msgs)
+		if m.Token == nil || m.Token.Session != session {
+			r.t.Fatalf("session %d, token %d: %+v", session, len(ids), m)
+		}
+		if ids = append(ids, m.Token.ID); len(ids) == 1 {
+			hops = m.Token.Hops
+		}
+	}
+	return ids, hops
+}
+
+// keep has the stage keep the session, and returns what it reports.
+func (r *ring) keep(session uint64) *wire.Kept {
+	r.t.Helper()
+	r.wc.Send(&wire.Msg{Keep: &wire.Keep{Session: session}})
+	m := await(r.t, r.msgs)
+	if m.Kept == nil || m.Kept.Session != session {
+		r.t.Fatalf("the answer to keeping session %d: %+v", session, m)
+	}
+	return m.Kept
+}
+
+// passes is what the hop records say of the passes that ran: their positions and sizes.
+func passes(hops []wire.HopRec) [][2]int {
+	var out [][2]int
+	for _, h := range hops {
+		out = append(out, [2]int{int(h.Pos), int(h.T)})
+	}
+	return out
+}
+
+// A kept session continues from its end, where every token but the last sampled one has run, or from a mark: it then
+// answers as a session fed all it holds and the rest does, while only the rest runs. The first stage ends a pass at
+// each mark, and a frame of an earlier run of the session goes nowhere.
+func TestKeepAndContinue(t *testing.T) {
+	r := newRing(t, Config{Engine: &fakeEngine{memory: true}, KeepSessions: 2})
+	prompt := []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3}
+	got, hops := r.generate(1, 0, 0, []int{6}, prompt, 3)
+	if want := [][2]int{{0, 4}, {4, 2}, {6, 4}}; !slices.Equal(passes(hops), want) {
+		t.Fatalf("the prompt ran in passes %v, want %v (cut at the mark at 6)", passes(hops), want)
+	}
+	if k := r.keep(1); k.Err != "" || k.Pos != 12 || !slices.Equal(k.Marks, []int{6}) {
+		t.Fatalf("kept after the first run: %+v", k)
+	}
+
+	held, rest := append(slices.Clone(prompt), got[:2]...), []int32{7, 7, 2}
+	cont, hops := r.generate(1, 1, 12, nil, rest, 3)
+	fresh, _ := r.generate(2, 0, 0, nil, append(slices.Clone(held), rest...), 3)
+	if !slices.Equal(cont, fresh) {
+		t.Errorf("continued from the end: %v, a fresh session: %v", cont, fresh)
+	}
+	if want := [][2]int{{12, 3}}; !slices.Equal(passes(hops), want) {
+		t.Errorf("the continue ran %v, want only the rest %v", passes(hops), want)
+	}
+	if k := r.keep(1); k.Err != "" || k.Pos != 17 || !slices.Equal(k.Marks, []int{6}) {
+		t.Fatalf("kept after the continue: %+v", k)
+	}
+
+	other := []int32{8, 8, 8, 8, 8}
+	if a := r.assign(1, 2, 6, nil, 3); a.Err != "" {
+		t.Fatalf("a continue from the mark: %+v", a)
+	}
+	r.feed(1, 1, 6, []int32{50, 51}) // late, of the run before: had it run, the answer would differ
+	r.feed(1, 2, 6, other)
+	var cont2 []int32
+	for len(cont2) < 3 {
+		if m := await(t, r.msgs); m.Token != nil {
+			cont2 = append(cont2, m.Token.ID)
+		} else {
+			t.Fatalf("continued from the mark: %+v", m)
+		}
+	}
+	fresh2, _ := r.generate(3, 0, 0, nil, append(slices.Clone(prompt[:6]), other...), 3)
+	if !slices.Equal(cont2, fresh2) {
+		t.Errorf("continued from the mark: %v, a fresh session: %v", cont2, fresh2)
+	}
+}
+
+// Keeping a session whose pass is with the engine reports the position the engine reaches, not the one the stage had
+// when it stopped. Its end frees the kept state, which a continue then does not find; nor does one at a position it
+// holds no mark at.
+func TestKeepMidPass(t *testing.T) {
+	eng := &fakeEngine{memory: true, gate: make(chan struct{})}
+	r := newRing(t, Config{Engine: eng, KeepSessions: 2})
+	if a := r.assign(1, 0, 0, []int{6}, 3); a.Err != "" {
+		t.Fatalf("the assignment: %+v", a)
+	}
+	r.feed(1, 0, 0, []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3})
+	waitFor(t, "the first pass", func() bool { return eng.entered.Load() == 1 })
+	r.wc.Send(&wire.Msg{Keep: &wire.Keep{Session: 1}})
+	time.Sleep(20 * time.Millisecond) // the stage stops while its pass waits
+	close(eng.gate)
+	m := await(t, r.msgs)
+	if m.Kept == nil || m.Kept.Err != "" || m.Kept.Pos != 4 || len(m.Kept.Marks) != 0 {
+		t.Fatalf("kept during the first pass: %+v", m)
+	}
+	if a := r.assign(1, 1, 3, nil, 3); a.Err == "" {
+		t.Errorf("a continue at a position without a mark was taken")
+	}
+	waitFor(t, "the failed continue's release", func() bool { return eng.released.Load() == 1 })
+	if a := r.assign(2, 0, 0, nil, 1); a.Err != "" {
+		t.Fatalf("another session: %+v", a)
+	}
+	r.feed(2, 0, 0, []int32{1, 2})
+	if m := await(t, r.msgs); m.Token == nil {
+		t.Fatalf("another session's token: %+v", m)
+	}
+	if k := r.keep(2); k.Err != "" || k.Pos != 2 {
+		t.Fatalf("kept after its run: %+v", k)
+	}
+	r.wc.Send(&wire.Msg{End: &wire.End{Session: 2}})
+	waitFor(t, "the kept state's release", func() bool { return eng.released.Load() == 2 })
+	if a := r.assign(2, 1, 2, nil, 1); a.Err == "" {
+		t.Errorf("a continue of a session whose end freed its state was taken")
+	}
+}
+
+// A consumer keeps at most KeepSessions sessions, and a live session that needs memory takes it from the kept ones,
+// least recently used first: either way the bridge hears which state went. A consumer that keeps none refuses to.
+func TestKeepEviction(t *testing.T) {
+	r := newRing(t, Config{Engine: &fakeEngine{memory: true}, KeepSessions: 1, MaxKVBytes: 30})
+	r.generate(1, 0, 0, nil, []int32{1, 2, 3}, 2)
+	if k := r.keep(1); k.Err != "" || k.Pos != 4 {
+		t.Fatalf("kept: %+v", k)
+	}
+	r.generate(2, 0, 0, nil, make([]int32, 10), 2)
+	r.wc.Send(&wire.Msg{Keep: &wire.Keep{Session: 2}})
+	if m := await(t, r.msgs); m.Fail == nil || m.Fail.Session != 1 || m.Fail.Err != errEvicted {
+		t.Fatalf("the first kept session past the limit: %+v", m)
+	}
+	if m := await(t, r.msgs); m.Kept == nil || m.Kept.Err != "" || m.Kept.Pos != 11 {
+		t.Fatalf("kept: %+v", m)
+	}
+	if a := r.assign(3, 0, 0, nil, 1); a.Err != "" {
+		t.Fatalf("a session that needs the kept one's memory: %+v", a)
+	}
+	r.feed(3, 0, 0, make([]int32, 25)) // 25 of 30 bytes, with the kept 11
+	if m := await(t, r.msgs); m.Fail == nil || m.Fail.Session != 2 || m.Fail.Err != errEvicted {
+		t.Fatalf("the kept session in the way of a live one: %+v", m)
+	}
+	if m := await(t, r.msgs); m.Token == nil || m.Token.Session != 3 {
+		t.Fatalf("the live session's token: %+v", m)
+	}
+
+	none := newRing(t, Config{Engine: &fakeEngine{memory: true}})
+	none.generate(1, 0, 0, nil, []int32{1, 2}, 1)
+	if k := none.keep(1); k.Err == "" {
+		t.Errorf("a consumer that keeps no sessions kept one: %+v", k)
+	}
+	if a := none.assign(2, 1, 2, nil, 1); a.Err == "" {
+		t.Errorf("a consumer that keeps no sessions took a continue: %+v", a)
 	}
 }

@@ -67,9 +67,11 @@ type fakeBridge struct {
 	hops     []wire.Hop
 	onRun    func(n int, a wire.RunArgs) error
 	hook     func(n int) error
+	onKeep   func(session uint64, r *wire.KeepReply) error
 	runs     []wire.RunArgs
 	live     map[uint64]*fakeRun
 	frees    []uint64
+	keeps    []uint64
 	comp     wire.Composition
 	reqs     []wire.ConnRequest
 	approved []wire.ApproveArgs
@@ -160,6 +162,29 @@ func (f *fakeBridge) Next(a wire.NextArgs, r *wire.NextReply) error {
 	}
 	if run.end != nil {
 		r.Done, r.Why = true, run.end.Why
+	}
+	return nil
+}
+
+// Keep records the keeping and ends the run, answering like the bridge: with onKeep's answer when it is set, else with
+// the run's marks and, when its head ended it, its end, short of the last token, which never ran.
+func (f *fakeBridge) Keep(session uint64, r *wire.KeepReply) error {
+	f.mu.Lock()
+	f.keeps = append(f.keeps, session)
+	run, onKeep := f.live[session], f.onKeep
+	delete(f.live, session)
+	if run != nil && onKeep == nil {
+		r.Marks = run.args.Marks
+		if run.end != nil && run.given > 0 {
+			r.End = run.args.At + len(run.args.Tokens) + run.given - 1
+		}
+	}
+	f.mu.Unlock()
+	switch {
+	case run == nil:
+		return fmt.Errorf("unknown session %x", session)
+	case onKeep != nil:
+		return onKeep(session, r)
 	}
 	return nil
 }
@@ -373,8 +398,37 @@ type chatResponse struct {
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage map[string]int `json:"usage"`
-	Error *apiError      `json:"error"`
+	Usage usage     `json:"usage"`
+	Error *apiError `json:"error"`
+}
+
+// usage is a response's usage, with prompt_tokens_details.cached_tokens as cached_tokens.
+type usage map[string]int
+
+func (u *usage) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*u = usage{}
+	for k, v := range raw {
+		if k == "prompt_tokens_details" {
+			var d struct {
+				Cached int `json:"cached_tokens"`
+			}
+			if err := json.Unmarshal(v, &d); err != nil {
+				return err
+			}
+			(*u)["cached_tokens"] = d.Cached
+			continue
+		}
+		var n int
+		if err := json.Unmarshal(v, &n); err != nil {
+			return err
+		}
+		(*u)[k] = n
+	}
+	return nil
 }
 
 // streamChunk is one event of a chat stream.
@@ -387,9 +441,9 @@ type streamChunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
-	Trace *traceStep     `json:"trace"`
-	Usage map[string]int `json:"usage"`
-	Error *apiError      `json:"error"`
+	Trace *traceStep `json:"trace"`
+	Usage usage      `json:"usage"`
+	Error *apiError  `json:"error"`
 }
 
 // postChat POSTs a chat request and decodes the answer: the document (or the error document of a stream that never

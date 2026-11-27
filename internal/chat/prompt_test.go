@@ -171,3 +171,25 @@ func count[T any](s []T, f func(T) bool) int {
 	}
 	return n
 }
+
+// Every golden render's ids end in the generation prompt's own, whatever the conversation before it: a session marked
+// where they start holds that conversation, which the next turn's prompt repeats.
+func TestGenerationTail(t *testing.T) {
+	tk := loadTokenizer(t)
+	for _, tp := range templates {
+		for _, c := range goldenCases {
+			if c.qwen38Only && tp.name != "qwen3.8" {
+				continue
+			}
+			p, err := tp.t.Render(c.msgs, c.o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids, err := p.Tokens(tk)
+			gen, gerr := Generation(c.o.Thinking).Tokens(tk)
+			if err != nil || gerr != nil || len(ids) <= len(gen) || !slices.Equal(ids[len(ids)-len(gen):], gen) {
+				t.Errorf("%s_%s: ids %v do not end in the generation prompt's %v (%v, %v)", tp.name, c.name, ids, gen, err, gerr)
+			}
+		}
+	}
+}

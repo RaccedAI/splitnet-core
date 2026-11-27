@@ -18,7 +18,7 @@ import (
 
 func TestFrame(t *testing.T) {
 	x := []float32{1.5, -2, 3e-9, 0}
-	f := Frame{Kind: KindHidden, Last: true, Session: 0xfedcba9876543210, Pos: 300, T: 2, Payload: Floats(x),
+	f := Frame{Kind: KindHidden, Last: true, Session: 0xfedcba9876543210, Run: 0xbeef, Pos: 300, T: 2, Payload: Floats(x),
 		Hops: []HopRec{{Stage: 0, Pos: 300, T: 2, In: 8, Out: 16, Recv: 1, Start: 2, Send: 3}, {Stage: 1, Direct: true, Pos: 300, T: 2, In: 16, Out: 16, Recv: -4, Start: 5, Send: 1 << 62}}}
 	b := f.Append(nil)
 	if len(b) != f.Size() {

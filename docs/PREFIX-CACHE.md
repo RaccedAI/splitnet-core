@@ -1,6 +1,7 @@
 # Prefix caching by keeping sessions
 
-Status: a plan, written on 2026-11-27. Nothing of it is built.
+Status: a plan, written on 2026-11-27, and built the same day, with sessions through peer bridges kept in the first
+version too. The README (Kept sessions, and Measured) says how the build works, and docs/LEFT-OUT.md what it leaves out.
 
 Today a KV cache lives for one request. Every chat request renders and tokenizes the whole conversation
 (`internal/server/chat.go`), starts a bridge session under a new random id with all the tokens

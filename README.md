@@ -99,12 +99,36 @@ a session it knows, and a peer only speaks for its own consumers.
 
 **Trust.** Peering with a bridge means trusting the consumers it admits with your users' prompts, and it trusting
 yours. A bridge is trusted to pass consumers' link keys on unchanged. The chat endpoints take no token: put a proxy
-in front of a server that faces the internet.
+in front of a server that faces the internet. Kept sessions are the server's, not a client's: any request that repeats
+a kept conversation continues it, and a short time to its first token tells the client that someone sent that
+conversation recently. `server -keep 0` keeps none.
 
 **When something fails.** A consumer or a peer bridge that goes away takes its sessions with it. The server then
 starts a new session from the prompt and the tokens it already has, and the answer continues in the same HTTP
 response (up to three times). The sampler draws step k from the request's seed and k alone, so the new head
 continues the same sequence. A session without progress for `-stall` counts as lost too.
+
+**Kept sessions.** A chat's next turn repeats the whole conversation, so instead of running all of it again the
+server has the bridge keep a finished session on its consumers (`server -keep 8`) and continues it. While a prompt
+goes through, every stage takes a mark where the generation prompt starts, at the end of the conversation before the
+new turn: a copy in host memory of its recurrent state there (the conv and delta-net state of each recurrent layer,
+and Flash-Next's PLE history; 20 MB for the whole 0.8B, 66 MB for the 35B-A3B). The first stage ends a pass there,
+which costs a prompt one more trip round the ring. The KV rows need no copy: a session that runs on from an earlier
+position overwrites the rows past it. After the request the server asks the bridge to keep the session: every stage
+stops, keeps its state and says where it is and which marks it holds. A later request whose prompt shares a prefix
+with a kept session continues it from the furthest mark in the shared part, or from its end when every stage stopped
+at the same position. The bridge assigns the same consumers again, each puts its mark back, and only the rest of the
+prompt runs. With the Qwen3.5 template, which renders earlier answers without their thinking, a turn continues from
+the mark before the previous answer: that answer, the new message and the generation prompt run. With the Qwen3.8
+template, which keeps the thinking when the client sends `reasoning_content` back (the web UI does), a turn continues
+from the end when the answer encodes to the tokens that were sampled, and only the new message runs. A stage holds a
+session's last two marks: a regenerated answer runs only the generation prompt, and an edit of the last message
+continues from the turn before. A consumer keeps up to `-keep-sessions 8` sessions, and a live session that needs GPU
+memory takes it from the least recently used kept one. The bridge frees a kept session after `-session-idle`, when a
+consumer of its path leaves or drops its state, and when its server goes. Sessions through a peer bridge's consumers
+are kept the same way. A continue that fails for any reason frees the session, and a new one runs the whole prompt. A
+continued session runs its prompt in other passes than a new one would, so its logits differ in rounding, as a
+replay's already do: a seeded request can come out differently with and without a kept session.
 
 **Mixtures of experts.** `-gpu-weights 8GiB` keeps only as many of each layer's routed experts on the GPU as fit, and
 loads the others from the mapped file when a token picks them. `-slot-profile layers.csv` gives the layers that load
@@ -209,7 +233,7 @@ hash its source lists, and a cut-off download resumes.
 |---|---|
 | `./deploy.sh [user@host]` | Installs the bridge on a Linux host as the systemd service `splitmesh-bridge` on port 7100 (TCP, and UDP for STUN). Rerun to update: its key and the keys it admits stay. `BRIDGE_FLAGS='-hidden fp4'` gives it flags, for as long as every run has them |
 | `./package.sh` | Puts `consumer` (built for this host) and `split` and `pull` (macOS and Linux) in `dist/`, and builds Docker images of the bridge and of the server with the web UI |
-| `./vast.sh run <model> [A\|B]` | Rents 8 or 4 V100 instances on vast.ai. Each builds ggml and the consumer, pulls its chunk through the bridge (with `HF=`, its layer range from Hugging Face) and hosts it. `./vast.sh cleanup` destroys every instance on the account |
+| `./vast.sh run <model> [A\|B\|C]` | Rents 8, 4 or 2 V100 instances on vast.ai. Each builds ggml and the consumer, pulls its chunk through the bridge (with `HF=`, its layer range from Hugging Face) and hosts it. `./vast.sh cleanup` destroys every instance on the account |
 
 Each file's header says how to use it.
 
@@ -230,7 +254,8 @@ Each file's header says how to use it.
 
 Chat requests take `messages`, `temperature`, `top_p`, `top_k`, `seed`, `max_tokens`, `stop` and `stream`;
 `chat_template_kwargs: {"enable_thinking": true}` switches thinking on, and the `<think>` block comes back as
-`reasoning_content`. Tool calling is not supported: `tools` in a request is a 400.
+`reasoning_content`. Tool calling is not supported: `tools` in a request is a 400. An answer's `usage` has
+`prompt_tokens_details.cached_tokens`: the prompt's tokens that a kept session already held, which did not run.
 
 A trace chunk describes one token's trip round the ring (Qwen3.5-0.8B, three consumers on one M1 Pro):
 
@@ -244,7 +269,8 @@ A trace chunk describes one token's trip round the ring (Qwen3.5-0.8B, three con
 
 `ns` is the time the frame spent at the stage and `compute_ns` the engine pass in it, both on that consumer's clock.
 `link_ns` is the time from the stage before handing the frame off to this one receiving it, across two machines'
-clocks: only its sum round the ring is exact. `in_bytes` and `out_bytes` are the payloads as they were sent, so
+clocks: only its sum round the ring is exact. A session's first step has `pos` 0, `tokens_in` the tokens its prompt
+ran, and `cached` the ones a kept session it continued already held. `in_bytes` and `out_bytes` are the payloads as they were sent, so
 they show the bridge's `-hidden`. `direct` says the frame came over the two consumers' link. `ping_ns`
 is the round trip between the two stages by the way the frame came: for a direct hop the link's own, which the
 sending consumer measures from a frame to its confirmation and tells its bridge (at once for a new link, then every
@@ -275,7 +301,7 @@ Served at `/` with `server -ui web/dist`. Four screens:
 
 | Screen | What it shows |
 |---|---|
-| Chat | The conversation, with the model's thinking. Left: past chats, kept in the browser's localStorage, and a search across them. Right: the model, the consumers by layer range with the running chat's path, and tokens per second as a number and a chart |
+| Chat | The conversation, with the model's thinking; under an answer, how many of its prompt's tokens a kept session already held. Left: past chats, kept in the browser's localStorage, and a search across them. Right: the model, the consumers by layer range with the running chat's path, and tokens per second as a number and a chart |
 | Network | The network as a graph (browser, server, bridge, peer bridges above it, the model's consumers by layer range with how each can be reached over UDP and its ping), the consumers of the running chat highlighted, each token flying round the ring, direct links drawn as arcs. A chart of ping, compute and transfer time per token; the consumers as a table; per-chunk latency cards with the step log, exportable as JSON or CSV; downloads |
 | MoE | For a model with routed experts: which experts each layer's tokens pick (a heat map, with what is on the GPU), how many picks were already there, the loads and slots per layer, and the steering: a bias per consumer and an offset per expert, set with the admin token |
 | Connect | The commands that add a machine to this network, filled in with its bridge and chunks, and the connection requests to approve |
@@ -294,6 +320,7 @@ tests.
 | `consumer` | `-natpmp` | `auto` | the NAT to ask for a port mapping: an address, `auto` (a guess), `off` |
 | `consumer` | `-stun` | the bridge's address | where to ask which address the UDP socket sends from |
 | `consumer` | `-batch`, `-max-sessions` | 8, 8 | single-token steps of different sessions per GPU pass; sessions at once |
+| `consumer` | `-keep-sessions` | 8 | finished sessions whose state it keeps for the next turn of their chat; they hold GPU memory until a live session needs it |
 | `consumer` | `-max-pos`, `-max-kv-bytes` | 65536, 4GiB | positions a session may reach; GPU memory all sessions may hold |
 | `consumer` | `-gpu-weights` | everything on the GPU | most GPU memory for the weights; routed experts that do not fit are loaded when picked |
 | `consumer` | `-slot-profile` | the same number per layer | a `layers.csv` of expert loads by layer and slot count |
@@ -308,6 +335,7 @@ tests.
 | `bridge` | `-print-key` | | print this bridge's key line and exit |
 | `server` | `-model`, `-bridge`, `-listen`, `-ui` | | the model dir (tokenizer, template), its bridge, the HTTP address, the UI's files |
 | `server` | `-thinking`, `-max-tokens`, `-max-concurrent` | false, 1024, 8 | defaults and limits of a request |
+| `server` | `-keep` | 8 | finished sessions the bridge keeps for this server, so that the next turn of a chat continues one; 0: none |
 
 State lives in `~/.splitmesh` (`key`, `authorized_keys`, `known_bridges`, `admin_token`). For measurements the
 consumer reads `SPLITMESH_ROUTES` (a file that gets every router pick), `SPLITMESH_PAGE_LOG` and `SPLITMESH_MAX_ROWS`.
@@ -350,6 +378,42 @@ paragraph that compares them, the hidden states went raw: what is now `-hidden r
 relay, 9.3 over direct links, 9.3 across two peered bridges; the answers are the same text. With the bridge 20 ms
 away from the consumers (a delaying proxy in between): 156.5 ms per token through the relay, 10.6 over direct links.
 A prompt of 6312 tokens goes through three consumers in 4.5 s.
+
+**Kept sessions** (`server -keep 8` against `-keep 0`; one bridge, a chat of six turns with a system prompt of about
+940 tokens, greedy, its time to the first token as the client sees it; after a warm-up, `-keep 8` ran before and
+after `-keep 0`, since the 35B-A3B's experts page in for minutes):
+
+| | 0.8B, three consumers | | 35B-A3B, two with `-gpu-weights 4GiB` | |
+|---|---|---|---|---|
+| | `-keep 0` | `-keep 8` | `-keep 0` | `-keep 8` |
+| The first turn (the whole prompt, ~950 tokens) | 0.65 s | 0.65 s | 10.3 s | 10.5 to 11.3 s |
+| Each later turn | 0.65 to 0.74 s | 55 to 67 ms | 10.7 to 12.4 s | 0.42 to 0.89 s |
+| The six turns' first tokens, in all | 4.1 s | 0.97 s | 67.5 s | 13.2 to 14.4 s |
+| Prompt tokens run in the six turns | 6154 | 1141 | 6200 | 1174 |
+| The last turn again (a regenerate) | 0.70 s | 21 ms | 11.5 s | 0.10 s |
+
+A later turn runs the previous answer, the new message and the generation prompt (33 to 72 tokens), a regenerate only
+the generation prompt (7). The answers were the same text under both settings, with thinking too (0.8B). The cut at
+the mark cost the 0.8B's first turn nothing measurable, and the 35B-A3B's 0.2 s at most. A mark is 6.7 MB on each of
+the 0.8B's three consumers and 33 MB on each of the 35B-A3B's two: 20 and 66 MB for the whole models.
+
+The same chats on Flash-Next (Q4_K_M as two consumers of 24 layers with `-gpu-weights 29GiB`, on rented V100s in
+Minnesota and Colorado, through the bridge in Paris with `-hidden fp4`, the server on this Mac, 2026-11-27):
+
+| | `-keep 0` | `-keep 8` |
+|---|---|---|
+| The first turn (the whole prompt) | 21.1 s | 20.9 to 25.1 s |
+| Each later turn | 20.9 to 25.7 s | 1.21 to 1.43 s |
+| The six turns' first tokens, in all | 139.6 s | 27.4 to 31.9 s |
+| The same with thinking | 156.3 s | 29.1 to 30.0 s |
+| A regenerate | 23.7 s | 0.37 s |
+
+A prompt's passes are large frames, which cross the Atlantic twice through the bridge's relay: that, more than the
+GPUs, makes a whole prompt's 21 s. A later turn ran 17 to 23 tokens. Qwen3.8's template keeps the thinking, and 14
+of the 15 continues were from the end: the answers, with thinking or without, encoded back to the tokens that had
+been sampled; the other was the regenerate's, from the mark. The plain chat's answers were the same text under both
+settings. The thinking chat's parted at its third turn: a continued session runs other passes than a new one, CUDA
+rounds by a pass's rows, and that moved a near-tie in the reasoning.
 
 **Across the internet, through two NATs.** The first half of the 0.8B on this Mac behind a home router, the second
 on a rented V100 in a container in Minnesota: the two consumers punched a link, 50 of 50 hidden-state frames went

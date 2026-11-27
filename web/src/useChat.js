@@ -55,7 +55,9 @@ export function useChat(health) {
         onTrace: st => setSteps(s => [...s, st]), // a replay (attempt above 1) goes on in the same log
         onUsage: (u, finish) => {
           const sec = (performance.now() - t0) / 1000, n = u.completion_tokens
-          patch(m => ({ ...m, meta: `${finish} · ${n} tokens in ${sec.toFixed(1)} s · ${(n / sec).toFixed(1)} tok/s` }))
+          const cached = u.prompt_tokens_details?.cached_tokens // a kept session of an earlier turn held them
+          const reused = cached ? ` · ${cached} of ${u.prompt_tokens} prompt tokens reused` : ''
+          patch(m => ({ ...m, meta: `${finish} · ${n} tokens in ${sec.toFixed(1)} s · ${(n / sec).toFixed(1)} tok/s${reused}` }))
         },
       })
     } catch (err) {

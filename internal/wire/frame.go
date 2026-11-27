@@ -35,16 +35,18 @@ const (
 //	1  u8  kind                16 u32 T: rows
 //	2  u8  encoding (Enc...)   20 u32 payload bytes
 //	3  u8  flags (1: last)     24 u16 hop records
-//	4  u64 session             26 u16 reserved
+//	4  u64 session             26 u16 run (Assign.Run)
 //	28 payload, then the hop records
 //
-// Last marks the pass that ends a prompt: the head samples after it. Hops are the records of the stages the pass has
+// Last marks the pass that ends a prompt: the head samples after it. Run is the run of the session the frame belongs
+// to; a sender older than runs writes 0, which is a session's first. Hops are the records of the stages the pass has
 // been through.
 type Frame struct {
 	Kind    Kind
 	Enc     uint8
 	Last    bool
 	Session uint64
+	Run     uint16
 	Pos, T  int
 	Payload []byte
 	Hops    []HopRec
@@ -67,7 +69,7 @@ func (f *Frame) Append(b []byte) []byte {
 	b = le.AppendUint32(b, uint32(f.T))
 	b = le.AppendUint32(b, uint32(len(f.Payload)))
 	b = le.AppendUint16(b, uint16(len(f.Hops)))
-	b = le.AppendUint16(b, 0)
+	b = le.AppendUint16(b, f.Run)
 	b = append(b, f.Payload...)
 	for _, h := range f.Hops {
 		var direct uint8
@@ -97,7 +99,8 @@ func ParseFrame(b []byte) (Frame, error) {
 	if b[0] != frameVersion {
 		return Frame{}, fmt.Errorf("frame version %d", b[0])
 	}
-	f := Frame{Kind: Kind(b[1]), Enc: b[2], Last: b[3]&1 != 0, Session: le.Uint64(b[4:]), Pos: int(le.Uint32(b[12:])), T: int(le.Uint32(b[16:]))}
+	f := Frame{Kind: Kind(b[1]), Enc: b[2], Last: b[3]&1 != 0, Session: le.Uint64(b[4:]), Pos: int(le.Uint32(b[12:])), T: int(le.Uint32(b[16:])),
+		Run: le.Uint16(b[26:])}
 	n, hops := int(le.Uint32(b[20:])), int(le.Uint16(b[24:]))
 	switch {
 	case f.Kind > KindWarm || f.Enc > EncFP4 || f.Enc != EncRaw && f.Kind != KindHidden || b[3]&^1 != 0:

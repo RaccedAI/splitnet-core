@@ -56,7 +56,7 @@ func (s *Server) completions(w http.ResponseWriter, r *http.Request) {
 		sw := newSSE(w, cancel, "")
 		defer sw.close()
 		g, err = s.generate(ctx, ids, p, sink{text: func(text string, _ bool) { sw.data(obj(text, nil)) }})
-		defer g.free() // after the last chunk, before the slot is released
+		defer g.close() // after the last chunk, before the slot is released
 		if err != nil {
 			sw.fail(err)
 		} else {
@@ -68,7 +68,7 @@ func (s *Server) completions(w http.ResponseWriter, r *http.Request) {
 	} else {
 		var b strings.Builder
 		g, err = s.generate(r.Context(), ids, p, sink{text: func(text string, _ bool) { b.WriteString(text) }})
-		defer g.free() // after the response, before the slot is released
+		defer g.close() // after the response, before the slot is released
 		if err != nil {
 			fail(w, err)
 		} else {

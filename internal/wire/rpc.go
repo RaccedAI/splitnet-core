@@ -11,6 +11,7 @@ const (
 	BridgeRun         = "Bridge.Run"
 	BridgeNext        = "Bridge.Next"
 	BridgeFree        = "Bridge.Free"
+	BridgeKeep        = "Bridge.Keep"
 	BridgeComposition = "Bridge.Composition"
 	BridgeRequests    = "Bridge.Requests"
 	BridgeApprove     = "Bridge.Approve"
@@ -47,11 +48,24 @@ type Sampling struct {
 // RunArgs starts a session: the bridge picks one consumer per chunk, has them run Tokens through the model and
 // generate until a stop id or MaxNew tokens. Session is the server's name for it, a random number; Model "" means the
 // only hosted model. Run returns once every stage has taken the session and the tokens are on their way.
+//
+// Marks are positions, at most MaxMarks of them, past At and up to the end of Tokens, at which every stage takes a mark
+// (Assign.Marks). At > 0 continues the session Session that Keep kept, on the path it ran on, from one of the marks or
+// the end that Keep reported: Tokens are what comes from position At on.
 type RunArgs struct {
 	Session uint64
 	Model   string
 	Tokens  []int32
 	Sampling
+	At    int
+	Marks []int
+}
+
+// KeepReply is what a kept session can be continued from (RunArgs.At): the marks every stage holds, and End, the
+// position every stage is at, when they all are at the same one (0: they are not).
+type KeepReply struct {
+	Marks []int
+	End   int
 }
 
 // RunReply names the model and the consumers the session runs on, in pipeline order.
@@ -120,7 +134,8 @@ type PeerInfo struct {
 // ConsumerStatus is one consumer of a chunk group as the composition reports it. Seed marks one that only seeds the
 // chunk's files, Bridge the bridge it is attached to when that is a peer of the one asked, and NAT how its peers can
 // reach it ("direct", "mapped", "stun", or "" when it has no UDP). RTT is the round trip of its connection to its own
-// bridge, as that bridge last measured it (0: not known).
+// bridge, as that bridge last measured it (0: not known). Kept counts the sessions it keeps for a continue, which
+// Sessions does not.
 type ConsumerStatus struct {
 	ID          string        `json:"id"`
 	Key         string        `json:"key,omitempty"`
@@ -128,6 +143,7 @@ type ConsumerStatus struct {
 	Addr        string        `json:"addr,omitempty"`
 	Sessions    int           `json:"sessions"`
 	MaxSessions int           `json:"max_sessions"`
+	Kept        int           `json:"kept,omitempty"`
 	Joined      time.Time     `json:"joined"`
 	LastSeen    time.Time     `json:"last_seen"`
 	Seed        bool          `json:"seed,omitempty"`

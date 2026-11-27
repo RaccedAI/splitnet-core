@@ -208,10 +208,10 @@ func (b *Bridge) gossip(ctx context.Context) {
 			info := n.info
 			info.Addr = "" // where a consumer connects from is its bridge's business
 			// The round trips are no part of the signature: they change all the time, and go out with the next snapshot.
-			nd := wire.Node{Info: info, Sessions: int(n.sessions.Load()), Joined: n.joined, Announce: n.announced(),
+			nd := wire.Node{Info: info, Sessions: int(n.sessions.Load()), Kept: int(n.kept.Load()), Joined: n.joined, Announce: n.announced(),
 				RTT: time.Duration(n.rtt.Load()), Links: n.linked()}
 			reg.Nodes = append(reg.Nodes, nd)
-			fmt.Fprintf(&sig, "%s %d %+v\n", n.id, nd.Sessions, nd.Announce)
+			fmt.Fprintf(&sig, "%s %d %d %+v\n", n.id, nd.Sessions, nd.Kept, nd.Announce)
 		}
 		for _, p := range peers {
 			if s := sig.String(); s != p.sent || time.Since(p.sentAt) >= resendEvery {
@@ -241,7 +241,8 @@ func (b *Bridge) fromPeer(p *peer, m *wire.Msg) {
 }
 
 // toNode takes what a peer sent for a consumer. For one of this bridge's own, the peer may assign it to its sessions,
-// end those, ask it for direct links, and send it the frames of the stage before it. A frame for a consumer of
+// continue those it keeps, have it keep them or end them, ask it for direct links, and send it the frames of the stage
+// before it. A frame for a consumer of
 // another peer is passed on when its session is this bridge's own: two bridges that do not peer with each other reach
 // one another through the session's home.
 func (b *Bridge) toNode(p *peer, m *wire.Msg) {
@@ -276,6 +277,12 @@ func (b *Bridge) toNode(p *peer, m *wire.Msg) {
 	case m.End != nil:
 		if b.edges.end(m.End.Session, p, n) {
 			n.conn.Send(&wire.Msg{End: m.End})
+		}
+	case m.Keep != nil:
+		if b.edges.keep(m.Keep.Session, p, n) {
+			n.conn.Send(&wire.Msg{Keep: m.Keep})
+		} else { // its home hears at once that there is nothing to keep here
+			p.conn.Send(&wire.Msg{From: n.id, Kept: &wire.Kept{Session: m.Keep.Session, Err: "not a stage of the session"}})
 		}
 	case m.Link != nil:
 		n.conn.Send(&wire.Msg{Link: m.Link})

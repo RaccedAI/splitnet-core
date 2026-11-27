@@ -10,6 +10,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"unsafe"
 )
@@ -93,6 +94,73 @@ func (s *Session) Release() {
 		C.ggml_free(s.ctx)
 	}
 	s.buf, s.ctx, s.released = nil, nil, true
+}
+
+// Mark is a host copy of a session's recurrent state at one position: the conv and delta-net state of each recurrent
+// layer and, on qwen4exp, the PLE conv's input history and the tokens its n-gram hash still needs. The KV cache needs
+// no copy: a session that runs on from an earlier position overwrites the rows past it, and a pass attends only up to
+// its own positions.
+type Mark struct {
+	s       *Session
+	pos     int
+	state   [][]byte // a copy of each tensor of states(), in that order
+	pleTail []int32
+}
+
+// Pos is the position the mark was taken at.
+func (m *Mark) Pos() int { return m.pos }
+
+// Bytes is the host memory the mark holds.
+func (m *Mark) Bytes() int64 {
+	n := int64(4 * len(m.pleTail))
+	for _, b := range m.state {
+		n += int64(len(b))
+	}
+	return n
+}
+
+// states are the tensors of the session's fixed-size state.
+func (s *Session) states() []tensor {
+	var out []tensor
+	for i := range s.conv {
+		if s.conv[i] != nil {
+			out = append(out, s.conv[i], s.ssm[i])
+		}
+	}
+	if s.pleConv != nil {
+		out = append(out, s.pleConv)
+	}
+	return out
+}
+
+// Mark copies the session's recurrent state at its position to the host.
+func (s *Session) Mark() *Mark {
+	m := &Mark{s: s, pos: s.pos, pleTail: slices.Clone(s.pleTail)}
+	for _, t := range s.states() {
+		b := make([]byte, C.ggml_nbytes(t))
+		C.ggml_backend_tensor_get(t, unsafe.Pointer(&b[0]), 0, C.size_t(len(b)))
+		m.state = append(m.state, b)
+	}
+	return m
+}
+
+// Rewind puts a mark of this session back: the session is at the mark's position again, with the state it had there,
+// and runs on from it. A mark past the session's position is refused, since its state is of tokens the session has
+// replaced since; the caller drops such marks itself when it rewinds to an earlier one.
+func (s *Session) Rewind(m *Mark) error {
+	switch {
+	case s.released:
+		return errors.New("ggml: the session is released")
+	case m.s != s:
+		return errors.New("ggml: the mark is another session's")
+	case m.pos > s.pos:
+		return fmt.Errorf("ggml: a mark at %d is past the session's position %d", m.pos, s.pos)
+	}
+	for i, t := range s.states() {
+		C.ggml_backend_tensor_set(t, unsafe.Pointer(&m.state[i][0]), 0, C.size_t(len(m.state[i])))
+	}
+	s.pos, s.pleTail = m.pos, slices.Clone(m.pleTail)
+	return nil
 }
 
 func (s *Session) freeKV() {

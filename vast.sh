@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rents a scenario of the compute estimate on vast.ai and runs a consumer of this checkout on every instance:
-#   ./vast.sh run <model id> [A|B]   A: 8 instances, B (default): 4; each has one 32 GB GPU and a DISK GB disk (default 100)
+#   ./vast.sh run <model id> [A|B|C]   A: 8 instances, B (default): 4, C: 2; each has one 32 GB GPU and a DISK GB disk (default 100)
 #   ./vast.sh cleanup                destroys EVERY instance on the vast.ai account, whoever started it, without asking
 # The model is one the bridge hosts or seeds (go run ./cmd/pull -bridge $BRIDGE -list shows the ids): instance i pulls chunk
 # i mod N + 1 of its N chunks through the bridge and hosts it, so 3 chunks go 1,2,3,1 on 4 instances, 1,2,3,1,2,3,1,2 on 8.
@@ -115,8 +115,8 @@ run() {
   MODEL=${1:-}
   local scen=${2:-B} n L list block nchunks q offers have i=0 offer gpu price chunk body id x info st host port
   local ids= insts= bad=0
-  [[ $MODEL =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || die "usage: ./vast.sh run <model id> [A|B]   (ids: go run ./cmd/pull -bridge $BRIDGE -list)"
-  case $scen in A) n=8 ;; B) n=4 ;; *) die "scenario is A (8 instances) or B (4), not $scen" ;; esac
+  [[ $MODEL =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || die "usage: ./vast.sh run <model id> [A|B|C]   (ids: go run ./cmd/pull -bridge $BRIDGE -list)"
+  case $scen in A) n=8 ;; B) n=4 ;; C) n=2 ;; *) die "scenario is A (8 instances), B (4) or C (2), not $scen" ;; esac
   local sk=${SSH_KEY:-}
   [ -n "$sk" ] || for sk in ~/.ssh/id_ed25519 ~/.ssh/id_rsa; do [ ! -f "$sk" ] || break; done
   [ -f "$sk.pub" ] || die "no ssh key pair: set SSH_KEY to a private key with its .pub next to it"
@@ -210,7 +210,7 @@ run() {
 
 cmd=${1:-}
 [ $# -eq 0 ] || shift
-case $cmd in run | cleanup) ;; *) die "usage: ./vast.sh run <model id> [A|B]   or   ./vast.sh cleanup" ;; esac
+case $cmd in run | cleanup) ;; *) die "usage: ./vast.sh run <model id> [A|B|C]   or   ./vast.sh cleanup" ;; esac
 command -v jq > /dev/null || die "needs jq (brew install jq)"
 KEY=${VAST_API_KEY:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/vastai/vast_api_key" 2> /dev/null || true)}
 [ -n "$KEY" ] || die "no vast.ai API key: set VAST_API_KEY, or save it once with: vastai set api-key <key>"

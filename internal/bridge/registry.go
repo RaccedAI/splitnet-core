@@ -26,6 +26,7 @@ type node struct {
 	joined   time.Time
 	lastSeen atomic.Int64 // unix nanoseconds of the last message from it
 	sessions atomic.Int32 // sessions it is a stage of, as far as this bridge knows
+	kept     atomic.Int32 // sessions whose state it keeps for a continue, which sessions does not count
 	dead     atomic.Bool
 	rtt      atomic.Int64 // the round trip of its connection to its own bridge, in nanoseconds; 0: not known
 
@@ -60,7 +61,7 @@ func (n *node) linked() map[string]time.Duration {
 
 func (n *node) status() wire.ConsumerStatus {
 	st := wire.ConsumerStatus{ID: n.id, Key: n.info.Key, Host: n.info.Host, Addr: n.info.Addr, Sessions: int(n.sessions.Load()),
-		MaxSessions: n.info.MaxSessions, Joined: n.joined, LastSeen: time.Unix(0, n.lastSeen.Load()), Seed: n.info.Seed,
+		MaxSessions: n.info.MaxSessions, Kept: int(n.kept.Load()), Joined: n.joined, LastSeen: time.Unix(0, n.lastSeen.Load()), Seed: n.info.Seed,
 		RTT: time.Duration(n.rtt.Load())}
 	if a := n.announced(); a != nil {
 		st.NAT = a.Kind
@@ -225,6 +226,7 @@ func (r *registry) sync(p *peer, nodes []wire.Node, now time.Time) {
 			nd.Announce = nil
 		}
 		n.sessions.Store(int32(nd.Sessions))
+		n.kept.Store(int32(nd.Kept))
 		n.rtt.Store(int64(max(nd.RTT, 0)))
 		n.touch(now)
 		if len(nd.Links) > maxLinks {

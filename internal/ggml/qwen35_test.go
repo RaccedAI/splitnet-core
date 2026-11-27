@@ -605,3 +605,73 @@ func TestReuse(t *testing.T) {
 		}
 	})
 }
+
+// TestMarkRewind takes a mark, runs on and rewinds to it. Running the same tokens again gives the logits of the first
+// run bit for bit, and other tokens give what a fresh session fed the same prompt in the same passes gives: the KV
+// rows past the mark, which the first run left, change nothing.
+func TestMarkRewind(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		c := load(t, path, -1, -1)
+		toks := refs[len(refs)-1].Tokens // the long prompt
+		const m, n, pass = 100, 160, 7   // all under 256 positions, so the sessions attend over as many rows
+		if len(toks) < 260 {
+			t.Fatalf("the long prompt has %d tokens", len(toks))
+		}
+		session := func() *Session {
+			s, err := c.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.Release)
+			return s
+		}
+		feed := func(s *Session, tb []int32) []float32 { // in passes of pass from the session's position
+			var out []float32
+			for i := 0; i < len(tb); i += pass {
+				part := tb[i:min(i+pass, len(tb))]
+				res, err := c.Forward([]Step{{S: s, Tokens: part, T: len(part), Head: true}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				out = res[0].Logits
+			}
+			return out
+		}
+		rewind := func(s *Session, mk *Mark) {
+			if err := s.Rewind(mk); err != nil {
+				t.Fatal(err)
+			}
+			if s.Pos() != mk.Pos() {
+				t.Fatalf("rewound to %d, at %d", mk.Pos(), s.Pos())
+			}
+		}
+		s := session()
+		feed(s, toks[:m])
+		mk := s.Mark()
+		if (c.nAttn < len(c.layers)) != (mk.Bytes() > 0) {
+			t.Fatalf("a mark of %d bytes, with %d of %d layers attention", mk.Bytes(), c.nAttn, len(c.layers))
+		}
+		a := feed(s, toks[m:n])
+		rewind(s, mk)
+		if b := feed(s, toks[m:n]); !slices.Equal(a, b) {
+			t.Error("the same tokens after a rewind gave other logits")
+		}
+		other := toks[200:260]
+		rewind(s, mk)
+		got := feed(s, other)
+		fresh := session()
+		feed(fresh, toks[:m])
+		if want := feed(fresh, other); !slices.Equal(got, want) {
+			t.Error("other tokens after a rewind gave other logits than a fresh session")
+		}
+		later := s.Mark()
+		rewind(s, mk)
+		if s.Rewind(later) == nil {
+			t.Error("a rewind to a mark past the session's position was taken")
+		}
+		if fresh.Rewind(mk) == nil {
+			t.Error("a rewind to another session's mark was taken")
+		}
+		t.Logf("a mark holds %d bytes", mk.Bytes())
+	})
+}

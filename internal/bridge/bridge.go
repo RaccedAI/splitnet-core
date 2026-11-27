@@ -287,6 +287,8 @@ func (b *Bridge) fromConsumer(n *node, m *wire.Msg) {
 		session = m.Token.Session
 	case m.Assigned != nil:
 		session = m.Assigned.Session
+	case m.Kept != nil:
+		session = m.Kept.Session
 	case m.Progress != nil:
 		session = m.Progress.Session
 	case m.Fail != nil:
@@ -311,10 +313,16 @@ func (b *Bridge) fromStage(n *node, m *wire.Msg) {
 		b.token(n, m.Token)
 	case m.Assigned != nil:
 		b.assigned(n, m.Assigned)
+	case m.Kept != nil:
+		b.keptBy(n, m.Kept)
 	case m.Progress != nil:
 		b.passed(n, m.Progress)
 	case m.Fail != nil:
-		if r := b.sessions.get(m.Fail.Session); r != nil && contains(r.path, n) {
+		switch r := b.sessions.get(m.Fail.Session); {
+		case r == nil || !contains(r.path, n):
+		case r.isKept(): // its state went from that stage
+			b.free(r.id)
+		default:
 			b.finish(r, wire.WhyFailed, fmt.Sprintf("consumer %s (layers %s): %s", n.id, n.info.Layers, m.Fail.Err))
 		}
 	}

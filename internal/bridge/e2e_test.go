@@ -39,10 +39,13 @@ const (
 // echoEngine is a consumer.Engine without a GPU: a row's value is its token (or its incoming first float) plus the
 // number of layers of the chunk, and the head's logits peak at the last row's value, so greedy decoding through the
 // whole pipeline yields token + 24 (the vocabulary's last id once that is past it), however the model is cut. Each
-// pass takes at least delay. A row has inf.Hidden floats, all the same.
+// pass takes at least delay. A row has inf.Hidden floats, all the same. With memory, each stage instead folds every row
+// it runs, one by one, into a running value that is the row it hands on: the tokens then depend on all a session was
+// fed, at every stage, however its passes are cut, and a session continued from the wrong state anywhere gives others.
 type echoEngine struct {
-	inf   wire.Info
-	delay time.Duration
+	inf    wire.Info
+	delay  time.Duration
+	memory bool
 
 	mu    sync.Mutex
 	steer wire.Steer // the steering it was last given: its routed experts are its report's only
@@ -69,8 +72,34 @@ func (e *echoEngine) Steer(s wire.Steer) error {
 }
 
 type echoSession struct {
-	mu  sync.Mutex
-	pos int
+	mu       sync.Mutex
+	pos, run int
+}
+
+type echoMark struct {
+	s        *echoSession
+	pos, run int
+}
+
+func (m echoMark) Pos() int     { return m.pos }
+func (m echoMark) Bytes() int64 { return 16 }
+
+func (e *echoEngine) Mark(s cons.Session) cons.Mark {
+	es := s.(*echoSession)
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	return echoMark{es, es.pos, es.run}
+}
+
+func (e *echoEngine) Rewind(s cons.Session, m cons.Mark) error {
+	es, em := s.(*echoSession), m.(echoMark)
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	if em.s != es || em.pos > es.pos {
+		return errors.New("echo: a mark of another session, or past this one's position")
+	}
+	es.pos, es.run = em.pos, em.run
+	return nil
 }
 
 func (s *echoSession) Pos() int            { s.mu.Lock(); defer s.mu.Unlock(); return s.pos }
@@ -94,6 +123,14 @@ func (e *echoEngine) Forward(batch []*cons.Request) error {
 		s := r.Session.(*echoSession)
 		s.mu.Lock()
 		s.pos += r.T
+		if e.memory {
+			folded := make([]float32, r.T)
+			for i := range r.T {
+				s.run = (s.run*7 + int(row(i)) + 1) % 61
+				folded[i] = float32(s.run)
+			}
+			row = func(i int) float32 { return folded[i] }
+		}
 		s.mu.Unlock()
 		if !e.inf.HasHead {
 			r.Hidden = make([]float32, r.T*e.inf.Hidden)
@@ -262,6 +299,7 @@ func plain(s *setup) { s.cfg.Engine = struct{ cons.Engine }{s.eng} }
 // dense has the consumer say the model has no routed experts.
 func dense(s *setup)                   { s.cfg.Info.Experts, s.cfg.Info.ExpertsUsed = 0, 0 }
 func maxSessions(n int) consumerOpt    { return func(s *setup) { s.cfg.MaxSessions = n } }
+func keeps(n int) consumerOpt          { return func(s *setup) { s.cfg.KeepSessions, s.eng.memory = n, true } }
 func slow(d time.Duration) consumerOpt { return func(s *setup) { s.eng.delay = d } }
 
 func echoInfo(name string, l0, l1 int) wire.Info {
@@ -402,6 +440,47 @@ func (s *session) ids() []int32 {
 }
 
 func (s *session) free() { s.c.Call(wire.BridgeFree, s.id, &wire.Empty{}) }
+
+// keep ends the session's run and keeps its state on its consumers.
+func (s *session) keep() (wire.KeepReply, error) {
+	var r wire.KeepReply
+	err := s.c.Call(wire.BridgeKeep, s.id, &r)
+	return r, err
+}
+
+// runAt runs the session id, greedily, for up to maxNew tokens: a new one when at is 0, else a continue from at of
+// the one kept under that id; with marks taken at marks.
+func runAt(c *rpc.Client, id uint64, at int, tokens []int32, marks []int, maxNew int) (*session, error) {
+	s := &session{c: c, id: id}
+	var r wire.RunReply
+	err := c.Call(wire.BridgeRun, wire.RunArgs{Session: id, Model: e2eModel, Tokens: tokens, At: at, Marks: marks,
+		Sampling: wire.Sampling{Seed: 1, MaxNew: maxNew}}, &r)
+	s.path = r.Path
+	return s, err
+}
+
+// runOut is runAt to the end of the run.
+func runOut(t *testing.T, c *rpc.Client, id uint64, at int, tokens []int32, marks []int, maxNew int) *session {
+	t.Helper()
+	s, err := runAt(c, id, at, tokens, marks, maxNew)
+	if err == nil {
+		err = s.read(maxNew + 1)
+	}
+	if err != nil {
+		t.Fatalf("session %d from %d: %v", id, at, err)
+	}
+	return s
+}
+
+// counts is what the bridge says of its consumers' sessions: live and kept, in layer order.
+func (n *network) counts() (live, kept []int) {
+	for _, g := range n.b.Composition().Models[0].Chunks {
+		for _, c := range g.Consumers {
+			live, kept = append(live, c.Sessions), append(kept, c.Kept)
+		}
+	}
+	return live, kept
+}
 
 // generate runs a session to its end and returns it.
 func generate(t *testing.T, c *rpc.Client, tokens []int32, maxNew int, stop ...int32) *session {
@@ -949,4 +1028,105 @@ func denseID(n *network) string {
 	}
 	n.t.Fatal("no consumer says the model is dense")
 	return ""
+}
+
+// A kept session continues on its path from a mark or from its end, and gives the tokens of a session fed the whole of
+// it: only the rest runs. While kept it holds its consumers' state without counting among their sessions. It goes when
+// its server frees it, when a consumer of its path evicts its state or leaves, and a continue that a stage of its path
+// has no room for frees it too. A sweep that looked before a continue does not free the session it took back.
+func TestKeep(t *testing.T) {
+	n := newNetwork(t)
+	first := n.startConsumer("a", 0, 8, keeps(1))
+	n.startConsumer("b", 8, 16, keeps(2), maxSessions(1))
+	n.startConsumer("c", 16, 24, keeps(2))
+	n.awaitComplete(true)
+	srv := n.server("s")
+	prompt := []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3}
+	fresh := func(id uint64, tokens []int32) []int32 {
+		s := runOut(t, srv, id, 0, tokens, nil, 3)
+		s.free()
+		return s.ids()
+	}
+
+	s := runOut(t, srv, 100, 0, prompt, []int{6}, 3)
+	rep, err := s.keep()
+	if err != nil || rep.End != 12 || !slices.Equal(rep.Marks, []int{6}) {
+		t.Fatalf("kept after the first run: %+v, %v", rep, err)
+	}
+	if live, kept := n.counts(); !slices.Equal(live, []int{0, 0, 0}) || !slices.Equal(kept, []int{1, 1, 1}) {
+		t.Fatalf("while kept: sessions %v, kept %v", live, kept)
+	}
+	if _, err := runAt(srv, 100, 11, []int32{1}, nil, 1); err == nil {
+		t.Fatal("a continue from neither a mark nor the end was taken")
+	}
+
+	rest := []int32{7, 7, 2}
+	held := append(slices.Clone(prompt), s.ids()[:2]...)
+	cont := runOut(t, srv, 100, 12, rest, nil, 3)
+	if rep, err := cont.keep(); err != nil || rep.End != 17 || !slices.Equal(rep.Marks, []int{6}) {
+		t.Fatalf("kept after the continue: %+v, %v", rep, err)
+	}
+	if want := fresh(101, append(held, rest...)); !slices.Equal(cont.ids(), want) {
+		t.Errorf("continued from the end: %v, a fresh session: %v", cont.ids(), want)
+	}
+	if hops := cont.got[0].Hops; hops[0].Pos != 12 || hops[0].T != 2 || len(hops) != 6 {
+		t.Errorf("the continue's prompt ran %+v, want only the rest, from 12 in passes of 2", hops)
+	}
+
+	r := n.b.sessions.get(100)
+	r.mu.Lock()
+	r.polled = time.Now().Add(-time.Hour) // as if its server forgot it
+	r.mu.Unlock()
+	looked := time.Now() // a sweep looks, finds it idle, and a continue takes it back before the sweep frees it
+	other := []int32{8, 8, 8, 8, 8}
+	cont2 := runOut(t, srv, 100, 6, other, nil, 3)
+	if n.b.freeIdle(r, looked); n.b.sessions.get(100) != r {
+		t.Fatal("a sweep freed a session a continue had taken back")
+	}
+	if _, err := cont2.keep(); err != nil {
+		t.Fatal(err)
+	}
+	if want := fresh(102, append(slices.Clone(prompt[:6]), other...)); !slices.Equal(cont2.ids(), want) {
+		t.Errorf("continued from the mark: %v, a fresh session: %v", cont2.ids(), want)
+	}
+	cont2.free()
+	await(t, "the freed session's consumers", func() bool {
+		live, kept := n.counts()
+		return slices.Equal(live, []int{0, 0, 0}) && slices.Equal(kept, []int{0, 0, 0})
+	})
+	if _, err := runAt(srv, 100, 6, other, nil, 1); err == nil {
+		t.Fatal("a continue of a freed session was taken")
+	}
+
+	// The first consumer keeps one session: keeping a second evicts the first's state, which frees that session.
+	s1 := runOut(t, srv, 200, 0, prompt, nil, 2)
+	if _, err := s1.keep(); err != nil {
+		t.Fatal(err)
+	}
+	s2 := runOut(t, srv, 201, 0, prompt, nil, 2)
+	if _, err := s2.keep(); err != nil {
+		t.Fatal(err)
+	}
+	await(t, "the evicted session to go", func() bool { return n.b.sessions.get(200) == nil })
+
+	// The second consumer has room for one session: a continue while it runs another is refused, and frees the kept one.
+	busy, err := start(srv, []int32{1}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runAt(srv, 201, 11, []int32{9}, nil, 1); err == nil || !strings.Contains(err.Error(), wire.ErrBusy) {
+		t.Fatalf("a continue through a stage at its session limit: %v", err)
+	}
+	if n.b.sessions.get(201) != nil {
+		t.Fatal("the session whose continue failed is still kept")
+	}
+	busy.free()
+
+	// A kept session goes with a consumer of its path.
+	s3 := runOut(t, srv, 300, 0, prompt, nil, 2)
+	if _, err := s3.keep(); err != nil {
+		t.Fatal(err)
+	}
+	first.stop()
+	await(t, "the session kept by a consumer that left to go", func() bool { return n.b.sessions.get(300) == nil })
 }

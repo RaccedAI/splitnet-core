@@ -31,6 +31,9 @@ func main() {
 	bridge := flag.String("bridge", "localhost:7100", "bridge address")
 	keyFile := flag.String("key", auth.KeyFile, "this host's key, created if missing; bridge keys are pinned in known_bridges next to it")
 	maxSessions := flag.Int("max-sessions", 8, "most sessions it is a stage of at once; one more is refused")
+	keepSessions := flag.Int("keep-sessions", 8, "finished sessions whose state it keeps, so that the next turn of their chat "+
+		"continues them instead of running the whole conversation again (0: none); they hold GPU memory until a live "+
+		"session needs it")
 	maxKV := int64(4 << 30)
 	flag.Func("max-kv-bytes", "GPU memory all sessions together may hold, e.g. 4GiB or 512MiB (default 4GiB)",
 		func(s string) (err error) { maxKV, err = parseSize(s); return err })
@@ -71,8 +74,8 @@ func main() {
 		log.Fatal("-gpu-weights and -expert-stats apply to consumers that load their weights")
 	case !(*bias >= 0 && *bias <= 100), (*bias != 0 || o.SlotProfile != "") && o.WeightsMem == 0: // not NaN either
 		log.Fatal("-expert-bias takes 0 to 100; it and -slot-profile apply with -gpu-weights")
-	case *batch < 1 || *batch > maxBatch, *maxSessions < 1, o.MaxPos < 1:
-		log.Fatalf("-batch takes 1..%d; -max-sessions and -max-pos must be positive", maxBatch)
+	case *batch < 1 || *batch > maxBatch, *maxSessions < 1, o.MaxPos < 1, *keepSessions < 0:
+		log.Fatalf("-batch takes 1..%d; -max-sessions and -max-pos must be positive, -keep-sessions not negative", maxBatch)
 	case *seedOnly && !*serveFiles:
 		log.Fatal("-seed-only serves the chunk's files, so it takes no -serve-files=false")
 	}
@@ -97,7 +100,7 @@ func main() {
 	}
 	host, _ := os.Hostname()
 	l.info.Host = auth.SanitizeName(host)
-	cfg := consumer.Config{Engine: l.eng, Info: l.info, Files: l.files, MaxSessions: *maxSessions, SessionIdle: sessionIdle,
+	cfg := consumer.Config{Engine: l.eng, Info: l.info, Files: l.files, MaxSessions: *maxSessions, KeepSessions: *keepSessions, SessionIdle: sessionIdle,
 		MaxPos: l.maxPos, MaxKVBytes: maxKV, MaxBatch: *batch, PassTimeout: passTimeout,
 		OnHang: func(d time.Duration) {
 			log.Fatalf("an engine pass has run for %v: the device hangs; exiting, to be restarted", d)

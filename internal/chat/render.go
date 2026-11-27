@@ -66,19 +66,22 @@ func (t Template) Render(msgs []Message, o Options) (Prompt, error) {
 			return nil, fmt.Errorf("chat: unexpected message role %q", m.Role)
 		}
 	}
-	p.generation(o.Thinking)
-	return p, nil
+	return append(p, Generation(o.Thinking)...), nil
 }
 
-// generation renders the generation prompt: the assistant turn opens with a think block, or with an empty one when
-// thinking is off.
-func (p *Prompt) generation(thinking bool) {
+// Generation is the generation prompt that ends every prompt Render renders: the assistant turn opens with a think
+// block, or with an empty one when thinking is off. It starts with a control token, so a prompt's ids end in its own:
+// where they start is where the conversation before the new turn ends, which the next request, with this turn in its
+// history, shares.
+func Generation(thinking bool) Prompt {
+	var p Prompt
 	p.lit("<|im_start|>assistant\n")
 	if thinking {
 		p.lit("<think>\n")
 	} else {
 		p.lit("<think>\n\n</think>\n\n")
 	}
+	return p
 }
 
 // effortSentence is the template's reasoning_instructions.

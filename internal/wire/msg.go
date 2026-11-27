@@ -21,6 +21,8 @@ type Msg struct {
 	Assign   *Assign
 	Assigned *Assigned
 	End      *End
+	Keep     *Keep
+	Kept     *Kept
 	Relay    *Relay
 	Token    *Token
 	Progress *Progress
@@ -65,10 +67,12 @@ type Announce struct {
 }
 
 // Node is one consumer as its bridge tells a peer bridge about it. RTT is the round trip of its connection to that
-// bridge, and Links what it last said of its direct links (Links.RTT); 0 and none while they are not known.
+// bridge, and Links what it last said of its direct links (Links.RTT); 0 and none while they are not known. Kept counts
+// the sessions it keeps (Keep), which Sessions does not.
 type Node struct {
 	Info     Info // ID is the node id
 	Sessions int
+	Kept     int
 	Joined   time.Time
 	Announce *Announce
 	RTT      time.Duration
@@ -86,6 +90,12 @@ type Registry struct {
 // sending each token, and "next" after a pass that is not the prompt's last, to its Succ, the first stage. Index is
 // the stage's place on the path, and Enc how it encodes the hidden states it sends (EncRaw, EncDeflate, EncFP4): what
 // Succ reads, by its Info. The consumer answers with Assigned.
+//
+// Marks are positions at which every stage takes a mark, a host copy of the session's state there: the first stage
+// ends a pass at each, and every stage marks after the pass that ends on one. At > 0 continues a session the stage
+// keeps (Keep): it goes back to its mark at At, or stays where it is when that is At, before it answers. Run counts the
+// session's runs, 0 for its first and one more for each continue: every frame carries it, and a stage drops the frames
+// of another run.
 type Assign struct {
 	Session     uint64
 	Home        string // the bridge that runs the session, as the forwarding bridge fills it in
@@ -95,7 +105,13 @@ type Assign struct {
 	Pass        int
 	Enc         uint8
 	Sampling    *Sampling
+	At          int
+	Marks       []int
+	Run         uint16
 }
+
+// MaxMarks is the most marks a run asks for, and the most a stage holds for a session.
+const MaxMarks = 2
 
 // Assigned answers an Assign, from the stage in From: Err "" says the stage is ready, Busy that it is at its session
 // limit.
@@ -109,6 +125,21 @@ type Assigned struct {
 type End struct {
 	Session uint64
 	Why     string
+}
+
+// Keep ends a session's run on a stage without freeing its state, so that a later Assign with At can continue it. The
+// stage answers with Kept.
+type Keep struct {
+	Session uint64
+}
+
+// Kept answers a Keep, from the stage in From: the position its state is at, and the positions of the marks it holds
+// (ascending, none past Pos). Err says why the stage keeps nothing; its state is gone then.
+type Kept struct {
+	Session uint64
+	Pos     int
+	Marks   []int
+	Err     string
 }
 
 // Relay carries a frame for the stage To through the bridges, when the two stages have no direct link or the frame is

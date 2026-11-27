@@ -49,7 +49,7 @@ export default function NetworkScreen({ graph, error, serverHost, peers, steps, 
                     <td title={c.id}>{c.id.split(':').pop()}</td>
                     <td>{rangeLabel(c.layers)}</td>
                     <td>{[c.host, c.addr].filter(Boolean).join(' · ') || '–'}</td>
-                    <td>{c.seed ? 'seeds files' : `${c.sessions}/${c.max_sessions}`}</td>
+                    <td>{c.seed ? 'seeds files' : `${c.sessions}/${c.max_sessions}${c.kept ? ` · ${c.kept} kept` : ''}`}</td>
                     <td>{ms(c.rtt_ns)}</td>
                     <td>{c.seed ? '–' : c.nat || 'relay only'}</td>
                     <td>{ago(c.last_seen)}</td>

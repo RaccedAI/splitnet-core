@@ -35,6 +35,8 @@ func main() {
 	flag.IntVar(&cfg.DefaultMaxTokens, "max-tokens", 1024, "max_tokens when a request has none")
 	flag.IntVar(&cfg.MaxConcurrent, "max-concurrent", 8, "generations at once; more are answered 429")
 	flag.BoolVar(&cfg.Thinking, "thinking", false, "think before answering when a request does not say (enable_thinking)")
+	flag.IntVar(&cfg.Keep, "keep", 8, "finished sessions the bridge keeps for this server, so that a request repeating one's "+
+		"conversation continues it instead of running the whole prompt (0: none)")
 	flag.Parse()
 	if cfg.ModelDir == "" {
 		log.Fatal("-model is required")

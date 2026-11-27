@@ -31,6 +31,12 @@ type Request struct {
 	Err            error
 }
 
+// Mark is a host copy of a session's state at one position (Engine.Mark).
+type Mark interface {
+	Pos() int
+	Bytes() int64
+}
+
 // Engine runs a chunk's layers. The consumer calls it from one goroutine at a time.
 type Engine interface {
 	// NewSession allocates the state of a new sequence at position 0.
@@ -41,6 +47,11 @@ type Engine interface {
 	Forward(batch []*Request) error
 	// KVBytesPerPos is the device memory one more position costs a session.
 	KVBytesPerPos() int64
+	// Mark copies a session's state at its position to host memory: what Rewind needs to bring it back there.
+	Mark(Session) Mark
+	// Rewind puts a mark of the session back: the session is at the mark's position again, with the state it had
+	// there, and runs on from it. It refuses a mark past the session's position.
+	Rewind(Session, Mark) error
 }
 
 // Router is what an Engine whose chunk has routed experts offers besides: a report of them, and a way to steer their

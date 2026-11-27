@@ -26,8 +26,8 @@ export default function Stats({ steps }) {
   return (
     <section className="panel">
       <p className="muted">
-        prompt {steps[0].tokens_in} tok · {steps.length} steps · {fmtB(sum(agg, c => c.outB))} moved between stages
-        · {fmtMs(sum(steps, s => s.step_ns) / steps.length)} ms/step
+        prompt {steps[0].tokens_in + (steps[0].cached ?? 0)} tok{steps[0].cached ? ` · ${steps[0].cached} reused` : ''} · {steps.length} steps
+        · {fmtB(sum(agg, c => c.outB))} moved between stages · {fmtMs(sum(steps, s => s.step_ns) / steps.length)} ms/step
       </p>
       <div className="cards">
         {agg.map((c, i) => (

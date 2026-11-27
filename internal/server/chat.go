@@ -50,6 +50,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, e)
 		return
 	}
+	if gen, err := chat.Generation(p.thinking).Tokens(s.tk); err == nil {
+		p.mark = len(ids) - len(gen)
+	}
 	t0 := time.Now()
 	var g *gen
 	if req.Stream {
@@ -106,7 +109,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, ids []int32,
 		}
 	}
 	g, err := s.generate(ctx, ids, p, out)
-	defer g.free() // after the last chunk, before the slot is released
+	defer g.close() // after the last chunk, before the slot is released
 	if err != nil {
 		sw.fail(err)
 		return g, err
@@ -130,7 +133,7 @@ func (s *Server) answerChat(w http.ResponseWriter, r *http.Request, ids []int32,
 			}
 		},
 	})
-	defer g.free() // after the response, before the slot is released
+	defer g.close() // after the response, before the slot is released
 	if err != nil {
 		fail(w, err)
 		return g, err
@@ -145,12 +148,16 @@ func (s *Server) answerChat(w http.ResponseWriter, r *http.Request, ids []int32,
 	return g, nil
 }
 
-// logGen logs one generation request. The error is quoted: bridge errors carry consumers' text.
+// logGen logs one generation request, with the prompt's positions a continued session reused and from where. The
+// error is quoted: bridge errors carry consumers' text.
 func logGen(kind string, g *gen, t0 time.Time, err error) {
-	d, failed := time.Since(t0), ""
+	d, cached, failed := time.Since(t0), "", ""
+	if g.at > 0 {
+		cached = fmt.Sprintf(" cached=%d from=%s", g.at, map[bool]string{true: "end", false: "mark"}[g.fromEnd])
+	}
 	if err != nil {
 		failed = fmt.Sprintf(" err=%q", err.Error())
 	}
-	log.Printf("%s: prompt=%d generated=%d sessions=%d finish=%s in %s (%.2f tok/s)%s", kind, len(g.prompt), g.used, g.attempt,
+	log.Printf("%s: prompt=%d%s generated=%d sessions=%d finish=%s in %s (%.2f tok/s)%s", kind, len(g.prompt), cached, g.used, g.attempt,
 		g.finish, d.Round(time.Millisecond), float64(g.used)/d.Seconds(), failed)
 }

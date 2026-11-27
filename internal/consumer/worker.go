@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"time"
 )
@@ -13,7 +14,7 @@ var errTooLarge = errors.New("session too large for this consumer's memory budge
 
 // pass is one forward a stage asks the worker for: T tokens of a session at pos, as ids on the chunk with the
 // embedding and as T*Hidden floats elsewhere. head asks the chunk with the output layer for the last row's candidates
-// (topK > 0) or logits; pos 0 starts the session afresh.
+// (topK > 0) or logits; pos 0 starts the session afresh. mark takes a mark of the session after the pass.
 type pass struct {
 	session  uint64
 	pos, T   int
@@ -22,14 +23,15 @@ type pass struct {
 	head     bool
 	topK     int
 	maxToken int32
+	mark     bool
 }
 
 // job is one call queued for the worker: a pass, (free) the release of pass.session, or (call) something else to do
-// on the worker's goroutine between two passes, the only place the engine may be used.
+// on the worker's goroutine between two passes, the only place the engine and the session table may be used.
 type job struct {
 	pass pass
 	free bool
-	call func()
+	call func(*table)
 	done chan result // buffered: the worker never waits for the caller
 }
 
@@ -70,9 +72,10 @@ type worker struct {
 }
 
 // work runs the queued jobs in order until quit closes, then releases every session. Once the engine fails it calls
-// failed, so that the connection ends, fails every job still coming, and returns the engine's error.
-func (c *Consumer) work(quit <-chan struct{}, failed func(error)) error {
-	w := &worker{c: c, tab: newTable(c.cfg.MaxSessions, c.cfg.SessionIdle, c.now)}
+// failed, so that the connection ends, fails every job still coming, and returns the engine's error. evicted hears of
+// every kept session whose state it dropped to make room or for idling.
+func (c *Consumer) work(quit <-chan struct{}, failed func(error), evicted func(uint64)) error {
+	w := &worker{c: c, tab: newTable(c.cfg.MaxSessions, c.cfg.KeepSessions, c.cfg.SessionIdle, c.now, evicted)}
 	defer w.tab.clear()
 	var next *job
 	for {
@@ -125,7 +128,7 @@ func (w *worker) run(batch []*job) {
 	w.tab.sweep()
 	switch j := batch[0]; {
 	case j.call != nil:
-		j.call()
+		j.call(w.tab)
 		j.done <- result{}
 		return
 	case j.free:
@@ -167,13 +170,19 @@ func (w *worker) run(batch []*job) {
 		return
 	}
 	for i, j := range jobs {
+		if e := w.tab.get(j.pass.session); j.pass.mark && reqs[i].Err == nil && e != nil {
+			m := eng.Mark(e.s)
+			e.mark(m)
+			w.c.markOnce.Do(func() { log.Printf("a mark of this chunk's state holds %d bytes", m.Bytes()) })
+		}
 		j.done <- result{req: reqs[i], start: start, batch: len(reqs)}
 	}
 }
 
 // prepare finds the session of a pass, or starts it afresh at pos 0, and checks its position and the memory budget;
-// adding is the KV the requests already taken for this pass will add. run has swept the idle sessions already, so the
-// budget refuses a pass only when no idle session is left to evict, and a new session it refuses evicts nothing.
+// adding is the KV the requests already taken for this pass will add. run has swept the idle sessions already. The
+// kept sessions' memory goes first, least recently used first, and only when that makes the pass fit: the budget
+// refuses a pass, evicting nothing, when not even all of it would.
 func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
 	tab, eng := w.tab, w.c.cfg.Engine
 	e := tab.get(p.session)
@@ -183,6 +192,8 @@ func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
 		e = nil
 	case e == nil:
 		return nil, fmt.Errorf("unknown session %x at pos %d", p.session, p.pos)
+	case e.kept:
+		return nil, fmt.Errorf("session %x is kept, not running", p.session)
 	case e.s.Pos() != p.pos:
 		return nil, fmt.Errorf("session %x: expected pos %d, got %d", p.session, e.s.Pos(), p.pos)
 	}
@@ -195,8 +206,15 @@ func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
 		more = e.s.BytesAt(p.pos+p.T) - e.s.Bytes()
 	}
 	if budget := w.c.cfg.MaxKVBytes; budget > 0 && used+more > budget {
-		return nil, fmt.Errorf("%w: session %x at pos %d needs %d more bytes with %d of %d in use",
-			errTooLarge, p.session, p.pos, more, used, budget)
+		if used-tab.keptBytes()+more > budget {
+			return nil, fmt.Errorf("%w: session %x at pos %d needs %d more bytes with %d of %d in use",
+				errTooLarge, p.session, p.pos, more, used, budget)
+		}
+		for used+more > budget {
+			id := tab.lru(true)
+			used -= tab.get(id).s.Bytes()
+			tab.evict(id)
+		}
 	}
 	if e == nil {
 		tab.makeRoom()

@@ -245,3 +245,62 @@ func TestPings(t *testing.T) {
 		}
 	}
 }
+
+// A session through a peer's consumer is kept and continued like one of the home's own: the peer passes Keep on and
+// counts the state its consumer keeps. A consumer that keeps no sessions, behind the peer, makes its sessions
+// unkeepable.
+func TestFederationKeep(t *testing.T) {
+	a := newNetwork(t)
+	b := a.bridge("bridge2")
+	b.dials(a)
+	a.startConsumer("c1", 0, 8, keeps(2))
+	b.startConsumer("c2", 8, 16, keeps(2))
+	a.startConsumer("c3", 16, 24, keeps(2))
+	srv := a.server("server")
+	a.awaitComplete(true)
+	prompt := []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3}
+	s := runOut(t, srv, 100, 0, prompt, []int{6}, 3)
+	if !strings.HasPrefix(s.path[1], b.b.fp+":") {
+		t.Fatalf("the path %v does not go through the peer", s.path)
+	}
+	if rep, err := s.keep(); err != nil || rep.End != 12 || !slices.Equal(rep.Marks, []int{6}) {
+		t.Fatalf("kept: %+v, %v", rep, err)
+	}
+	await(t, "the peer to count the kept session", func() bool {
+		_, kept := a.counts()
+		return slices.Equal(kept, []int{1, 1, 1})
+	})
+	if live, kept := b.counts(); live[1] != 0 || kept[1] != 1 {
+		t.Errorf("the peer's own view of its consumer: sessions %v, kept %v", live, kept)
+	}
+	other := []int32{8, 8, 8, 8, 8}
+	cont := runOut(t, srv, 100, 6, other, nil, 3)
+	f := runOut(t, srv, 101, 0, append(slices.Clone(prompt[:6]), other...), nil, 3)
+	f.free()
+	if !slices.Equal(cont.ids(), f.ids()) {
+		t.Errorf("continued through the peer: %v, a fresh session: %v", cont.ids(), f.ids())
+	}
+	cont.free()
+	await(t, "the peer's consumer to be free", func() bool {
+		live, kept := b.counts()
+		return live[1] == 0 && kept[1] == 0
+	})
+
+	c := a.bridge("bridge3") // a peer whose consumer keeps no sessions
+	c.dials(a)
+	c.startConsumer("c4", 8, 16)
+	a.startConsumer("c5", 16, 24) // a second path: which one a session takes is the bridge's pick
+	await(t, "the third bridge's consumer", func() bool { return len(a.b.Composition().Models[0].Chunks[1].Consumers) == 2 })
+	for id := uint64(200); id < 220; id++ {
+		s := runOut(t, srv, id, 0, prompt, nil, 1)
+		_, err := s.keep()
+		if strings.HasPrefix(s.path[1], c.b.fp+":") {
+			if err == nil || !strings.Contains(err.Error(), "keeps no sessions") {
+				t.Fatalf("a session through a consumer that keeps none: %v", err)
+			}
+			return
+		}
+		s.free()
+	}
+	t.Fatal("no session went through the third bridge's consumer")
+}

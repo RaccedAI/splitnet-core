@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,34 +14,47 @@ import (
 
 const (
 	assignTimeout = 10 * time.Second // for every stage to take a session
+	keepTimeout   = assignTimeout    // for every stage to say what it keeps: each may first finish a pass of the prompt
 )
 
 // run is one session this bridge is home to: the server connection it belongs to, the nodes it is pinned to, and the
 // tokens its head has reported so far. The stages run it among themselves; the bridge set it up, collects its tokens
-// for the server's long poll, and ends it.
+// for the server's long poll, and ends it. A kept session's run is over while its stages keep its state, so that its
+// server can continue it (keep, resume): it holds its path without counting among its nodes' sessions.
 type run struct {
-	id      uint64
-	owner   uint64 // the server connection that started it
-	model   string
-	path    []*node
-	step0   int
-	vocab   int32       // ids at or above it cannot be sampled
-	answers chan answer // the stages' answers to their Assign
+	id    uint64
+	owner uint64 // the server connection that started it
+	model string
+	path  []*node
 
 	mu       sync.Mutex
+	step0    int
+	vocab    int32             // ids at or above it cannot be sampled
+	answers  chan answer       // the stages' answers to the Assign of the run under way
 	tokens   []wire.TokenEvent // those its server has not acknowledged yet: the first is token number base
 	base     int
 	done     bool
 	why, err string
 	wake     chan struct{} // closed, and replaced, whenever tokens or done change
 	progress time.Time     // when the head last reported a token or a pass
-	polled   time.Time     // when its server last asked for it
+	polled   time.Time     // when its server last asked for it, or kept it
 	down     bool          // its stages were told to end it
+	pinned   bool          // its nodes count it among their sessions
+	gen      uint16        // runs of the session so far, less one: the Assign.Run of the last
+	keeps    chan kept     // the stages' answers to Keep, while keep waits for them
+	kept     bool          // its stages keep its state, and it can be continued from marks or end
+	marks    []int
+	end      int
 }
 
 type answer struct {
 	from *node
 	a    wire.Assigned
+}
+
+type kept struct {
+	from *node
+	k    wire.Kept
 }
 
 // sessions is the table of the sessions this bridge is home to.
@@ -75,15 +89,42 @@ func validateRun(a *wire.RunArgs) error {
 		return fmt.Errorf("bad budget (max new %d, step %d, max token %d)", a.MaxNew, a.Step0, a.MaxToken)
 	case math.IsNaN(float64(a.Temp)) || math.IsNaN(float64(a.TopP)) || a.TopP > 1 || a.TopK < 0 || a.TopK > 1<<20:
 		return fmt.Errorf("bad sampling parameters (temp %v, top_p %v, top_k %d)", a.Temp, a.TopP, a.TopK)
+	case a.At < 0 || !marksFit(a.At, a.Marks, a.At+len(a.Tokens)):
+		return fmt.Errorf("a session at %d with marks %v and %d tokens", a.At, a.Marks, len(a.Tokens))
 	}
 	return nil
 }
 
+// marksFit reports whether marks are positions where a run from at to end can take marks: at most wire.MaxMarks of
+// them, ascending, past at and not past end.
+func marksFit(at int, marks []int, end int) bool {
+	prev := at
+	for _, m := range marks {
+		if m <= prev || m > end {
+			return false
+		}
+		prev = m
+	}
+	return len(marks) <= wire.MaxMarks
+}
+
+// vocabFor is the ids a session on path may sample: below maxToken when that is below the model's vocabulary.
+func vocabFor(path []*node, maxToken int32) int32 {
+	v := int32(path[0].info.Vocab)
+	if maxToken > 0 && maxToken < v {
+		return maxToken
+	}
+	return v
+}
+
 // start is Bridge.Run: it pins a new session to a path, has every stage take it and feeds the tokens to the first. A
-// stage at its session limit only costs a try: the session is routed again around it.
+// stage at its session limit only costs a try: the session is routed again around it. A continue (At > 0) is resume's.
 func (b *Bridge) start(ctx context.Context, owner uint64, a wire.RunArgs) (wire.RunReply, error) {
 	if err := validateRun(&a); err != nil {
 		return wire.RunReply{}, err
+	}
+	if a.At > 0 {
+		return b.resume(ctx, owner, a)
 	}
 	skip := map[*node]bool{}
 	for {
@@ -92,11 +133,8 @@ func (b *Bridge) start(ctx context.Context, owner uint64, a wire.RunArgs) (wire.
 			return wire.RunReply{}, err
 		}
 		now := b.now()
-		r := &run{id: a.Session, owner: owner, model: model, path: path, step0: a.Step0, vocab: int32(path[0].info.Vocab),
-			answers: make(chan answer, len(path)), wake: make(chan struct{}), progress: now, polled: now}
-		if a.MaxToken > 0 && a.MaxToken < r.vocab {
-			r.vocab = a.MaxToken
-		}
+		r := &run{id: a.Session, owner: owner, model: model, path: path, step0: a.Step0, vocab: vocabFor(path, a.MaxToken),
+			answers: make(chan answer, len(path)), wake: make(chan struct{}), progress: now, polled: now, pinned: true}
 		b.sessions.mu.Lock()
 		if b.sessions.m[r.id] != nil {
 			b.sessions.mu.Unlock()
@@ -116,6 +154,60 @@ func (b *Bridge) start(ctx context.Context, owner uint64, a wire.RunArgs) (wire.
 		}
 		skip[busy] = true // routed again, around the stage that had no room
 	}
+}
+
+// resume is Bridge.Run for a continue: the kept session runs again on its path, from At, one of its marks or its end,
+// with the tokens from there. It is never routed anew, since its tokens are only the rest: whatever fails frees the
+// session, and its server starts a new one.
+func (b *Bridge) resume(ctx context.Context, owner uint64, a wire.RunArgs) (wire.RunReply, error) {
+	r, err := b.claim(owner, &a)
+	if err != nil {
+		return wire.RunReply{}, err
+	}
+	if _, err := b.assign(ctx, r, &a); err != nil {
+		b.free(r.id)
+		return wire.RunReply{}, err
+	}
+	b.events.add(wire.Event{Kind: wire.EvSessionStarted, Session: fmt.Sprintf("%x", r.id), Model: r.model,
+		Msg: fmt.Sprintf("%s (continued at %d)", pathIDs(r.path), a.At)})
+	return wire.RunReply{Model: r.model, Path: strings.Fields(pathIDs(r.path))}, nil
+}
+
+// claim takes a kept session of the owner back for a continue at a.At, a mark or its end, when every node of its path
+// is still there: it counts among their sessions again, and its next run starts as a new one would. Under the
+// sessions' lock, so that a sweep cannot free it in between.
+func (b *Bridge) claim(owner uint64, a *wire.RunArgs) (*run, error) {
+	b.sessions.mu.Lock()
+	defer b.sessions.mu.Unlock()
+	r := b.sessions.m[a.Session]
+	if r == nil || r.owner != owner {
+		return nil, fmt.Errorf("unknown session %x", a.Session)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case !r.kept || r.down:
+		return nil, fmt.Errorf("session %x is not kept", a.Session)
+	case a.At != r.end && !slices.Contains(r.marks, a.At):
+		return nil, fmt.Errorf("session %x cannot be continued at %d: it can at its marks %v and its end %d", a.Session, a.At, r.marks, r.end)
+	}
+	for _, n := range r.path {
+		if n.dead.Load() {
+			return nil, lostErr(n, "it left")
+		}
+	}
+	for _, n := range r.path {
+		n.pin(1)
+		if n.local() {
+			n.kept.Add(-1)
+		}
+	}
+	now := b.now()
+	r.kept, r.pinned, r.gen = false, true, r.gen+1
+	r.step0, r.vocab, r.answers = a.Step0, vocabFor(r.path, a.MaxToken), make(chan answer, len(r.path))
+	r.tokens, r.base, r.done, r.why, r.err, r.wake = nil, 0, false, "", "", make(chan struct{})
+	r.progress, r.polled = now, now
+	return r, nil
 }
 
 // passFor is how many tokens a pass of a model with that many floats per token may carry: the bridge's setting, or as
@@ -141,10 +233,13 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 		ids[i] = n.id
 	}
 	b.edges.ring(r.id, ids)
+	r.mu.Lock()
+	answers, gen := r.answers, r.gen
+	r.mu.Unlock()
 	n := len(r.path)
 	for i, st := range r.path {
 		as := &wire.Assign{Session: r.id, Index: i, Pred: ids[(i+n-1)%n], Succ: ids[(i+1)%n], First: i == 0, Head: i == n-1, Pass: b.passFor(st.info.Hidden),
-			Enc: b.encFor(r.path[(i+1)%n])}
+			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Run: gen}
 		if as.Head {
 			s := a.Sampling
 			as.Sampling = &s
@@ -158,7 +253,7 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 	defer timeout.Stop()
 	for range r.path {
 		select {
-		case ans := <-r.answers:
+		case ans := <-answers:
 			switch {
 			case ans.a.Busy:
 				return ans.from, fmt.Errorf("%s: consumer %s (layers %s) is at its session limit", wire.ErrBusy, ans.from.id, ans.from.info.Layers)
@@ -171,7 +266,7 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 			return nil, ctx.Err()
 		}
 	}
-	f := wire.Frame{Kind: wire.KindTokens, Session: r.id, T: len(a.Tokens), Payload: wire.Tokens(a.Tokens)}
+	f := wire.Frame{Kind: wire.KindTokens, Session: r.id, Run: gen, Pos: a.At, T: len(a.Tokens), Payload: wire.Tokens(a.Tokens)}
 	if !r.path[0].send(&wire.Msg{Relay: &wire.Relay{Session: r.id, Frame: f.Append(nil)}}) {
 		return nil, lostErr(r.path[0], "it could not be reached")
 	}
@@ -192,9 +287,123 @@ func (b *Bridge) unpin(path []*node) {
 // assigned takes a stage's answer to its Assign.
 func (b *Bridge) assigned(from *node, a *wire.Assigned) {
 	if r := b.sessions.get(a.Session); r != nil && contains(r.path, from) {
+		r.mu.Lock()
+		answers := r.answers
+		r.mu.Unlock()
 		select {
-		case r.answers <- answer{from, *a}:
+		case answers <- answer{from, *a}:
 		default: // more answers than stages: one of them repeats itself
+		}
+	}
+}
+
+// keep is Bridge.Keep: the session's run ends, and its stages keep its state, so that the owner can continue it from
+// what the reply names (start with At). One that cannot be kept is freed, and the error says why: a node of its path
+// keeps no sessions, or is reached through a bridge that does not forward Keep (wire.Info.Keep); it was lost or
+// failed; a stage keeps nothing; or nothing it keeps is something every stage can continue from.
+func (b *Bridge) keep(ctx context.Context, owner, id uint64) (wire.KeepReply, error) {
+	r := b.sessions.get(id)
+	if r == nil || r.owner != owner {
+		return wire.KeepReply{}, fmt.Errorf("unknown session %x", id)
+	}
+	fail := func(err error) (wire.KeepReply, error) {
+		b.free(id)
+		return wire.KeepReply{}, fmt.Errorf("session %x is not kept: %w", id, err)
+	}
+	for _, n := range r.path {
+		if n.info.Keep <= 0 {
+			return fail(fmt.Errorf("consumer %s (layers %s) keeps no sessions, or its bridge forwards none", n.id, n.info.Layers))
+		}
+	}
+	r.mu.Lock()
+	switch {
+	case r.kept || r.keeps != nil:
+		r.mu.Unlock()
+		return wire.KeepReply{}, fmt.Errorf("session %x is being kept already", id)
+	case r.down || r.why == wire.WhyLost || r.why == wire.WhyFailed:
+		why := r.why
+		r.mu.Unlock()
+		return fail(fmt.Errorf("it ended (%s)", why))
+	}
+	if !r.done { // its server stopped it: the tokens still on their way go nowhere
+		r.done, r.why = true, wire.WhyFreed
+	}
+	close(r.wake)
+	r.wake, r.keeps = make(chan struct{}), make(chan kept, len(r.path))
+	keeps := r.keeps
+	r.mu.Unlock()
+	for _, n := range r.path {
+		if !n.send(&wire.Msg{Keep: &wire.Keep{Session: id}}) {
+			return fail(lostErr(n, "it could not be reached"))
+		}
+	}
+	timeout := time.NewTimer(keepTimeout)
+	defer timeout.Stop()
+	from := map[*node]wire.Kept{}
+	for len(from) < len(r.path) {
+		select {
+		case k := <-keeps:
+			if k.k.Err != "" {
+				return fail(fmt.Errorf("consumer %s (layers %s): %s", k.from.id, k.from.info.Layers, k.k.Err))
+			}
+			from[k.from] = k.k
+		case <-timeout.C:
+			return fail(fmt.Errorf("a consumer did not say what it keeps within %v", keepTimeout))
+		case <-ctx.Done():
+			return fail(ctx.Err())
+		}
+	}
+	rep := keepReply(from)
+	if rep.End == 0 && len(rep.Marks) == 0 {
+		return fail(fmt.Errorf("its stages keep nothing that all of them can continue from"))
+	}
+	b.sessions.mu.Lock()
+	defer b.sessions.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.down || b.sessions.m[id] != r { // ended meanwhile, and its stages were told to drop it
+		return wire.KeepReply{}, fmt.Errorf("session %x is not kept: it ended", id)
+	}
+	for _, n := range r.path {
+		n.pin(-1)
+		if n.local() {
+			n.kept.Add(1)
+		}
+	}
+	r.kept, r.pinned, r.keeps, r.marks, r.end, r.polled = true, false, nil, rep.Marks, rep.End, b.now()
+	return rep, nil
+}
+
+// keepReply is what the stages' answers to Keep say a session can be continued from: the marks they all hold, and the
+// position they are all at, if they are at one.
+func keepReply(from map[*node]wire.Kept) wire.KeepReply {
+	var rep wire.KeepReply
+	first := true
+	for _, k := range from {
+		if first {
+			rep.Marks, rep.End, first = k.Marks, k.Pos, false
+			continue
+		}
+		rep.Marks = slices.DeleteFunc(slices.Clone(rep.Marks), func(m int) bool { return !slices.Contains(k.Marks, m) })
+		if k.Pos != rep.End {
+			rep.End = -1
+		}
+	}
+	rep.End = max(rep.End, 0)
+	return rep
+}
+
+// keptBy takes a stage's answer to Keep.
+func (b *Bridge) keptBy(from *node, k *wire.Kept) {
+	if r := b.sessions.get(k.Session); r != nil && contains(r.path, from) {
+		r.mu.Lock()
+		keeps := r.keeps
+		r.mu.Unlock()
+		if keeps != nil {
+			select {
+			case keeps <- kept{from, *k}:
+			default:
+			}
 		}
 	}
 }
@@ -289,17 +498,23 @@ func (b *Bridge) finish(r *run, why, err string) {
 	b.teardown(r, err)
 }
 
-// teardown has the stages of a session drop it, once, and gives its nodes their session back.
+// teardown has the stages of a session drop it, once, and gives its nodes their session back: a live one, or a kept
+// one.
 func (b *Bridge) teardown(r *run, msg string) {
 	r.mu.Lock()
-	down := r.down
-	r.down = true
+	down, pinned, kept := r.down, r.pinned, r.kept
+	r.down, r.pinned = true, false
 	r.mu.Unlock()
 	if down {
 		return
 	}
 	for _, n := range r.path {
-		n.pin(-1)
+		if pinned {
+			n.pin(-1)
+		}
+		if kept && n.local() {
+			n.kept.Add(-1)
+		}
 		if !n.dead.Load() {
 			n.send(&wire.Msg{End: &wire.End{Session: r.id}})
 		}
@@ -320,12 +535,16 @@ func (b *Bridge) free(id uint64) {
 }
 
 // next is Bridge.Next: the tokens after the first After, at once when there are any or the session has ended, else
-// when one arrives or the wait is over. Asking for those after After says the ones before arrived, so they go.
+// when one arrives or the wait is over. Asking for those after After says the ones before arrived, so they go. A poll
+// that outlives its run, which a continue replaced, ends: its After is of the run before.
 func (b *Bridge) next(ctx context.Context, owner uint64, a wire.NextArgs) (wire.NextReply, error) {
 	r := b.sessions.get(a.Session)
 	if r == nil || r.owner != owner {
 		return wire.NextReply{}, fmt.Errorf("unknown session %x", a.Session)
 	}
+	r.mu.Lock()
+	gen := r.gen
+	r.mu.Unlock()
 	wait := a.Wait
 	if wait <= 0 || wait > maxWait {
 		wait = maxWait
@@ -334,6 +553,10 @@ func (b *Bridge) next(ctx context.Context, owner uint64, a wire.NextArgs) (wire.
 	defer timer.Stop()
 	for {
 		r.mu.Lock()
+		if r.gen != gen {
+			r.mu.Unlock()
+			return wire.NextReply{}, fmt.Errorf("session %x was continued since", a.Session)
+		}
 		r.polled = b.now()
 		if a.After < r.base || a.After > r.base+len(r.tokens) {
 			n := r.base + len(r.tokens)
@@ -358,17 +581,27 @@ func (b *Bridge) next(ctx context.Context, owner uint64, a wire.NextArgs) (wire.
 	}
 }
 
-// lose ends every session that runs through a node that left.
+// lose ends every session that runs through a node that left, and frees those that a node that left keeps.
 func (b *Bridge) lose(n *node) {
 	for _, r := range b.sessions.all() {
-		if contains(r.path, n) {
+		switch {
+		case !contains(r.path, n):
+		case r.isKept():
+			b.free(r.id)
+		default:
 			b.finish(r, wire.WhyLost, fmt.Sprintf("%s: consumer %s (layers %s) left", wire.ErrSessionLost, n.id, n.info.Layers))
 		}
 	}
 }
 
+func (r *run) isKept() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.kept
+}
+
 // sweep ends the sessions that stalled (no token and no pass of the prompt for the stall time), and frees those whose
-// server stopped asking for them.
+// server stopped asking for them, kept ones included.
 func (b *Bridge) sweep() {
 	now := b.now()
 	for _, r := range b.sessions.all() {
@@ -378,10 +611,26 @@ func (b *Bridge) sweep() {
 		r.mu.Unlock()
 		switch {
 		case idle:
-			b.free(r.id)
+			b.freeIdle(r, now)
 		case stalled:
 			b.finish(r, wire.WhyLost, fmt.Sprintf("%s: no progress for %v", wire.ErrSessionLost, b.cfg.Stall))
 		}
+	}
+}
+
+// freeIdle frees a session nobody asked for in the idle time, unless a continue took it back since sweep looked: that
+// is decided under the locks a continue's claim holds.
+func (b *Bridge) freeIdle(r *run, now time.Time) {
+	b.sessions.mu.Lock()
+	r.mu.Lock()
+	idle := b.sessions.m[r.id] == r && now.Sub(r.polled) > b.cfg.SessionIdle
+	r.mu.Unlock()
+	if idle {
+		delete(b.sessions.m, r.id)
+	}
+	b.sessions.mu.Unlock()
+	if idle {
+		b.finish(r, wire.WhyFreed, "")
 	}
 }
 

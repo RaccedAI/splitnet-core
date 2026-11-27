@@ -28,11 +28,12 @@ type Config struct {
 	Info   wire.Info // what it tells the bridge; New fills in MaxSessions, ServesFiles, Seed and Encs
 	Files  *Files    // what pull clients may fetch through the bridge; nil serves nothing
 
-	MaxSessions int           // sessions it is a stage of at once; one more is refused (at least 1)
-	SessionIdle time.Duration // a session's state unused for longer is released when the next pass comes in (0: never)
-	MaxPos      int           // most positions a session may reach
-	MaxKVBytes  int64         // device memory all sessions together may hold (0: no limit)
-	MaxBatch    int           // most single-token steps of different sessions in one engine pass (at least 1)
+	MaxSessions  int           // sessions it is a stage of at once; one more is refused (at least 1)
+	KeepSessions int           // sessions whose state it keeps after their run for a continue (Keep); 0: none
+	SessionIdle  time.Duration // a session's state unused for longer is released when the next pass comes in (0: never)
+	MaxPos       int           // most positions a session may reach
+	MaxKVBytes   int64         // device memory all sessions together may hold (0: no limit)
+	MaxBatch     int           // most single-token steps of different sessions in one engine pass (at least 1)
 
 	// Direct is the UDP address the consumer's direct links to other consumers use (":0" for any port); "" keeps every
 	// frame on the relay. Gateway is the NAT to ask for a port mapping: its address, "auto" to find it, "" not to ask.
@@ -59,6 +60,9 @@ const (
 	routerWait = time.Minute
 )
 
+// errEvicted is why a kept session's state went without its bridge asking.
+const errEvicted = "the kept state was evicted to make room, or for idling"
+
 var (
 	errNoFiles  = errors.New("this consumer does not serve files")
 	errSeedOnly = errors.New("this consumer only seeds its chunk's files: it hosts no sessions")
@@ -78,6 +82,8 @@ type Consumer struct {
 	busy   bool              // a connection is being served
 	stages map[uint64]*stage // the sessions it is a stage of, by session
 	dead   error             // the engine failed: nothing is served any more
+
+	markOnce sync.Once // logs the size of a mark
 }
 
 // New returns a consumer serving cfg. One that hosts sessions and has cfg.Direct opens the socket of its direct links.
@@ -88,6 +94,10 @@ func New(cfg Config) (*Consumer, error) {
 	cfg.Info.ServesFiles = cfg.Files != nil
 	cfg.Info.Seed = cfg.Engine == nil
 	cfg.Info.Encs = wire.Encs
+	cfg.KeepSessions = max(cfg.KeepSessions, 0)
+	if cfg.Engine != nil {
+		cfg.Info.Keep = cfg.KeepSessions
+	}
 	c := &Consumer{cfg: cfg, jobs: make(chan *job, queueLen), now: time.Now, redial: 2 * time.Second, stages: map[uint64]*stage{}}
 	if cfg.Direct != "" && cfg.Engine != nil {
 		var err error
@@ -160,7 +170,8 @@ func (c *Consumer) ServeConn(ctx context.Context, conn net.Conn) (welcomed bool,
 
 	wc := wire.NewConn(conn)
 	quit, worked := make(chan struct{}), make(chan error, 1)
-	go func() { worked <- c.work(quit, func(err error) { wc.Close(err) }) }()
+	evicted := func(id uint64) { wc.Send(&wire.Msg{Fail: &wire.Fail{Session: id, Err: errEvicted}}) }
+	go func() { worked <- c.work(quit, func(err error) { wc.Close(err) }, evicted) }()
 	go wc.Serve(func(m *wire.Msg) { c.handle(wc, m) })
 	hctx, cancel := context.WithTimeout(ctx, helloTimeout)
 	r, err := wc.Call(hctx, &wire.Msg{Hello: &wire.Hello{Proto: wire.Proto, Info: &c.cfg.Info}})
@@ -221,9 +232,14 @@ func (c *Consumer) handle(wc *wire.Conn, m *wire.Msg) {
 		st := c.stages[m.End.Session]
 		delete(c.stages, m.End.Session)
 		c.mu.Unlock()
-		if st != nil {
+		switch {
+		case st != nil:
 			st.cancel()
+		case c.cfg.KeepSessions > 0: // a kept session's state, if it has one here
+			go c.do(context.Background(), &job{pass: pass{session: m.End.Session}, free: true})
 		}
+	case m.Keep != nil:
+		c.keep(wc, m.Keep)
 	case m.MoE != nil, m.Steer != nil:
 		go c.routers(wc, m)
 	case m.Manifest != nil:
@@ -258,7 +274,7 @@ func (c *Consumer) routers(wc *wire.Conn, m *wire.Msg) {
 	var err error
 	ctx, cancel := context.WithTimeout(context.Background(), routerWait)
 	defer cancel()
-	res := c.do(ctx, &job{call: func() {
+	res := c.do(ctx, &job{call: func(*table) {
 		if err = wc.Err(); err == nil && m.Steer != nil {
 			err = r.Steer(*m.Steer)
 		}
@@ -291,11 +307,16 @@ func (c *Consumer) read(a *wire.ReadArgs) ([]byte, error) {
 
 // assign makes the consumer a stage of a session and says so, or says why not: a seeder takes none, an assignment
 // that does not fit the chunk is refused, and so is one more session than MaxSessions (Busy: another consumer of the
-// range may have room).
+// range may have room). A stage that continues a kept session answers itself, once its state is back at At.
 func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
 	in := &c.cfg.Info
 	reply := &wire.Assigned{Session: a.Session}
-	defer func() { wc.Send(&wire.Msg{Assigned: reply}) }()
+	answer := true
+	defer func() {
+		if answer {
+			wc.Send(&wire.Msg{Assigned: reply})
+		}
+	}()
 	switch s := a.Sampling; {
 	case c.cfg.Engine == nil:
 		reply.Err = errSeedOnly.Error()
@@ -312,6 +333,12 @@ func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
 	case a.Head && (s == nil || s.MaxNew < 1 || s.Step0 < 0 || s.TopK < 0 || s.MaxToken < 0 || int(s.MaxToken) > in.Vocab):
 		reply.Err = "a head without usable sampling parameters"
 		return
+	case a.At < 0 || a.At > c.cfg.MaxPos || !marksFit(a.At, a.Marks, c.cfg.MaxPos):
+		reply.Err = fmt.Sprintf("a session at %d with marks %v", a.At, a.Marks)
+		return
+	case a.At > 0 && c.cfg.KeepSessions == 0:
+		reply.Err = "this consumer keeps no sessions to continue"
+		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -323,13 +350,57 @@ func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
 	default:
 		st := newStage(c, wc, *a)
 		c.stages[a.Session] = st
+		answer = a.At == 0
 		go st.run()
 	}
 }
 
+// marksFit reports whether marks are positions where a session that starts at at can take marks: at most
+// wire.MaxMarks of them, ascending, past at and within maxPos.
+func marksFit(at int, marks []int, maxPos int) bool {
+	prev := at
+	for _, m := range marks {
+		if m <= prev || m > maxPos {
+			return false
+		}
+		prev = m
+	}
+	return len(marks) <= wire.MaxMarks
+}
+
+// keep has a stage stop its session's run and keep its state for a continue: the stage reports what it keeps once it
+// has stopped (stage.exit). A consumer that keeps no sessions, or is no stage of this one, answers at once.
+func (c *Consumer) keep(wc *wire.Conn, k *wire.Keep) {
+	c.mu.Lock()
+	st := c.stages[k.Session]
+	c.mu.Unlock()
+	switch {
+	case c.cfg.KeepSessions == 0:
+		wc.Send(&wire.Msg{Kept: &wire.Kept{Session: k.Session, Err: "this consumer keeps no sessions"}})
+	case st == nil:
+		wc.Send(&wire.Msg{Kept: &wire.Kept{Session: k.Session, Err: "not a stage of the session"}})
+	default:
+		st.keep.Store(true)
+		st.cancel()
+	}
+}
+
+// forget takes a stage out of the sessions, unless its session's end or a failure took it out already, and reports
+// whether it did.
+func (c *Consumer) forget(st *stage) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stages[st.a.Session] != st {
+		return false
+	}
+	delete(c.stages, st.a.Session)
+	return true
+}
+
 // deliver hands a frame that came from the node from to the stage of its session. Frames of sessions the consumer is
-// no stage of (ended ones, mostly), frames from anyone but the stage's predecessor, and warm frames go nowhere. A
-// stage that is sent more than it can hold is being flooded, which ends its session.
+// no stage of (ended ones, mostly), of another run of the session, for a stage that is being kept, from anyone but the
+// stage's predecessor, and warm frames go nowhere. A stage that is sent more than it can hold is being flooded, which
+// ends its session.
 func (c *Consumer) deliver(from string, b []byte, direct bool) {
 	f, err := wire.ParseFrame(b)
 	if err != nil {
@@ -342,7 +413,7 @@ func (c *Consumer) deliver(from string, b []byte, direct bool) {
 	c.mu.Lock()
 	st := c.stages[f.Session]
 	c.mu.Unlock()
-	if st == nil || from != st.a.Pred && !(st.a.First && from == "" && f.Kind == wire.KindTokens) {
+	if st == nil || f.Run != st.a.Run || st.keep.Load() || from != st.a.Pred && !(st.a.First && from == "" && f.Kind == wire.KindTokens) {
 		return
 	}
 	select {
@@ -354,13 +425,7 @@ func (c *Consumer) deliver(from string, b []byte, direct bool) {
 
 // fail ends a session this stage cannot go on with, and tells the bridge why.
 func (c *Consumer) fail(st *stage, err error) {
-	c.mu.Lock()
-	known := c.stages[st.a.Session] == st
-	if known {
-		delete(c.stages, st.a.Session)
-	}
-	c.mu.Unlock()
-	if !known {
+	if !c.forget(st) {
 		return
 	}
 	st.cancel()

@@ -38,6 +38,7 @@ type Config struct {
 	DefaultMaxTokens int   // max_tokens when the request has none
 	MaxConcurrent    int   // generations at once; more get 429
 	Thinking         bool  // enable_thinking when the request does not say
+	Keep             int   // sessions the bridge keeps for this server after their requests, for later ones to continue (0: none)
 }
 
 // Server serves the API for one model through one bridge.
@@ -54,6 +55,7 @@ type Server struct {
 	topK        int
 	adminToken  string // the admin token
 	bridge      *bridgeClient
+	keep        *keeper // nil: sessions are freed after their requests
 	sem         chan struct{}
 	hub         *hub
 	bodyTimeout time.Duration // to receive a request body
@@ -112,6 +114,9 @@ func newServer(cfg Config, tk *tok.Tokenizer, md modelFiles, tmpl chat.Template)
 		bodyTimeout: 30 * time.Second, replayPause: time.Second}
 	if md.hasGenDefaults {
 		s.temp, s.topP, s.topK = md.Temp, md.TopP, md.TopK
+	}
+	if cfg.Keep > 0 {
+		s.keep = &keeper{max: cfg.Keep}
 	}
 	if s.model == "" {
 		s.model = md.ID
