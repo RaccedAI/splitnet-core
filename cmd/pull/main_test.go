@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"splitmeshai/internal/auth"
+	"splitmeshai/internal/hub"
 	"splitmeshai/internal/wire"
 )
 
@@ -35,6 +36,12 @@ func TestParse(t *testing.T) {
 		{"hugging face, own dir", []string{"-out", "x", "o/r"}, withDefaults(config{Repo: "o/r", Out: "x"}), ""},
 		{"hugging face, some files", []string{"-out", "x", "o/r", "*Q4_K_M*.gguf", "config.json"},
 			withDefaults(config{Repo: "o/r", Files: []string{"*Q4_K_M*.gguf", "config.json"}, Out: "x"}), ""},
+		{"layers", []string{"-layers", "12:24", "o/r", "*Q4_K_M*.gguf"},
+			withDefaults(config{Repo: "o/r", Files: []string{"*Q4_K_M*.gguf"}, Layers: hub.Layers{L0: 12, L1: 24}, Out: "models/r-layers12-24"}), ""},
+		{"a chunk of equal ones, own id and dir", []string{"-layers", "2/4", "-model-id", "m", "-out", "x", "o/r"},
+			withDefaults(config{Repo: "o/r", Layers: hub.Layers{Chunk: 2, Of: 4}, ID: "m", Out: "x"}), ""},
+		{"a chunk of equal ones", []string{"-layers", "2/4", "o/r"},
+			withDefaults(config{Repo: "o/r", Layers: hub.Layers{Chunk: 2, Of: 4}, Out: "models/r-chunk2of4"}), ""},
 		{"chunk", []string{"-bridge", "host:7100", "-model", "Qwen3.5-0.8B-MLX-4bit", "-chunk", "2"},
 			withDefaults(config{Bridge: "host:7100", Model: "Qwen3.5-0.8B-MLX-4bit", Chunk: 2, Out: "models/Qwen3.5-0.8B-MLX-4bit-chunk2"}), ""},
 		{"chunk, own dir, key and wait", []string{"-bridge", "[::1]:7100", "-model", "m", "-chunk", "1", "-out", "d", "-key", "k", "-wait", "30s"},
@@ -49,6 +56,12 @@ func TestParse(t *testing.T) {
 		{"too deep", []string{"a/b/c"}, config{}, "not owner/repo"},
 		{"empty name", []string{"a/"}, config{}, "not owner/repo"},
 		{"chunk without bridge", []string{"-chunk", "2", "o/r"}, config{}, "need -bridge"},
+		{"layers that are no range", []string{"-layers", "8", "o/r"}, config{}, "bad layers"},
+		{"layers reversed", []string{"-layers", "8:4", "o/r"}, config{}, "bad layers"},
+		{"chunk 5 of 4", []string{"-layers", "5/4", "o/r"}, config{}, "bad layers"},
+		{"model id without layers", []string{"-model-id", "m", "o/r"}, config{}, "-model-id needs -layers"},
+		{"layers with a bridge", []string{"-bridge", "h:1", "-model", "m", "-chunk", "1", "-layers", "0:8"}, config{}, "not with -bridge"},
+		{"model id with a bridge", []string{"-bridge", "h:1", "-list", "-model-id", "m"}, config{}, "not with -bridge"},
 		{"list without bridge", []string{"-list"}, config{}, "need -bridge"},
 		{"owner is .", []string{"./b"}, config{}, "not owner/repo"},
 		{"owner is ..", []string{"../b"}, config{}, "not owner/repo"},

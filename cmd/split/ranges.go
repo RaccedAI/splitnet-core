@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"splitmeshai/internal/gguf"
 )
 
 // layerRange is the layers [a, b) of one chunk.
@@ -50,7 +52,7 @@ func evenRanges(nlayers, n int) ([]layerRange, error) {
 	}
 	rs := make([]layerRange, n)
 	for i := range rs {
-		rs[i] = layerRange{i * nlayers / n, (i + 1) * nlayers / n}
+		rs[i].a, rs[i].b = gguf.Even(nlayers, n, i)
 	}
 	return rs, nil
 }
