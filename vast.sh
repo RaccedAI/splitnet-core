@@ -11,10 +11,11 @@
 # which you approve in a server's UI (it waits up to 30 min), then a consumer request, which run leaves pending.
 # Requests are printed as they come; logs in logs/vast/<instance id>.log.
 # Instances stay up when a step fails, to debug over ssh (the summary shows the command); cleanup drops them.
-# HF='owner/repo pattern...' skips the bridge for the weights, for a model nobody seeds: every instance pulls the whole model
-# from that Hugging Face repo and hosts layer range i of N (N instances, the layer count from models/<model id>/config.json,
-# the server's model dir), so only its consumer request comes to the bridge. DISK must then hold the whole model:
-#   HF='bartowski/Qwen3.8-Flash-Next-GGUF Qwen3.8-Flash-Next-Q4_K_M/*.gguf' DISK=160 ./vast.sh run Qwen3.8-Flash-Next-Q4_K_M
+# HF='owner/repo pattern...' skips the bridge for the weights, for a model nobody seeds: every instance pulls layer range
+# i of N of that Hugging Face repo's model (pull -layers: the range's tensors, not the whole model) and hosts it (N
+# instances, the layer count from models/<model id>/config.json, the server's model dir), so only its consumer request
+# comes to the bridge, and DISK need only hold that range:
+#   HF='bartowski/Qwen3.8-Flash-Next-GGUF Qwen3.8-Flash-Next-Q4_K_M/*.gguf' ./vast.sh run Qwen3.8-Flash-Next-Q4_K_M
 # HOPS=k, with HF, cuts the layers into k ranges instead of one per instance: instance i hosts range i mod k + 1, so a
 # token's path is k consumers long and the instances make N / k such paths. Half of Flash-Next does not fit a 32 GB card,
 # so HOPS=2 goes with CONSUMER_FLAGS='-gpu-weights 29GiB': the routed experts that do not fit stay in host memory.
@@ -59,8 +60,8 @@ cleanup() {
   return $rc
 }
 
-# deploy ID CHUNK HOST PORT: ships the source, builds it on the instance (ggml first), pulls the chunk (with HF the whole
-# model, of which it hosts the CHUNK-th of nchunks layer ranges) and starts its consumer
+# deploy ID CHUNK HOST PORT: ships the source, builds it on the instance (ggml first), pulls the chunk (with HF the
+# CHUNK-th of nchunks layer ranges of the repo's model, cut out as it is fetched) and starts its consumer
 deploy() {
   local s h=root@$3 t=0 layers=
   [ -z "$HF" ] || layers=$((($2 - 1) * L / nchunks)):$(($2 * L / nchunks))
@@ -86,14 +87,13 @@ if ! pkg-config --exists ggml 2> /dev/null; then # the README's Linux recipe; 70
   ldconfig
 fi
 go build -tags ggml -o bin/ ./cmd/consumer ./cmd/pull
-if [ -n "$HF" ]; then # the files keep the repo's folders; the consumer reports the id the server's model dir gives
+if [ -n "$HF" ]; then # a chunk file of its layers alone, under the id the server's model dir gives
   read -ra hf <<< "$HF"
-  bin/pull -out "models/$MODEL" "${hf[@]}"
-  set -- -model "$(dirname "$(find "models/$MODEL" -name '*.gguf' | sort | head -n 1)")" -model-id "$MODEL" -layers "$LAYERS"
+  bin/pull -layers "$LAYERS" -model-id "$MODEL" -out "models/$MODEL-chunk$CHUNK" "${hf[@]}"
 else
   bin/pull -bridge "$BRIDGE" -model "$MODEL" -chunk "$CHUNK" -wait 30m
-  set -- -model "models/$MODEL-chunk$CHUNK"
 fi
+set -- -model "models/$MODEL-chunk$CHUNK"
 # shellcheck disable=SC2086
 setsid nohup bin/consumer "$@" -bridge "$BRIDGE" $FLAGS > consumer.log 2>&1 < /dev/null &
 for _ in $(seq 300); do # it loads its layers onto the GPU before it dials
@@ -184,7 +184,7 @@ run() {
   SSH_OPTS=(-i "$sk" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=logs/vast/known_hosts
     -o ConnectTimeout=10 -o ServerAliveInterval=15 -o LogLevel=ERROR)
   local what="asks the bridge as pull for its chunk (approve it), downloads it"
-  [ -z "$HF" ] || what="downloads the model from Hugging Face"
+  [ -z "$HF" ] || what="downloads its layers from Hugging Face"
   echo "deploying: each instance builds (ggml takes minutes), $what and starts a consumer, whose own"
   echo "request then stays pending. Requests:"
   while read -r id chunk host port gpu; do

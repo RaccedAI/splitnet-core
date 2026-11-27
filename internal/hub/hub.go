@@ -1,7 +1,8 @@
-// Package hub downloads model files: from the Hugging Face Hub (Pull), or one chunk of a model from a consumer that
-// serves it, through a bridge (PullChunk, with ListComposition to see what there is). No login, no Python. Every file is
-// checked against the size and hash its source lists before it gets its final name, a cut-off download resumes from its
-// <name>.part, and files already in place are skipped.
+// Package hub downloads model files: from the Hugging Face Hub (Pull), a layer range of a GGUF model there without the
+// rest of it (PullLayers), or one chunk of a model from a consumer that serves it, through a bridge (PullChunk, with
+// ListComposition to see what there is). No login, no Python. Every file is checked against the size and hash its
+// source lists before it gets its final name, a cut-off download resumes from its <name>.part, and files already in
+// place are skipped.
 package hub
 
 import (
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -36,7 +38,7 @@ func Pull(ctx context.Context, hub, repo, out string, progress io.Writer, only .
 	}
 	client := newClient()
 	defer client.CloseIdleConnections() // the transport is this call's own
-	src := &hubSource{base: hub, repo: repo, client: client}
+	src := &hubSource{base: hub, repo: repo, rev: "main", client: client}
 	files, err := src.list(ctx)
 	if err == nil {
 		files, err = pick(files, only)
@@ -88,11 +90,10 @@ func newClient() *http.Client {
 	return &http.Client{Transport: t}
 }
 
-// hubSource is a Hugging Face Hub repo.
-// ponytail: its main branch only (tree/main, resolve/main); a revision parameter if a pinned one is ever wanted.
+// hubSource is a Hugging Face Hub repo at the revision rev: main, or the commit pin put in its place.
 type hubSource struct {
-	base, repo string
-	client     *http.Client
+	base, repo, rev string
+	client          *http.Client
 }
 
 // url is the Hub URL of the path elem... with the given query. Elements are taken literally: a file name with a % or
@@ -104,6 +105,53 @@ func (h *hubSource) url(query string, elem ...string) (string, error) {
 	}
 	u.Path, u.RawQuery = path.Join(append([]string{u.Path}, elem...)...), query
 	return u.String(), nil
+}
+
+// api reads the JSON document at elem... of the repo's API, with the given query, into v, and returns the response's
+// header.
+func (h *hubSource) api(ctx context.Context, v any, query string, elem ...string) (http.Header, error) {
+	u, err := h.url(query, append([]string{"api/models", h.repo}, elem...)...)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, listTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound:
+		// the Hub answers 401 for a repo that doesn't exist, as for a private one
+		return nil, fmt.Errorf("%s: no such public model repo on Hugging Face (%s)", h.repo, resp.Status)
+	case resp.StatusCode != http.StatusOK:
+		return nil, fmt.Errorf("listing %s: %s", h.repo, resp.Status)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxListing)).Decode(v); err != nil {
+		return nil, fmt.Errorf("listing %s: %w", h.repo, err)
+	}
+	return resp.Header, nil
+}
+
+var commit = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// pin puts the commit main is at in main's place, so that every later request is answered from one state of the repo:
+// a listing and the ranges of the files it lists, which no hash covers, then go together.
+func (h *hubSource) pin(ctx context.Context) error {
+	var info struct{ Sha string }
+	if _, err := h.api(ctx, &info, "", "revision", "main"); err != nil {
+		return err
+	}
+	if !commit.MatchString(info.Sha) {
+		return fmt.Errorf("%s: the Hub names no commit for main", h.repo)
+	}
+	h.rev = info.Sha
+	return nil
 }
 
 // listed is an entry of the Hub's file listing.
@@ -126,36 +174,16 @@ func (l listed) asFile() file {
 	}}
 }
 
-// list returns the files of the repo's main branch.
+// list returns the files of the repo at its revision.
 func (h *hubSource) list(ctx context.Context) ([]file, error) {
-	u, err := h.url("recursive=true", "api/models", h.repo, "tree/main")
+	var tree []listed
+	hdr, err := h.api(ctx, &tree, "recursive=true", "tree", h.rev)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, listTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := h.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	switch {
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound:
-		// the Hub answers 401 for a repo that doesn't exist, as for a private one
-		return nil, fmt.Errorf("%s: no such public model repo on Hugging Face (%s)", h.repo, resp.Status)
-	case resp.StatusCode != http.StatusOK:
-		return nil, fmt.Errorf("listing %s: %s", h.repo, resp.Status)
-	case strings.Contains(resp.Header.Get("Link"), `rel="next"`):
+	if strings.Contains(hdr.Get("Link"), `rel="next"`) {
 		// ponytail: one page of the listing (1000 files); follow the Link header if a model repo ever has more
 		return nil, fmt.Errorf("%s: more files than one listing page", h.repo)
-	}
-	var tree []listed
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxListing)).Decode(&tree); err != nil {
-		return nil, fmt.Errorf("listing %s: %w", h.repo, err)
 	}
 	var files []file
 	for _, l := range tree {
@@ -169,7 +197,7 @@ func (h *hubSource) list(ctx context.Context) ([]file, error) {
 // open reads f from the Hub, asking for the bytes from off on; a Hub that answers with the whole file is read from 0.
 // ponytail: a 206 is not checked for the range it carries; a wrong one shows up as a hash mismatch, and the rerun starts over.
 func (h *hubSource) open(ctx context.Context, f file, off int64) (io.ReadCloser, int64, error) {
-	u, err := h.url("", h.repo, "resolve/main", f.name)
+	u, err := h.url("", h.repo, "resolve", h.rev, f.name)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -192,4 +220,28 @@ func (h *hubSource) open(ctx context.Context, f file, off int64) (io.ReadCloser,
 	}
 	resp.Body.Close()
 	return nil, 0, fmt.Errorf("GET %s: %s", u, resp.Status)
+}
+
+// openRange reads the n bytes of f from off on, and nothing else: an answer that is not exactly that range of a file
+// of f's size is refused, since the whole file may be a hundred times what was asked for.
+func (h *hubSource) openRange(ctx context.Context, f file, off, n int64) (io.ReadCloser, error) {
+	u, err := h.url("", h.repo, "resolve", h.rev, f.name)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	want := fmt.Sprintf("bytes %d-%d/%d", off, off+n-1, f.size)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+n-1))
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if got := resp.Header.Get("Content-Range"); resp.StatusCode != http.StatusPartialContent || got != want {
+		resp.Body.Close()
+		return nil, fmt.Errorf("GET %s: %s with Content-Range %q, want a 206 with %q", u, resp.Status, Plain(got), want)
+	}
+	return resp.Body, nil
 }

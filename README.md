@@ -51,7 +51,7 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 | `consumer` | Hosts one layer range of a model on the GPU, or only seeds its files. One connection to its bridge, one UDP socket for links to other consumers |
 | `bridge` | Admits everything that connects, knows who hosts what, plans each session's path, helps consumers link up, relays what cannot go direct, peers with other bridges, relays downloads |
 | `server` | The OpenAI-compatible HTTP API: tokenizer, chat template, streaming, replay of lost sessions; serves the web UI |
-| `split`, `pull` | Cut a GGUF model into chunk files; fetch a model from Hugging Face or one chunk through a bridge |
+| `split`, `pull` | Cut a GGUF model into chunk files; fetch a model from Hugging Face, one layer range of it without the rest, or one chunk through a bridge |
 
 **A session.** The server sends the prompt's tokens to its bridge. The bridge picks one consumer per layer range (the
 chain with the fewest hops, the least busy consumer of each range, one of its own before a peer's), tells each one
@@ -141,6 +141,23 @@ bin/split -model models/Qwen3.5-0.8B-Q4_K_M -out chunks/small -n 2
 bin/consumer -model chunks/small/chunk1
 ```
 
+Or let each host fetch its own chunk from Hugging Face, so that no machine downloads the whole model:
+
+```sh
+bin/pull -layers 2/8 -model-id Qwen3.5-0.8B-Q4_K_M bartowski/Qwen_Qwen3.5-0.8B-GGUF Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
+bin/consumer -model models/Qwen_Qwen3.5-0.8B-GGUF-chunk2of8
+```
+
+`-layers i/n` is chunk i of the n that `split -n` cuts, `-layers a:b` any layer range. A GGUF file starts with a
+header that says where each tensor lies, so pull reads the headers of the model's files and then asks the Hub for the
+bytes of that range's tensors alone: 51.5 MB of the 0.8B's 580 MB for chunk 2 of 8 (the first chunk also holds the
+token embedding and the last the head: 266 and 264 MB of this small model). What it writes is the `model.gguf` that
+split cuts from the whole model, with one more metadata entry, `splitnet.source`, naming the files it was cut from
+and the hashes the Hub lists for them; by it a rerun knows a chunk that is in place and resumes one that was cut off.
+The Hub lists a hash of a whole file and none of its parts, so these bytes are not checked against one: every request
+goes to the commit the repo's main branch had when the pull began, and must be answered with exactly the range asked
+for. `-model-id` is the id the chunk's consumer reports, which is the name of the server's model dir.
+
 Any number of consumers can host the same range, and consumers of different splits of one model can mix. Consumers
 can sit on other machines and behind NATs: they dial the bridge, so only the bridge's port must be reachable (TCP for
 everything, UDP for STUN). On a host that maps the two to different outside ports, tell the consumers with
@@ -192,7 +209,7 @@ hash its source lists, and a cut-off download resumes.
 |---|---|
 | `./deploy.sh [user@host]` | Installs the bridge on a Linux host as the systemd service `splitmesh-bridge` on port 7100 (TCP, and UDP for STUN). Rerun to update: its key and the keys it admits stay. `BRIDGE_FLAGS='-hidden fp4'` gives it flags, for as long as every run has them |
 | `./package.sh` | Puts `consumer` (built for this host) and `split` and `pull` (macOS and Linux) in `dist/`, and builds Docker images of the bridge and of the server with the web UI |
-| `./vast.sh run <model> [A\|B]` | Rents 8 or 4 V100 instances on vast.ai. Each builds ggml and the consumer, pulls its chunk through the bridge (with `HF=`, the whole model from Hugging Face) and hosts it. `./vast.sh cleanup` destroys every instance on the account |
+| `./vast.sh run <model> [A\|B]` | Rents 8 or 4 V100 instances on vast.ai. Each builds ggml and the consumer, pulls its chunk through the bridge (with `HF=`, its layer range from Hugging Face) and hosts it. `./vast.sh cleanup` destroys every instance on the account |
 
 Each file's header says how to use it.
 

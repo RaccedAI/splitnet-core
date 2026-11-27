@@ -1,6 +1,7 @@
 // Package gguf reads the layout of a GGUF model (one file, or the files of a split one) and builds the GGUF file of one
 // of its layer ranges, which split writes and a consumer serves to pull clients. It is pure Go and never decodes a
-// tensor: a chunk's tensor bytes are the source's, read from the mapped files.
+// tensor: a chunk's tensor bytes are the source's, read from the mapped files. A model that is not on this machine is
+// read through a Source, headers only (OpenSource), and its chunk comes as the byte runs to fetch (Spans).
 package gguf
 
 import (
@@ -23,6 +24,7 @@ const (
 	KeyLayer1 = "splitnet.layer1" // one past its last
 	KeyModel  = "splitnet.model"  // the model id its consumers report
 	KeyVocab  = "splitnet.vocab"  // rows of the token embedding, which only the first chunk holds
+	KeySource = "splitnet.source" // what a chunk that was cut while it was fetched was cut from (Spans)
 )
 
 // File is a GGUF model, mapped read-only until Close.
@@ -44,7 +46,8 @@ type File struct {
 	align   int
 	kvs     []kv
 	tensors []tensorInfo
-	maps    [][]byte
+	files   []string // the model's files, in the order of their tensors
+	maps    [][]byte // the mapped ones; none for a model read through a Source
 }
 
 type kv struct {
@@ -58,7 +61,10 @@ type tensorInfo struct {
 	name string
 	meta []byte // dimension count, dimensions and type, as stored
 	dims []uint64
-	data []byte // in its mapped file, up to the next tensor's offset or the file's end
+	file int    // which of the model's files holds it
+	off  int64  // where its bytes start in that file
+	size int64  // how many they are: up to the next tensor's offset or the file's end
+	data []byte // those bytes in the mapped file; nil for a model read through a Source
 }
 
 // GGUF value types (gguf.h).
@@ -109,7 +115,7 @@ func Find(path string) (string, error) {
 
 // Open maps the GGUF model at path (a file, any file of a split model, or a directory Find resolves) and reads its
 // layout.
-func Open(path string) (_ *File, err error) {
+func Open(path string) (*File, error) {
 	p, err := Find(path)
 	if err != nil {
 		return nil, err
@@ -117,40 +123,49 @@ func Open(path string) (_ *File, err error) {
 	if p == "" {
 		return nil, fmt.Errorf("%s holds no .gguf file", path)
 	}
-	f := &File{Path: p, PLE: -1}
-	defer func() {
-		if err != nil {
-			f.Close()
-		}
-	}()
-	first, err := f.mapFile(p)
-	if err != nil {
+	f := &File{PLE: -1}
+	if err := f.open(p, f.mapFile); err != nil {
+		f.Close()
 		return nil, err
 	}
+	return f, nil
+}
+
+// open reads the layout of the model that p is a file of. read gives one file's header: p's, then those of the other
+// files when p belongs to a split model.
+func (f *File) open(p string, read func(name string) (*header, error)) error {
+	f.Path = p
+	first, err := read(p)
+	if err != nil {
+		return err
+	}
 	n, no := first.u16("split.count"), first.u16("split.no")
-	shards := []*header{first}
+	shards, names := []*header{first}, []string{p}
 	if n > 1 {
 		prefix, ok := strings.CutSuffix(p, fmt.Sprintf("-%05d-of-%05d.gguf", no+1, n))
 		if no < 0 || no >= n || !ok {
-			return nil, fmt.Errorf("%s is file %d of %d of a split model, but not named like one", p, no+1, n)
+			return fmt.Errorf("%s is file %d of %d of a split model, but not named like one", p, no+1, n)
 		}
-		shards = make([]*header, n)
-		shards[no] = first
+		shards, names = make([]*header, n), make([]string, n)
 		for i := range shards {
-			if i != no {
-				if shards[i], err = f.mapFile(fmt.Sprintf("%s-%05d-of-%05d.gguf", prefix, i+1, n)); err != nil {
-					return nil, err
+			names[i] = fmt.Sprintf("%s-%05d-of-%05d.gguf", prefix, i+1, n)
+			if shards[i] = first; i != no {
+				if shards[i], err = read(names[i]); err != nil {
+					return err
 				}
 			}
 		}
-		f.Path = fmt.Sprintf("%s-%05d-of-%05d.gguf", prefix, 1, n)
+		f.Path = names[0]
 	}
 	h := shards[0] // the file with the metadata
-	f.version, f.kvs, f.align = h.version, h.kvs, h.align
-	for _, s := range shards {
-		f.tensors = append(f.tensors, s.tensors...)
+	f.version, f.kvs, f.align, f.files = h.version, h.kvs, h.align, names
+	for i, s := range shards {
+		for _, t := range s.tensors {
+			t.file = i
+			f.tensors = append(f.tensors, t)
+		}
 	}
-	return f, f.readModel(h)
+	return f.readModel(h)
 }
 
 // readModel fills the model's fields from the metadata and the tensors.
@@ -233,8 +248,29 @@ func (f *File) CheckRange(l0, l1 int) error {
 // plus the chunk's range, model id and vocabulary size, and the tensors Keep picks, in the source's order. It reads the
 // tensor bytes from the files' maps, so it is valid until Close.
 func (f *File) Chunk(l0, l1 int, id string) (*Image, error) {
-	if err := f.CheckRange(l0, l1); err != nil {
+	if f.maps == nil {
+		return nil, fmt.Errorf("%s is not mapped", f.Path)
+	}
+	hdr, kept, err := f.chunk(l0, l1, id, "")
+	if err != nil {
 		return nil, err
+	}
+	zeros := make([]byte, f.align)
+	segs := [][]byte{hdr}
+	for _, t := range kept {
+		segs = append(segs, t.data)
+		if r := pad(len(t.data), f.align) - len(t.data); r > 0 { // the last tensor of a file may be unpadded
+			segs = append(segs, zeros[:r])
+		}
+	}
+	return ImageOf(segs...), nil
+}
+
+// chunk lays out the GGUF file of layers [l0, l1): its header, padded to where the tensor bytes start, and the tensors
+// that follow it, each padded to the alignment. A source that is not empty is one more metadata entry, KeySource.
+func (f *File) chunk(l0, l1 int, id, source string) ([]byte, []tensorInfo, error) {
+	if err := f.CheckRange(l0, l1); err != nil {
+		return nil, nil, err
 	}
 	var kept []tensorInfo
 	for _, t := range f.tensors {
@@ -253,24 +289,19 @@ func (f *File) Chunk(l0, l1 int, id string) (*Image, error) {
 	hdr = appendU32KV(hdr, KeyLayer0, l0)
 	hdr = appendU32KV(hdr, KeyLayer1, l1)
 	hdr = appendU32KV(hdr, KeyVocab, f.Vocab)
-	hdr = le.AppendUint32(appendString(hdr, KeyModel), typeString)
-	hdr = appendString(hdr, id)
+	hdr = appendStringKV(hdr, KeyModel, id)
 	n += 4
+	if source != "" {
+		hdr = appendStringKV(hdr, KeySource, source)
+		n++
+	}
 	hdr = append(le.AppendUint64(le.AppendUint64(le.AppendUint32([]byte("GGUF"), f.version), uint64(len(kept))), uint64(n)), hdr...)
 	off := 0
 	for _, t := range kept {
 		hdr = le.AppendUint64(append(appendString(hdr, t.name), t.meta...), uint64(off))
-		off += pad(len(t.data), f.align)
+		off += pad(int(t.size), f.align)
 	}
-	zeros := make([]byte, f.align)
-	segs := [][]byte{append(hdr, zeros[:pad(len(hdr), f.align)-len(hdr)]...)}
-	for _, t := range kept {
-		segs = append(segs, t.data)
-		if r := pad(len(t.data), f.align) - len(t.data); r > 0 { // the last tensor of a file may be unpadded
-			segs = append(segs, zeros[:r])
-		}
-	}
-	return ImageOf(segs...), nil
+	return append(hdr, make([]byte, pad(len(hdr), f.align)-len(hdr))...), kept, nil
 }
 
 // ConfigHash is the SHA-256 of the metadata, entries sorted by key, without split.* and splitnet.*: a model's file, its
@@ -302,6 +333,10 @@ func appendU32KV(b []byte, key string, v int) []byte {
 	return le.AppendUint32(le.AppendUint32(appendString(b, key), typeUint32), uint32(v))
 }
 
+func appendStringKV(b []byte, key, v string) []byte {
+	return appendString(le.AppendUint32(appendString(b, key), typeString), v)
+}
+
 // header is one file's metadata and tensor layout.
 type header struct {
 	version uint32
@@ -331,16 +366,21 @@ func (f *File) mapFile(path string) (*header, error) {
 		return nil, fmt.Errorf("mmap %s: %w", path, err)
 	}
 	f.maps = append(f.maps, m)
-	h, err := parse(m)
+	h, err := parse(m, int64(len(m)))
 	if err != nil {
 		return nil, fmt.Errorf("%s is not a readable GGUF file: %w", path, err)
+	}
+	for i := range h.tensors {
+		t := &h.tensors[i]
+		t.data = m[t.off : t.off+t.size]
 	}
 	return h, nil
 }
 
-// parse reads a GGUF file's header (versions 2 and 3, little-endian) and finds each tensor's bytes in m.
-func parse(m []byte) (*header, error) {
-	p := &parser{b: m}
+// parse reads the header of a GGUF file of size bytes (versions 2 and 3, little-endian) from b, the bytes it starts
+// with, and finds where each tensor's bytes lie in the file. A b that ends before the header does is errShort.
+func parse(b []byte, size int64) (*header, error) {
+	p := &parser{b: b}
 	if string(p.take(4)) != "GGUF" {
 		return nil, errors.New("no GGUF magic")
 	}
@@ -356,7 +396,7 @@ func parse(m []byte) (*header, error) {
 		vstart := p.off
 		p.skipValue(typ)
 		if p.err == nil {
-			h.kvs = append(h.kvs, kv{key: key, typ: typ, raw: m[start:p.off], val: m[vstart:p.off]})
+			h.kvs = append(h.kvs, kv{key: key, typ: typ, raw: b[start:p.off], val: b[vstart:p.off]})
 		}
 	}
 	if a := h.u32("general.alignment"); a >= 0 {
@@ -378,7 +418,7 @@ func parse(m []byte) (*header, error) {
 			dims = append(dims, p.u64())
 		}
 		p.u32() // type
-		meta := m[mstart:p.off]
+		meta := b[mstart:p.off]
 		offs = append(offs, p.u64())
 		if p.err == nil {
 			h.tensors = append(h.tensors, tensorInfo{name: name, meta: meta, dims: dims})
@@ -387,19 +427,19 @@ func parse(m []byte) (*header, error) {
 	if p.err != nil {
 		return nil, p.err
 	}
-	data := pad(p.off, h.align)
-	if data > len(m) {
+	data := int64(pad(p.off, h.align))
+	if data > size {
 		return nil, errShort
 	}
 	for i := range h.tensors {
-		end := uint64(len(m) - data)
+		end := uint64(size - data)
 		if i+1 < len(h.tensors) {
 			end = offs[i+1]
 		}
-		if offs[i] > end || end > uint64(len(m)-data) || offs[i]%uint64(h.align) != 0 {
+		if offs[i] > end || end > uint64(size-data) || offs[i]%uint64(h.align) != 0 {
 			return nil, fmt.Errorf("tensor %s lies outside the file or out of order", h.tensors[i].name)
 		}
-		h.tensors[i].data = m[data+int(offs[i]) : data+int(end)]
+		h.tensors[i].off, h.tensors[i].size = data+int64(offs[i]), int64(end-offs[i])
 	}
 	return h, nil
 }

@@ -1,8 +1,10 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -13,12 +15,14 @@ import (
 )
 
 // file is one file to fetch: its slash-separated path below the output dir, its size, and the hash the finished file
-// must have (newHash starts a fresh hasher over the whole content, sum is the hex digest it must end with).
+// must have (newHash starts a fresh hasher over the whole content, sum is the hex digest it must end with). A file
+// that no source lists a hash of has head instead: the bytes it must start with, which name what it holds.
 type file struct {
 	name    string
 	size    int64
 	newHash func() hash.Hash
 	sum     string
+	head    []byte
 }
 
 // source is where files come from: the Hugging Face Hub, or a consumer behind a bridge. fetch resumes and verifies the
@@ -98,7 +102,8 @@ func fetch(ctx context.Context, src source, f file, dst string, progress io.Writ
 		_, err := w.Seek(0, io.SeekStart)
 		return err
 	}
-	if have > f.size { // longer than the file, so not a piece of it
+	// longer than the file, or starting as another file does: not a piece of it
+	if have > f.size || !startsWith(part, f.head[:min(have, int64(len(f.head)))]) {
 		if err := restart(); err != nil {
 			return err
 		}
@@ -135,7 +140,8 @@ func fetch(ctx context.Context, src source, f file, dst string, progress io.Writ
 	return os.Rename(part, dst)
 }
 
-// check returns nil if the file at p is f: the listed size and the listed hash.
+// check returns nil if the file at p is f: the listed size and the listed hash, or, for a file with a head instead
+// of a hash, the size and that head.
 // ponytail: a finished .part is hashed in a second pass over the disk, and nothing is read from a bridge meanwhile; the
 // last file of a pull may take longer than the bridge's idle limit (a minute) to verify, which then logs the download
 // as failed although the pull succeeded. Hash while writing if that ever hurts.
@@ -152,6 +158,12 @@ func check(p string, f file) error {
 	if st.Size() != f.size {
 		return fmt.Errorf("%d bytes, want %d", st.Size(), f.size)
 	}
+	if f.head != nil {
+		if !startsWith(p, f.head) {
+			return errors.New("it does not start as the file asked for does")
+		}
+		return nil
+	}
 	h := f.newHash()
 	if _, err := io.Copy(h, r); err != nil {
 		return err
@@ -160,6 +172,21 @@ func check(p string, f file) error {
 		return fmt.Errorf("hash %s, want %s", got, f.sum)
 	}
 	return nil
+}
+
+// startsWith reports whether the file at p starts with head.
+func startsWith(p string, head []byte) bool {
+	if len(head) == 0 {
+		return true
+	}
+	r, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer r.Close()
+	got := make([]byte, len(head))
+	_, err = io.ReadFull(r, got)
+	return err == nil && bytes.Equal(got, head)
 }
 
 // meter passes writes on to w and redraws a status line for them on out at most once a second.

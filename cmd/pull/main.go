@@ -1,7 +1,8 @@
 // pull downloads a model into a local dir: a public Hugging Face repo or some files of one ("pull owner/repo
-// [file...]"), or one chunk of a model from a consumer that serves it, through a bridge ("pull -bridge host:port
-// -model ID -chunk N"). Every file is checked against the size and hash its source lists, and a rerun resumes a
-// cut-off download and skips the files in place.
+// [file...]"), one layer range of a GGUF model there, cut out of its files as they are fetched ("pull -layers a:b
+// owner/repo [file...]"), or one chunk of a model from a consumer that serves it, through a bridge ("pull -bridge
+// host:port -model ID -chunk N"). Every whole file is checked against the size and hash its source lists, and a rerun
+// resumes a cut-off download and skips the files in place.
 package main
 
 import (
@@ -25,14 +26,19 @@ import (
 )
 
 const usage = `usage: pull [-out dir] owner/repo [file...]
+       pull -layers a:b|i/n [-model-id ID] [-out dir] owner/repo [file...]
        pull -bridge host:port -list
        pull -bridge host:port -model ID -chunk N [-out dir]
 
 owner/repo is a public Hugging Face repo. Without files it is downloaded whole; with them, only the files of those
 names or patterns ('*Q4_K_M*.gguf'), since a GGUF repo holds every quantization. A model dir takes two pulls into one
 -out: the .gguf, and the config.json, tokenizer.json, tokenizer_config.json and chat_template.jinja of the repo it
-was made from. With -bridge, -list shows the models the bridge hosts with their chunk numbers; -model and -chunk
-download that chunk (counted from 1, in layer order) from a consumer that serves it, through the bridge.
+was made from. With -layers, the GGUF model among the files (one .gguf, or the files of one split model) is not
+downloaded: only the bytes of layers [a,b), or of chunk i of n equal ones as split -n cuts them, are fetched and
+written as model.gguf, the chunk file split would cut, which a consumer hosts as it is. No hash covers a part of a
+file, so those bytes are vouched for by TLS and the Hub alone. With -bridge, -list shows the models the bridge hosts
+with their chunk numbers; -model and -chunk download that chunk (counted from 1, in layer order) from a consumer that
+serves it, through the bridge.
 
 `
 
@@ -40,6 +46,8 @@ download that chunk (counted from 1, in layer order) from a consumer that serves
 type config struct {
 	Repo   string        // owner/repo on Hugging Face
 	Files  []string      // names or patterns of its files to pull; none: all of them
+	Layers hub.Layers    // the layer range to cut out of the repo's GGUF model; zero: the files as they are
+	ID     string        // the model id that chunk carries; empty: the model file's name
 	Bridge string        // host:port of a bridge
 	List   bool          // list what the bridge hosts instead of pulling
 	Model  string        // id of the model whose chunk to pull
@@ -71,7 +79,12 @@ func parse(args []string, errOut io.Writer) (config, error) {
 	var cfg config
 	fs := flag.NewFlagSet("pull", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fs.StringVar(&cfg.Out, "out", "", "output dir (default models/<repo name>, or models/<model>-chunk<N> with -bridge)")
+	fs.StringVar(&cfg.Out, "out", "", "output dir (default models/<repo name>, with -layers models/<repo name>-layers<a>-<b> or -chunk<i>of<n>,\nwith -bridge models/<model>-chunk<N>)")
+	fs.Func("layers", "fetch only this layer range of the repo's GGUF model, as the chunk file model.gguf: a:b for layers [a,b),\nor i/n for chunk i (from 1) of n equal ones", func(s string) (err error) {
+		cfg.Layers, err = hub.ParseLayers(s)
+		return err
+	})
+	fs.StringVar(&cfg.ID, "model-id", "", "with -layers: the model id the chunk carries, which its consumer reports (default: the model file's name)")
 	fs.StringVar(&cfg.Bridge, "bridge", "", "host:port of a bridge: pull through it, from a consumer, instead of from Hugging Face")
 	fs.BoolVar(&cfg.List, "list", false, "with -bridge: list its models with their chunk numbers, layer ranges and consumers")
 	fs.StringVar(&cfg.Model, "model", "", "with -bridge: id of the model to pull a chunk of")
@@ -96,9 +109,13 @@ func parse(args []string, errOut io.Writer) (config, error) {
 // resolve checks the flags and the remaining arguments against each other, takes the repo and the files to pull from
 // them and fills in the default output dir.
 func (c *config) resolve(args []string) error {
+	cut := c.Layers != hub.Layers{}
 	if c.Bridge == "" {
 		if c.List || c.Model != "" || c.Chunk != 0 {
 			return errors.New("-list, -model and -chunk need -bridge")
+		}
+		if c.ID != "" && !cut {
+			return errors.New("-model-id needs -layers")
 		}
 		if len(args) == 0 {
 			return errors.New("want owner/repo")
@@ -108,10 +125,19 @@ func (c *config) resolve(args []string) error {
 			return fmt.Errorf("%q is not owner/repo", args[0])
 		}
 		c.Repo, c.Files = args[0], append([]string(nil), args[1:]...) // nil when there are none
-		if c.Out == "" {
+		switch {
+		case c.Out != "":
+		case c.Layers.Of > 0: // each range its own dir: they all hold a model.gguf
+			c.Out = filepath.Join("models", fmt.Sprintf("%s-chunk%dof%d", name, c.Layers.Chunk, c.Layers.Of))
+		case cut:
+			c.Out = filepath.Join("models", fmt.Sprintf("%s-layers%d-%d", name, c.Layers.L0, c.Layers.L1))
+		default:
 			c.Out = filepath.Join("models", name)
 		}
 		return nil
+	}
+	if cut || c.ID != "" {
+		return errors.New("-layers and -model-id are for a Hugging Face repo, not with -bridge")
 	}
 	if len(args) != 0 {
 		return fmt.Errorf("unexpected argument %q with -bridge", args[0])
