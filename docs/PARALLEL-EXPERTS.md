@@ -52,9 +52,10 @@ Rounds a token are at most these, since a layer makes one round however many of 
 follows the text (least recently used goes), and a fixed set will miss more. By how much is not known.
 
 A round costs a round trip, and one more stage in the ring costs one crossing. So between machines the same distance
-apart, parallel experts beat a longer ring only below half a round a token. Within one site against a ring across
-sites the picture turns: at a guessed 0.5 ms a round and the 17 ms a crossing of the Flash-Next run of 2026-11-21, the
-break-even is some 30 rounds a token. At 6 rounds a token that is 3 ms on one site and 200 ms across those four hosts.
+apart, parallel experts beat a longer ring only below half a round a token, and the stops make that less. Within one
+site against a ring across sites the picture turns: at a guessed 0.5 ms a round, the 17 ms a crossing of the
+Flash-Next run of 2026-11-21 and the stops above, the break-even is 18 rounds a token on the 35B-A3B's 40 layers and
+15 on Flash-Next's 48. At 6 rounds a token the rounds alone are 3 ms on one site and 200 ms across those four hosts.
 
 What it buys is capacity:
 
