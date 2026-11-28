@@ -7,33 +7,49 @@ import (
 	"splitmeshai/internal/wire"
 )
 
-// serverAPI is the Bridge service a server connection sees: the pull service plus sessions, administration, and the
+// client is what the Bridge service of one connection works with: the peer, the connection's number, which its
+// sessions and downloads belong to, and a context that ends with the connection.
+type client struct {
+	b      *Bridge
+	peer   auth.Peer
+	connID uint64
+	ctx    context.Context
+}
+
+// serverAPI is the Bridge service a server connection sees: sessions, the pull service, administration, and the
 // routed experts' reports and steering.
-type serverAPI struct{ pullAPI }
+type serverAPI struct {
+	*client
+	sessionAPI
+	pullAPI
+}
+
+// sessionAPI is the Bridge service an app connection sees: its own sessions, and nothing of the network they run on.
+type sessionAPI struct{ *client }
 
 // Run starts a session.
-func (a *serverAPI) Run(args wire.RunArgs, r *wire.RunReply) (err error) {
+func (a *sessionAPI) Run(args wire.RunArgs, r *wire.RunReply) (err error) {
 	*r, err = a.b.start(a.ctx, a.connID, args)
 	return err
 }
 
 // Next long-polls a session for its tokens.
-func (a *serverAPI) Next(args wire.NextArgs, r *wire.NextReply) (err error) {
+func (a *sessionAPI) Next(args wire.NextArgs, r *wire.NextReply) (err error) {
 	*r, err = a.b.next(a.ctx, a.connID, args)
 	return err
 }
 
 // Free ends a session of this connection; an unknown one is no error.
-func (a *serverAPI) Free(session uint64, _ *wire.Empty) error {
-	if r := a.b.sessions.get(session); r != nil && r.owner == a.connID {
-		a.b.free(session)
+func (a *sessionAPI) Free(session wire.SessionID, _ *wire.Empty) error {
+	if r := a.b.sessions.get(uint64(session)); r != nil && r.owner == a.connID {
+		a.b.free(uint64(session))
 	}
 	return nil
 }
 
 // Keep ends the run of a session of this connection and keeps its state on its consumers, for a Run that continues it.
-func (a *serverAPI) Keep(session uint64, r *wire.KeepReply) (err error) {
-	*r, err = a.b.keep(a.ctx, a.connID, session)
+func (a *sessionAPI) Keep(session wire.SessionID, r *wire.KeepReply) (err error) {
+	*r, err = a.b.keep(a.ctx, a.connID, uint64(session))
 	return err
 }
 
@@ -71,14 +87,8 @@ func (a *serverAPI) Events(args wire.EventsArgs, r *wire.EventsReply) error {
 	return nil
 }
 
-// pullAPI is the Bridge service a pull connection sees: the composition and the download relay only. ctx ends with
-// the connection.
-type pullAPI struct {
-	b      *Bridge
-	peer   auth.Peer
-	connID uint64
-	ctx    context.Context
-}
+// pullAPI is the Bridge service a pull connection sees: the composition and the download relay only.
+type pullAPI struct{ *client }
 
 // Composition reports everything the bridge knows of the network.
 func (a *pullAPI) Composition(_ wire.Empty, r *wire.Composition) error {

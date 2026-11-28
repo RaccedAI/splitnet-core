@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -78,19 +79,65 @@ func TestFrame(t *testing.T) {
 // pair is two connected ends, each serving with its own handler.
 func pair(t *testing.T, a, b func(*Conn, *Msg)) (*Conn, *Conn) {
 	t.Helper()
+	return pairOf(t, NewConn, a, b)
+}
+
+// pairOf is pair with the ends that wrap makes: NewConn's, or NewJSONConn's.
+func pairOf(t *testing.T, wrap func(net.Conn) *Conn, a, b func(*Conn, *Msg)) (*Conn, *Conn) {
+	t.Helper()
 	ca, cb := net.Pipe()
-	x, y := NewConn(ca), NewConn(cb)
+	x, y := wrap(ca), wrap(cb)
 	go x.Serve(func(m *Msg) { a(x, m) })
 	go y.Serve(func(m *Msg) { b(y, m) })
 	t.Cleanup(func() { x.Close(nil); y.Close(nil) })
 	return x, y
 }
 
+// A connection does the same whichever way its messages are written.
 func TestConn(t *testing.T) {
+	t.Run("gob", func(t *testing.T) { testConn(t, NewConn) })
+	t.Run("json", func(t *testing.T) { testConn(t, NewJSONConn) })
+}
+
+// What a browser reads and writes: a message without what it does not set, a session's number and a seed as strings
+// of digits, since they do not fit a number of JavaScript's, and a frame as base64.
+func TestJSON(t *testing.T) {
+	const big = 1<<63 | 12345 // far above 2^53
+	for want, v := range map[string]any{
+		`{"Ping":true}`:        &Msg{Ping: true},
+		`{"Re":7,"Ping":true}`: &Msg{Re: 7, Ping: true},
+		`{"To":"n2","Relay":{"Session":"9223372036854788153","Frame":"AQID"}}`: &Msg{To: "n2", Relay: &Relay{Session: big, Frame: []byte{1, 2, 3}}},
+		`{"MoE":{}}`: &Msg{MoE: &MoECall{}},
+		`{"Session":"7","Model":"","Tokens":[1],"Temp":0.7,"TopP":0,"TopK":0,"Seed":"-5","Step0":0,"Stop":null,"MaxNew":1,"MaxToken":0,"At":0,"Marks":null}`: RunArgs{Session: 7, Tokens: []int32{1}, Sampling: Sampling{Temp: 0.7, Seed: -5, MaxNew: 1}},
+	} {
+		if b, err := json.Marshal(v); err != nil || string(b) != want {
+			t.Errorf("%+v as JSON: %s, %v; want %s", v, b, err, want)
+		}
+	}
+	var m Msg
+	if err := json.Unmarshal([]byte(`{"From":"n1","Assigned":{"Session":"9223372036854788153","Busy":true}}`), &m); err != nil ||
+		m.From != "n1" || m.Assigned == nil || m.Assigned.Session != big || !m.Assigned.Busy {
+		t.Errorf("a message from JSON: %+v, %v", m, err)
+	}
+	if err := json.Unmarshal([]byte(`{"Assigned":{"Session":5}}`), &m); err == nil {
+		t.Error("a session that is a bare number in a message: want an error")
+	}
+	for _, in := range []string{`"9223372036854788153"`, `9223372036854788153`} {
+		var id SessionID
+		if err := json.Unmarshal([]byte(in), &id); err != nil || id != big {
+			t.Errorf("the session %s as a call's argument: %d, %v", in, id, err)
+		}
+	}
+	if err := json.Unmarshal([]byte(`"seven"`), new(SessionID)); err == nil {
+		t.Error("a session that is no number: want an error")
+	}
+}
+
+func testConn(t *testing.T, wrap func(net.Conn) *Conn) {
 	var mu sync.Mutex
 	var seen []uint64
 	handled := 0
-	x, y := pair(t, func(*Conn, *Msg) {}, func(c *Conn, m *Msg) {
+	x, y := pairOf(t, wrap, func(*Conn, *Msg) {}, func(c *Conn, m *Msg) {
 		mu.Lock()
 		handled++
 		mu.Unlock()

@@ -2,6 +2,8 @@ package wire
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -34,11 +36,12 @@ const (
 )
 
 // Sampling is how the head turns its logits into tokens. The draw of step k depends on (Seed, k) alone, so a session
-// that replays another's tokens and starts at Step0 continues its sequence.
+// that replays another's tokens and starts at Step0 continues its sequence. As JSON the seed is a string of digits,
+// like a session's number (Msg).
 type Sampling struct {
 	Temp, TopP float32
 	TopK       int
-	Seed       int64
+	Seed       int64   `json:",string"`
 	Step0      int     // steps taken before this session: its first token is step Step0
 	Stop       []int32 // ids that end the generation
 	MaxNew     int     // most tokens to generate
@@ -53,12 +56,22 @@ type Sampling struct {
 // (Assign.Marks). At > 0 continues the session Session that Keep kept, on the path it ran on, from one of the marks or
 // the end that Keep reported: Tokens are what comes from position At on.
 type RunArgs struct {
-	Session uint64
+	Session uint64 `json:",string"`
 	Model   string
 	Tokens  []int32
 	Sampling
 	At    int
 	Marks []int
+}
+
+// SessionID is a session's number where it is the whole argument of a call (Bridge.Keep, Bridge.Free). As JSON it may
+// come as the Session fields do, a string of digits, or bare; gob sends and reads it as the unsigned integer it is.
+type SessionID uint64
+
+func (s *SessionID) UnmarshalJSON(b []byte) error {
+	n, err := strconv.ParseUint(strings.Trim(string(b), `"`), 10, 64)
+	*s = SessionID(n)
+	return err
 }
 
 // KeepReply is what a kept session can be continued from (RunArgs.At): the marks every stage holds, and End, the
@@ -105,7 +118,7 @@ type TokenEvent struct {
 
 // NextArgs long-polls a session for the tokens after the first After of them, waiting up to Wait (at most 30 s).
 type NextArgs struct {
-	Session uint64
+	Session uint64 `json:",string"`
 	After   int
 	Wait    time.Duration
 }

@@ -39,6 +39,8 @@ type Config struct {
 	MaxConcurrent    int   // generations at once; more get 429
 	Thinking         bool  // enable_thinking when the request does not say
 	Keep             int   // sessions the bridge keeps for this server after their requests, for later ones to continue (0: none)
+
+	Origins []string // origins besides the server's own whose pages may open the token socket; "*" is every one
 }
 
 // Server serves the API for one model through one bridge.
@@ -57,6 +59,7 @@ type Server struct {
 	bridge      *bridgeClient
 	keep        *keeper // nil: sessions are freed after their requests
 	sem         chan struct{}
+	sockets     chan struct{} // a place for each open token socket (tokens)
 	hub         *hub
 	bodyTimeout time.Duration // to receive a request body
 	replayPause time.Duration // before the first replay of a lost session; doubled for each one after
@@ -110,7 +113,8 @@ func newServer(cfg Config, tk *tok.Tokenizer, md modelFiles, tmpl chat.Template)
 	cfg.DefaultMaxTokens = min(cfg.DefaultMaxTokens, cfg.MaxTokensLimit)
 	host, _ := os.Hostname()
 	s := &Server{cfg: cfg, tk: tk, tmpl: tmpl, ids: specialIDs(tk, md.EOS), model: cfg.ModelID, nlayers: md.NLayers,
-		host: auth.SanitizeName(host), temp: 1, topP: 0.95, topK: 20, sem: make(chan struct{}, cfg.MaxConcurrent), hub: newHub(),
+		host: auth.SanitizeName(host), temp: 1, topP: 0.95, topK: 20, sem: make(chan struct{}, cfg.MaxConcurrent),
+		sockets: make(chan struct{}, maxSockets), hub: newHub(),
 		bodyTimeout: 30 * time.Second, replayPause: time.Second}
 	if md.hasGenDefaults {
 		s.temp, s.topP, s.topK = md.Temp, md.TopP, md.TopK
@@ -129,6 +133,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.chatCompletions)
 	mux.HandleFunc("POST /v1/completions", s.completions)
+	mux.HandleFunc("GET /v1/tokens", s.tokens)
 	mux.HandleFunc("GET /v1/models", s.models)
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("GET /v1/network", s.network)
@@ -171,6 +176,9 @@ func (s *Server) Run(ctx context.Context) error {
 			srv.Close() // SSE streams that did not end in time
 		}
 		cancel()
+		for range cap(s.sockets) { // Shutdown waits for no token socket: each ends with ctx, and gives its place back
+			s.sockets <- struct{}{}
+		}
 	}
 	stopPolling()
 	<-polled

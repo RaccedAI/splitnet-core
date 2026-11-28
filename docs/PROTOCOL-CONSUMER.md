@@ -14,7 +14,7 @@ A consumer accepts no connection. It dials its bridge, and has one UDP socket (`
 | The consumers next to it | Sealed datagrams | Frames of up to 64 KiB |
 
 With `-direct=false` there is no socket, and every frame takes the bridge. A consumer that only seeds files has none
-either.
+either, and neither has one in a browser ([In a browser](#in-a-browser)).
 
 ## On the bridge connection
 
@@ -193,6 +193,23 @@ SHA-256: `model.gguf`, its layer range as `split` would write it, and those of `
 out once, after the start, and a `Manifest` waits for them. `Read{Name, Off, Len}` returns up to 1 MiB of one file; a
 short answer is the file's end. With `-seed-only` a consumer does only this: it says so in `Info.Seed`, loads no
 weights and refuses every `Assign`.
+
+## In a browser
+
+A page can be a consumer through its bridge's WebSocket port ([PROTOCOL-BRIDGE.md](PROTOCOL-BRIDGE.md), For browsers):
+the same messages as JSON, and the frames the same bytes, in base64. This implementation has no such consumer, only
+the way in for one. What a browser lacks sets it apart:
+
+- **No UDP socket.** It announces nothing and gets no `Link`. Every frame it sends is a `Msg{To: Succ, Relay}`, and
+  every frame it gets comes from the bridge.
+- **No 64-bit numbers.** A session's number and `Seed` come as strings of digits, and the session is 64 bits in a
+  frame as well: a number of JavaScript's holds neither. A head draws from the whole seed and the step, as above, or
+  its tokens are not those of another head with that seed.
+- **Its own clock.** The three times of a hop record are Unix time in nanoseconds on the other consumers, and the
+  server takes the time between two consumers from them (`link_ns`). A page that counts from elsewhere makes those
+  two numbers of its neighbours wrong, and no others.
+- **Slowed timers.** A tab in the background may not send for 20 s by a timer. The bridge probes every 5 s: answering
+  each probe is enough.
 
 ## Limits
 

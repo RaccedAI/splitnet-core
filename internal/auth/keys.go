@@ -4,7 +4,8 @@
 // authorized keys file for that role or is the bridge host's own key; otherwise it records a connection request its
 // operator can approve. A client trusts the bridge only if the bridge presents the client's own key (a bridge on the
 // same host) or the key pinned for that address in the client's known_bridges file, which pins the first key an
-// address presents (trust on first use, like ssh's known_hosts).
+// address presents (trust on first use, like ssh's known_hosts). A page in a browser can present no certificate: on
+// the bridge's WebSocket port it signs a challenge with its key instead (AdmitWS), and is let in by the same rules.
 package auth
 
 import (

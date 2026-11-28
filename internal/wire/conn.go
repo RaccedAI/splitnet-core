@@ -3,6 +3,7 @@ package wire
 import (
 	"context"
 	"encoding/gob"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,12 +29,16 @@ func (e RemoteError) Error() string { return string(e) }
 // ErrOverflow closes a connection whose peer does not read as fast as it is sent to.
 var ErrOverflow = errors.New("wire: the connection's send queue is full")
 
-// Conn is one end of a duplex stream of messages: a gob stream each way. Sends go through a bounded queue and one
-// writer, so a slow peer blocks nobody but itself and is dropped when its queue fills; inbound messages are handed to
-// Serve's handler one at a time, in order. A quiet connection carries heartbeats both ways, and one that goes silent
-// is closed.
+// Conn is one end of a duplex stream of messages: a gob stream each way, or a stream of JSON documents to a browser
+// (NewJSONConn). Sends go through a bounded queue and one writer, so a slow peer blocks nobody but itself and is
+// dropped when its queue fills; inbound messages are handed to Serve's handler one at a time, in order. A quiet
+// connection carries heartbeats both ways, and one that goes silent is closed.
 type Conn struct {
 	c      net.Conn
+	enc    interface{ Encode(any) error }
+	dec    interface{ Decode(any) error }
+	lr     *io.LimitedReader // what dec reads: set to max before every message, which so has a largest size
+	max    int64
 	out    chan *Msg
 	queued atomic.Int64
 	last   atomic.Pointer[Msg] // the message after which the writer hangs up (Goodbye)
@@ -48,7 +53,22 @@ type Conn struct {
 
 // NewConn wraps an established connection and starts its writer. Nothing is read until Serve.
 func NewConn(c net.Conn) *Conn {
-	w := &Conn{c: c, out: make(chan *Msg, queueLen), done: make(chan struct{}), calls: map[uint64]chan *Msg{}}
+	lr := &io.LimitedReader{R: c}
+	return newConn(c, gob.NewEncoder(c), gob.NewDecoder(lr), lr, MaxMsg+4096) // the decoder reads ahead by up to a buffer
+}
+
+// NewJSONConn is NewConn for a bridge's WebSocket, which has a browser at its other end: the same messages, each a
+// JSON document (docs/PROTOCOL-BRIDGE.md).
+//
+// ponytail: a frame rides in its message as base64, a third longer and read three times over; a binary WebSocket
+// message per frame when a browser consumer's prompt passes are what holds a session up.
+func NewJSONConn(c net.Conn) *Conn {
+	lr := &io.LimitedReader{R: c}
+	return newConn(c, json.NewEncoder(c), json.NewDecoder(lr), lr, MaxJSON)
+}
+
+func newConn(c net.Conn, enc interface{ Encode(any) error }, dec interface{ Decode(any) error }, lr *io.LimitedReader, max int64) *Conn {
+	w := &Conn{c: c, enc: enc, dec: dec, lr: lr, max: max, out: make(chan *Msg, queueLen), done: make(chan struct{}), calls: map[uint64]chan *Msg{}}
 	go w.write()
 	return w
 }
@@ -65,7 +85,6 @@ func weight(m *Msg) int64 {
 }
 
 func (w *Conn) write() {
-	enc := gob.NewEncoder(w.c)
 	t := time.NewTimer(heartbeat)
 	defer t.Stop()
 	ping := &Msg{Ping: true}
@@ -78,7 +97,7 @@ func (w *Conn) write() {
 			return
 		}
 		w.c.SetWriteDeadline(time.Now().Add(writeTimeout))
-		err := enc.Encode(m)
+		err := w.enc.Encode(m)
 		w.queued.Add(-weight(m)) // it counted until it was written
 		if err != nil || m == w.last.Load() {
 			w.Close(err)
@@ -91,13 +110,11 @@ func (w *Conn) write() {
 // Serve reads messages until the connection ends, and returns why. Answers go to their calls; everything else goes
 // to handle, which must not block: it runs between two reads.
 func (w *Conn) Serve(handle func(*Msg)) error {
-	lr := &io.LimitedReader{R: w.c}
-	dec := gob.NewDecoder(lr)
 	for {
-		lr.N = MaxMsg + 4096 // the decoder reads ahead by up to a buffer
+		w.lr.N = w.max
 		w.c.SetReadDeadline(time.Now().Add(readIdle))
 		m := new(Msg)
-		if err := dec.Decode(m); err != nil {
+		if err := w.dec.Decode(m); err != nil {
 			w.Close(err)
 			<-w.done
 			return w.err

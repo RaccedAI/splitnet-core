@@ -1,6 +1,7 @@
 // bridge is the meeting point of a network: it admits consumers, servers, pull clients and peer bridges on one TLS
 // port, pins sessions to consumer groups, helps their consumers link up directly (it answers STUN on the UDP port of
-// the same number), relays the frames of those that have no direct link, and relays chunk downloads.
+// the same number), relays the frames of those that have no direct link, and relays chunk downloads. With -ws it also
+// takes pages in a browser, over WebSocket.
 package main
 
 import (
@@ -22,6 +23,8 @@ import (
 func main() {
 	listen := flag.String("listen", ":7100", "listen address for consumers, servers, pull clients and peer bridges (TCP), and for the "+
 		"consumers' STUN requests (UDP)")
+	wsListen := flag.String("ws", "", "listen address for pages in a browser, which reach the bridge over WebSocket as an app (sessions on tokens "+
+		"of their own tokenizer) or as a consumer; none by default. Plain HTTP: off this machine, put a proxy that speaks TLS in front")
 	keyFile := flag.String("key", auth.KeyFile, "this host's key file, created if missing: the bridge presents it to peers and admits it without listing")
 	authorized := flag.String("authorized-keys", auth.AuthorizedFile, "keys admitted, one per line (read on every connection, appended on approval)")
 	pass := flag.Int("pass", 128, "prompt tokens per pass through the pipeline")
@@ -80,6 +83,18 @@ func main() {
 	defer stop()
 	for _, addr := range peers {
 		go b.Peer(ctx, addr)
+	}
+	if *wsListen != "" {
+		wln, err := net.Listen("tcp", *wsListen)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("browsers reach the bridge at ws://%s%s{app,consumer}", wln.Addr(), auth.WSPath)
+		go func() {
+			if err := b.ServeWS(ctx, wln); err != nil && ctx.Err() == nil {
+				log.Fatal(err)
+			}
+		}()
 	}
 	if err := b.Serve(ctx, ln); err != nil && ctx.Err() == nil {
 		log.Fatal(err)

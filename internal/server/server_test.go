@@ -111,7 +111,7 @@ func TestNew(t *testing.T) {
 	}
 }
 
-// Run serves until its context ends, then shuts down even with an event stream open.
+// Run serves until its context ends, then shuts down even with an event stream and a token socket open.
 func TestRun(t *testing.T) {
 	fb := newFake(t)
 	s, _ := newTest(t, fb, nil)
@@ -137,6 +137,7 @@ func TestRun(t *testing.T) {
 	if line, _ := bufio.NewReader(resp.Body).ReadString('\n'); !strings.Contains(line, kindHello) {
 		t.Fatalf("first line %q", line)
 	}
+	sock := dialTokens(t, "http://"+s.cfg.Listen) // net/http's Shutdown knows nothing of it
 	cancel()
 	select {
 	case err := <-ran:
@@ -145,5 +146,8 @@ func TestRun(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return")
+	}
+	if _, err := sock.c.Read(make([]byte, 1)); err == nil {
+		t.Error("the token socket is still open after Run")
 	}
 }

@@ -8,34 +8,38 @@ import "time"
 // To names the node a message is for when that is not the receiver itself: a bridge passes it on to its own consumer,
 // to the peer bridge the node id names, or to the session's home bridge. From is the node a relayed message came from,
 // set by the bridge that took it from its consumer, never by the consumer.
+//
+// The json tags are for a browser, which gets these messages as JSON (NewJSONConn): what a message does not set is
+// left out of it, and a session's number is a string of digits there, since servers pick it at random among 64 bits
+// and a number of JavaScript's is exact only up to 2^53. gob reads no tags.
 type Msg struct {
-	ID, Re   uint64
-	Err      string // of a call that failed; without Re: why the sender hangs up
-	From, To string
-	Ping     bool // nothing else: the heartbeat of a quiet connection, or with an ID a probe to answer (Conn.Ping)
+	ID, Re   uint64 `json:",omitempty"`
+	Err      string `json:",omitempty"` // of a call that failed; without Re: why the sender hangs up
+	From, To string `json:",omitempty"`
+	Ping     bool   `json:",omitempty"` // nothing else: the heartbeat of a quiet connection, or with an ID a probe to answer (Conn.Ping)
 
-	Hello    *Hello
-	Welcome  *Welcome
-	Announce *Announce
-	Registry *Registry
-	Assign   *Assign
-	Assigned *Assigned
-	End      *End
-	Keep     *Keep
-	Kept     *Kept
-	Relay    *Relay
-	Token    *Token
-	Progress *Progress
-	Fail     *Fail
-	Link     *Link
-	Links    *Links
-	MoE      *MoECall // a call, answered with Stats
-	Steer    *Steer   // a call, answered with Stats: the report after the steering
-	Stats    *MoE
-	Manifest *ManifestCall
-	Files    *Manifest
-	Read     *ReadArgs
-	Data     *ReadReply
+	Hello    *Hello        `json:",omitempty"`
+	Welcome  *Welcome      `json:",omitempty"`
+	Announce *Announce     `json:",omitempty"`
+	Registry *Registry     `json:",omitempty"`
+	Assign   *Assign       `json:",omitempty"`
+	Assigned *Assigned     `json:",omitempty"`
+	End      *End          `json:",omitempty"`
+	Keep     *Keep         `json:",omitempty"`
+	Kept     *Kept         `json:",omitempty"`
+	Relay    *Relay        `json:",omitempty"`
+	Token    *Token        `json:",omitempty"`
+	Progress *Progress     `json:",omitempty"`
+	Fail     *Fail         `json:",omitempty"`
+	Link     *Link         `json:",omitempty"`
+	Links    *Links        `json:",omitempty"`
+	MoE      *MoECall      `json:",omitempty"` // a call, answered with Stats
+	Steer    *Steer        `json:",omitempty"` // a call, answered with Stats: the report after the steering
+	Stats    *MoE          `json:",omitempty"`
+	Manifest *ManifestCall `json:",omitempty"`
+	Files    *Manifest     `json:",omitempty"`
+	Read     *ReadArgs     `json:",omitempty"`
+	Data     *ReadReply    `json:",omitempty"`
 }
 
 // Hello opens a connection, as a call: a consumer says what it hosts, a bridge that it peers. The answer is a Welcome,
@@ -97,7 +101,7 @@ type Registry struct {
 // session's runs, 0 for its first and one more for each continue: every frame carries it, and a stage drops the frames
 // of another run.
 type Assign struct {
-	Session     uint64
+	Session     uint64 `json:",string"`
 	Home        string // the bridge that runs the session, as the forwarding bridge fills it in
 	Index       int
 	Pred, Succ  string
@@ -116,27 +120,27 @@ const MaxMarks = 2
 // Assigned answers an Assign, from the stage in From: Err "" says the stage is ready, Busy that it is at its session
 // limit.
 type Assigned struct {
-	Session uint64
+	Session uint64 `json:",string"`
 	Busy    bool
 	Err     string
 }
 
 // End ends a session on a stage, which frees its state.
 type End struct {
-	Session uint64
+	Session uint64 `json:",string"`
 	Why     string
 }
 
 // Keep ends a session's run on a stage without freeing its state, so that a later Assign with At can continue it. The
 // stage answers with Kept.
 type Keep struct {
-	Session uint64
+	Session uint64 `json:",string"`
 }
 
 // Kept answers a Keep, from the stage in From: the position its state is at, and the positions of the marks it holds
 // (ascending, none past Pos). Err says why the stage keeps nothing; its state is gone then.
 type Kept struct {
-	Session uint64
+	Session uint64 `json:",string"`
 	Pos     int
 	Marks   []int
 	Err     string
@@ -145,7 +149,7 @@ type Kept struct {
 // Relay carries a frame for the stage To through the bridges, when the two stages have no direct link or the frame is
 // too large for it. The home bridge feeds a session's tokens to its first stage the same way.
 type Relay struct {
-	Session uint64
+	Session uint64 `json:",string"`
 	Frame   []byte
 }
 
@@ -162,7 +166,7 @@ type HopRec struct {
 // Token is the head's report of a sampled token: the session's Step-th, with the records of every pass since the
 // token before. Why is set when it is the last one (WhyStop: this token is a stop id; WhyLength).
 type Token struct {
-	Session uint64
+	Session uint64 `json:",string"`
 	Step    int
 	ID      int32
 	Why     string
@@ -172,14 +176,14 @@ type Token struct {
 // Progress is the head's report that a pass of the prompt went through, which tells the home bridge that the session
 // is alive during a long prompt.
 type Progress struct {
-	Session uint64
+	Session uint64 `json:",string"`
 	Pos     int
 }
 
 // Fail ends a session from below: a stage could not run it (Node, Err), or a bridge lost the node. Lost says a new
 // session may fare better.
 type Fail struct {
-	Session uint64
+	Session uint64 `json:",string"`
 	Node    string
 	Err     string
 	Lost    bool

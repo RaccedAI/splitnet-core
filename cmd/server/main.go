@@ -37,6 +37,11 @@ func main() {
 	flag.BoolVar(&cfg.Thinking, "thinking", false, "think before answering when a request does not say (enable_thinking)")
 	flag.IntVar(&cfg.Keep, "keep", 8, "finished sessions the bridge keeps for this server, so that a request repeating one's "+
 		"conversation continues it instead of running the whole prompt (0: none)")
+	flag.Func("origins", "origins besides this server's own whose pages may open the token socket (/v1/tokens), separated by commas, "+
+		"e.g. https://app.example.org; * for every one", func(s string) error {
+		cfg.Origins = strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' })
+		return nil
+	})
 	flag.Parse()
 	if cfg.ModelDir == "" {
 		log.Fatal("-model is required")

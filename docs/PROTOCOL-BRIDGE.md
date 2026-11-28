@@ -1,28 +1,30 @@
 # Bridge protocol
 
-What a server and a consumer speak to their bridge. The code is `internal/bridge`; admission is `internal/auth`, and
-every type on the wire is in `internal/wire`. The other components: [PROTOCOL-SERVER.md](PROTOCOL-SERVER.md),
-[PROTOCOL-CONSUMER.md](PROTOCOL-CONSUMER.md).
+What a server and a consumer speak to their bridge, and what a page in a browser does. The code is `internal/bridge`;
+admission is `internal/auth`, and every type on the wire is in `internal/wire`. The other components:
+[PROTOCOL-SERVER.md](PROTOCOL-SERVER.md), [PROTOCOL-CONSUMER.md](PROTOCOL-CONSUMER.md).
 
-A bridge listens on one address (`-listen`, `:7100`):
+A bridge listens on one address (`-listen`, `:7100`), and on a second one for browsers when it is given one (`-ws`):
 
 | Port | Speaks | To |
 |---|---|---|
-| TCP | TLS 1.3, then Go's `net/rpc` | Servers, pull clients |
+| TCP | TLS 1.3, then Go's `net/rpc` | Servers, pull clients, apps |
 | TCP | TLS 1.3, then a stream of messages | Consumers, peer bridges |
 | UDP, the same number | STUN | Consumers, which learn the address their UDP socket sends from |
+| TCP, `-ws` | HTTP, then a WebSocket of JSON messages | Pages in a browser: apps and consumers ([For browsers](#for-browsers-websocket)) |
 
-Both TCP protocols are `encoding/gob`, so the structs of `internal/wire` are the schema, and their comments say what
-every field means. gob drops a field its reader does not know and leaves one its writer did not send at zero. That is
-how builds mix: a field added later reads as zero from an older peer, which is its value for "as before".
+Both protocols of the TLS port are `encoding/gob`, so the structs of `internal/wire` are the schema, and their
+comments say what every field means. gob drops a field its reader does not know and leaves one its writer did not send
+at zero. That is how builds mix: a field added later reads as zero from an older peer, which is its value for "as
+before". The WebSocket port carries the same structs as JSON.
 
 ## Admission
 
-Every TCP connection starts the same way, whatever its role.
+Every connection to the TLS port starts the same way, whatever its role.
 
 1. **TLS 1.3**, each side with a self-signed certificate of its ed25519 key. Of a certificate only the key and the
-   common name are read. The client's common name is `<role>@<hostname>`, the role one of `consumer`, `server`, `pull`
-   and `bridge`.
+   common name are read. The client's common name is `<role>@<hostname>`, the role one of `consumer`, `server`, `pull`,
+   `app` and `bridge`.
 2. **The client checks the bridge's key.** It must be the client's own (one user's processes on one machine), or the
    key that `known_bridges` pins for the address dialed. An address without a line there gets one: the key it shows.
 3. **The bridge sends one byte**: `1` admitted, `2` pending, `0` refused. After `2` and `0` it closes.
@@ -40,7 +42,8 @@ which a key gets `0`.
 ## For servers: the `Bridge` service
 
 An admitted `server` connection is a `net/rpc` connection (gob codec) on which the server calls and the bridge
-answers. Calls may overlap. A `pull` connection has the last four methods only.
+answers. Calls may overlap. A `pull` connection has the last four methods only, and an `app` connection the first
+four: an app runs sessions on tokens of its own tokenizer, as a server does, and has nothing else of one.
 
 | Method | Argument | Reply | What |
 |---|---|---|---|
@@ -62,14 +65,14 @@ A session belongs to the connection that started it: to any other its number is 
 it does nothing. When the connection closes, the bridge frees its sessions, kept ones too.
 
 **Run.** `Session` is the server's name for the session: a random number, not 0, that no session on the bridge has.
-`Model` "" is the only hosted one. `Tokens` are 1 to 65536 ids. `Sampling` is for the last stage, which samples: `Temp`,
-`TopP` (1 at most), `TopK` (0 to 1048576), `Seed`, `Stop` (the ids that end the generation), `MaxNew` (1 to 65536),
-`MaxToken` (ids from it up are never sampled: 0 for no such limit, the model's vocabulary at most) and `Step0` (the
-tokens sampled before this session, in a replay). The bridge picks a path: the chain of layer ranges with the fewest
-hops, and on each range the consumer with the fewest sessions, one of its own before a peer's. It sends each an
-`Assign` and waits up to 10 s for all to answer; a consumer that answers busy is routed around. Only then does it feed
-the tokens to the first stage. Run returns the model and the path, the consumers' ids in order, once the tokens are on
-their way.
+`Model` "" is the only hosted one. `Tokens` are 1 to 65536 ids. `Sampling` is for the last stage, which samples: `Temp`
+(no infinity), `TopP` (1 at most), `TopK` (0 to 1048576), `Seed`, `Stop` (the ids that end the generation), `MaxNew`
+(1 to 65536), `MaxToken` (ids from it up are never sampled: 0 for no such limit, the model's vocabulary at most) and
+`Step0` (the tokens sampled before this session, in a replay). The bridge picks a path: the chain of layer ranges with
+the fewest hops, and on each range the consumer with the fewest sessions, one of its own before a peer's. It sends each
+an `Assign` and waits up to 10 s for all to answer; a consumer that answers busy is routed around. Only then does it
+feed the tokens to the first stage. Run returns the model and the path, the consumers' ids in order, once the tokens
+are on their way.
 
 **Next.** It returns the tokens after the first `After`, at once when there are any or the session is done, else when
 one arrives or `Wait` is over (30 s at most, and by default): an empty reply means ask again. `After` also
@@ -202,6 +205,105 @@ and their addresses are of one reach (this host, a private network, the internet
 as text waits. Two behind NATs both send at once (`Method` `stun`), and two behind one public address also get each
 other's `Local` address. Every session start sends these again: that changes nothing for a link that is up, and has a
 failed one tried again.
+
+## For browsers: WebSocket
+
+A page in a browser can show no certificate and speaks no gob. With `-ws` the bridge listens on a second port, plain
+HTTP, where a page opens a WebSocket and speaks what a peer of its role speaks on the TLS port, as JSON:
+
+| Path | The page is | It speaks |
+|---|---|---|
+| `/ws/app` | An app: it has the tokenizer, and runs sessions on token ids | `Run`, `Next`, `Keep` and `Free` of the `Bridge` service |
+| `/ws/consumer` | A consumer: it hosts layers | The message stream |
+
+Every message is one JSON document, sent as text. A request there that is no WebSocket handshake gets a 426, and the
+path of another role a 404: a server, a pull client and a bridge have the TLS port.
+
+**Admission.** The bridge speaks first:
+
+```
+bridge  {"Challenge": "<32 random bytes, base64>", "Key": "<the bridge's key>"}
+page    {"Key": "<its ed25519 key, base64>", "Host": "<a name>", "Sig": "<its signature, base64>"}
+bridge  {"Verdict": 1}
+```
+
+`Sig` is the signature, by the page's key, of the text `splitmesh ws 1 <role> <Key> <Challenge>`: one space between
+each two, the role of the path, and the two values as the bridge sent them. The verdict is the TLS port's, `1`
+admitted, `2` pending, `0` refused, and after `2` and `0` the bridge closes. All else is the TLS port's too: the
+bridge admits a key that `authorized_keys` lists for the role, any other becomes a connection request, and the page
+connects again every 2 s. The limits are those above, and 4 KiB for the page's message. The bridge names the peer
+`<host of the page's origin>@<Host>`: a page chooses its name and cannot choose its origin, so the origin is what an
+admin can go by.
+
+With WebCrypto:
+
+```js
+// Keep the keys: IndexedDB stores a CryptoKey, and one that cannot be taken out of the browser at that.
+const keys = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const ws = new WebSocket("wss://bridge.example.org/ws/app");
+ws.onmessage = async (e) => {
+  const m = JSON.parse(e.data);
+  if (m.Challenge) {
+    const text = new TextEncoder().encode(`splitmesh ws 1 app ${m.Key} ${m.Challenge}`);
+    ws.send(JSON.stringify({
+      Key: b64(await crypto.subtle.exportKey("raw", keys.publicKey)),
+      Host: "my-app",
+      Sig: b64(await crypto.subtle.sign("Ed25519", keys.privateKey, text)),
+    }));
+  } else if (m.Verdict === 1) {
+    const run = {Session: "7302166491020417123", Tokens: [248045, 846, 198], MaxNew: 16};
+    ws.send(JSON.stringify({method: "Bridge.Run", id: 1, params: [run]}));
+  }
+};
+```
+
+**Trust.** The signature proves a key, not a connection. On plain `ws://` whoever sits between the two can take a
+connection over once it is admitted, and a browser opens none from an https page but to its own machine. So off one
+machine the port belongs behind a proxy that speaks TLS. Have that proxy send `X-Forwarded-For`: from a proxy on the
+bridge's own host the bridge takes the last address there for the page's, and without it every page counts as the
+proxy to the limits of admission, 4 pending requests in all. A page should know its bridge by the `Key` it shows: one
+that signs for any bridge it is pointed at can have its answer passed on to another bridge by that one. An app's key
+does less than a server's on purpose. A key in a page is used by whatever script runs there, and a server's can admit
+a peer bridge.
+
+**JSON.** The structs of `internal/wire` are the schema here too:
+
+| In Go | In JSON |
+|---|---|
+| A field | Its Go name, as this document spells it: `Session`, `Tokens`. The types that the server's HTTP API shows as well keep the names they have there: `Info`, `Hop`, `Range`, `Steer`, the report `MoE`, `FileInfo` |
+| A session's number, and `Seed` | A string of digits: `"Session": "9223372036854788153"`. Servers pick both at random among 64 bits, and a number of JavaScript's is exact up to 2^53. `Keep` and `Free` take their session bare as well |
+| Bytes: `Relay.Frame`, `ReadReply.Data` | Base64, with its padding |
+| A duration: `NextArgs.Wait` | Nanoseconds |
+| A list with nothing in it | `null`, or `[]` |
+| What a `Msg` does not set | Left out |
+
+**An app's calls** are JSON-RPC 1.0, Go's `net/rpc/jsonrpc`. A call is `{"method", "params", "id"}`, its one argument
+in a list, and its answer `{"id", "result", "error"}`, of which `error` is `null` or the error's text, and `result`
+`null` with an error. Calls may overlap. A message is at most 1 MiB.
+
+```
+page    {"method": "Bridge.Run", "id": 1, "params": [{"Session": "7302166491020417123", "Tokens": [248045, 846, 198],
+         "Temp": 0.7, "TopP": 0.95, "TopK": 20, "Seed": "42", "Stop": [248046], "MaxNew": 256, "Marks": [3]}]}
+bridge  {"id": 1, "result": {"Model": "Qwen3.5-0.8B-Q4_K_M", "Path": ["db9abc3214b1:db9abc3214b1-1"]}, "error": null}
+page    {"method": "Bridge.Next", "id": 2, "params": [{"Session": "7302166491020417123", "After": 0}]}
+bridge  {"id": 2, "result": {"Tokens": [{"Step": 0, "ID": 9906, "Hops": […]}], "Done": false, "Why": "", "Err": ""},
+         "error": null}
+page    {"method": "Bridge.Keep", "id": 9, "params": ["7302166491020417123"]}
+bridge  {"id": 9, "result": {"Marks": [3], "End": 34}, "error": null}
+```
+
+The four calls are the ones above, and what a server does around them is the app's to do: the stop ids and the
+`MaxToken` of its tokenizer, a new session after `lost`, and what `Keep` said, for the next turn. A page that wants
+none of that asks a server for tokens instead ([PROTOCOL-SERVER.md](PROTOCOL-SERVER.md), Tokens).
+
+**A consumer** speaks the stream above, a `Msg` a message: `{"ID": 1, "Hello": {"Proto": 1, "Info": {…}}}` is
+answered with `{"Re": 1, "Welcome": {"Node": "…"}}`. A message is at most 10.75 MiB, which is what the largest frame
+takes in base64. The heartbeat is `{"Ping": true}`, and the bridge's probe `{"ID": 7, "Ping": true}` is answered with
+`{"Re": 7, "Ping": true}`: answering the probes is also what keeps a page from being silent for 20 s, when the timers
+of a tab in the background are slowed. A page has no UDP socket, and the bridge drops an `Announce` and a `Links`
+that come through this port, so every frame of the page's sessions is a `Relay`. What the page does as a stage is in
+[PROTOCOL-CONSUMER.md](PROTOCOL-CONSUMER.md).
 
 ## Between bridges
 

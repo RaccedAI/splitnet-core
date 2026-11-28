@@ -47,6 +47,10 @@ type Config struct {
 	// called, and should end the process: a pass that does not return cannot be stopped.
 	PassTimeout time.Duration
 	OnHang      func(time.Duration)
+
+	// Wire makes the stream of messages of a bridge connection (ServeConn): nil is wire.NewConn, gob, which the TLS
+	// port speaks. wire.NewJSONConn is what a bridge's WebSocket port speaks, where a browser's consumer connects.
+	Wire func(net.Conn) *wire.Conn
 }
 
 const (
@@ -97,6 +101,9 @@ func New(cfg Config) (*Consumer, error) {
 	cfg.KeepSessions = max(cfg.KeepSessions, 0)
 	if cfg.Engine != nil {
 		cfg.Info.Keep = cfg.KeepSessions
+	}
+	if cfg.Wire == nil {
+		cfg.Wire = wire.NewConn
 	}
 	c := &Consumer{cfg: cfg, jobs: make(chan *job, queueLen), now: time.Now, redial: 2 * time.Second, stages: map[uint64]*stage{}}
 	if cfg.Direct != "" && cfg.Engine != nil {
@@ -168,7 +175,7 @@ func (c *Consumer) ServeConn(ctx context.Context, conn net.Conn) (welcomed bool,
 	c.busy = true
 	c.mu.Unlock()
 
-	wc := wire.NewConn(conn)
+	wc := c.cfg.Wire(conn)
 	quit, worked := make(chan struct{}), make(chan error, 1)
 	evicted := func(id uint64) { wc.Send(&wire.Msg{Fail: &wire.Fail{Session: id, Err: errEvicted}}) }
 	go func() { worked <- c.work(quit, func(err error) { wc.Close(err) }, evicted) }()

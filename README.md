@@ -105,6 +105,15 @@ in front of a server that faces the internet. Kept sessions are the server's, no
 a kept conversation continues it, and a short time to its first token tells the client that someone sent that
 conversation recently. `server -keep 0` keeps none.
 
+**Browsers.** A page can take part below the text API, over WebSocket. With its own tokenizer it sends and gets
+token ids: from a server (`/v1/tokens`), which then does the rest as for a chat, or from a bridge (`bridge -ws`),
+whose sessions it runs itself in the role `app`. And a page can be a consumer of a bridge, with every frame through
+that bridge. A bridge admits a page by its own key, as it admits everything else: the page signs a challenge where a
+program shows a certificate. An app's key runs sessions and does nothing else, since a key in a page is used by
+whatever script runs there. The ports are plain HTTP: off one machine, put a proxy that speaks TLS in front. No page
+that hosts layers exists here, only the way in for one
+([docs/PROTOCOL-BRIDGE.md](docs/PROTOCOL-BRIDGE.md#for-browsers-websocket)).
+
 **When something fails.** A consumer or a peer bridge that goes away takes its sessions with it. The server then
 starts a new session from the prompt and the tokens it already has, and the answer continues in the same HTTP
 response (up to three times). The sampler draws step k from the request's seed and k alone, so the new head
@@ -192,8 +201,10 @@ STUN server (`-stun stun.l.google.com:19302`), since the bridge only sees its lo
 
 ### Approval
 
-Everything that connects to a bridge does so over TLS 1.3 as an ed25519 key, in one of four roles (`consumer`,
-`server`, `pull`, `bridge`). The bridge admits its own key (`~/.splitmesh/key`, which every binary creates on first
+Everything that connects to a bridge does so over TLS 1.3 as an ed25519 key, in one of five roles (`consumer`,
+`server`, `pull`, `bridge`, and `app`, which runs sessions on tokens of its own and nothing else; a page in a browser
+is an `app` or a `consumer` on the port of `bridge -ws`, where it signs a challenge with its key in place of the
+TLS). The bridge admits its own key (`~/.splitmesh/key`, which every binary creates on first
 start, so one user's processes on one machine need no setup) and the keys its `~/.splitmesh/authorized_keys` lists
 for the role: `[roles=consumer,server ]<key> [comment]` per line. A key it does not know becomes a connection
 request, which an admin approves or denies in the web UI or over HTTP with the admin token
@@ -247,6 +258,7 @@ Each file's header says how to use it.
 |---|---|
 | `POST /v1/chat/completions` | chat, whole or streamed; `"trace": true` adds a trace chunk per token |
 | `POST /v1/completions` | a raw prompt |
+| `GET /v1/tokens` | a WebSocket for a client with its own tokenizer: `{"tokens": […]}` in, a `{"token"}` per sampled token and `{"finish_reason", "usage"}` out |
 | `GET /v1/models`, `GET /health` | the model served; 200 when the consumers tile it, else 503 with what is missing |
 | `GET /v1/network` | the bridge's view: peers, models (architecture, context, experts) with their chunk groups and consumers (each with `rtt_ns`, the round trip to its bridge), servers, downloads |
 | `GET /v1/network/requests`, `POST …/{id}/approve`, `…/deny` | connection requests (admin token) |
@@ -330,6 +342,7 @@ tests.
 | `consumer` | `-expert-stats` | false | count the routers' picks for `GET /v1/moe` with every expert on the GPU too; each layer's picks are then read back from it, at about the cost of `-gpu-weights`' own stops |
 | `consumer` | `-serve-files`, `-seed-only` | true, false | let pull clients fetch this chunk; do only that |
 | `bridge` | `-listen` | `:7100` | TCP for everything that dials in, UDP for STUN |
+| `bridge` | `-ws` | none | a second address, for pages in a browser: WebSocket over plain HTTP, as an `app` or a `consumer` |
 | `bridge` | `-peer` | none | a bridge to peer with (repeatable) |
 | `bridge` | `-pass` | 128 | prompt tokens per pass |
 | `bridge` | `-hidden` | `deflate` | how stages send each other hidden states: `deflate` (float32 compressed, a sixth smaller and the same values), `raw` (float32 as they are), `fp4` (4-bit floats, a seventh of the bytes: the output changes a little) |
@@ -338,6 +351,7 @@ tests.
 | `server` | `-model`, `-bridge`, `-listen`, `-ui` | | the model dir (tokenizer, template), its bridge, the HTTP address, the UI's files |
 | `server` | `-thinking`, `-max-tokens`, `-max-concurrent` | false, 1024, 8 | defaults and limits of a request |
 | `server` | `-keep` | 8 | finished sessions the bridge keeps for this server, so that the next turn of a chat continues one; 0: none |
+| `server` | `-origins` | none | origins besides the server's own whose pages may open `/v1/tokens`, separated by commas; `*`: every one |
 
 State lives in `~/.splitmesh` (`key`, `authorized_keys`, `known_bridges`, `admin_token`). For measurements the
 consumer reads `SPLITMESH_ROUTES` (a file that gets every router pick), `SPLITMESH_PAGE_LOG` and `SPLITMESH_MAX_ROWS`.
@@ -364,6 +378,7 @@ internal/mesh                             the UDP socket: STUN, NAT-PMP, links, 
 internal/wire                             everything that crosses a connection: rpc types, messages, frames
 internal/ggml                             the engine (cgo, build tag ggml)
 internal/gguf  tok  chat  auth  sample    GGUF files, tokenizer, chat template, keys, sampler
+internal/ws                               the WebSocket a browser comes through
 web/                                      the React UI
 ```
 

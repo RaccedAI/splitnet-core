@@ -3,7 +3,6 @@ package bridge
 import (
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -87,7 +86,7 @@ func validateRun(a *wire.RunArgs) error {
 		return fmt.Errorf("a session starts from 1..%d tokens, got %d", wire.MaxTokens, len(a.Tokens))
 	case a.MaxNew < 1 || a.MaxNew > wire.MaxTokens || a.Step0 < 0 || a.MaxToken < 0:
 		return fmt.Errorf("bad budget (max new %d, step %d, max token %d)", a.MaxNew, a.Step0, a.MaxToken)
-	case math.IsNaN(float64(a.Temp)) || math.IsNaN(float64(a.TopP)) || a.TopP > 1 || a.TopK < 0 || a.TopK > 1<<20:
+	case a.Temp-a.Temp != 0 || a.TopP-a.TopP != 0 || a.TopP > 1 || a.TopK < 0 || a.TopK > 1<<20: // no NaN and no infinity: JSON carries neither to a head in a browser
 		return fmt.Errorf("bad sampling parameters (temp %v, top_p %v, top_k %d)", a.Temp, a.TopP, a.TopK)
 	case a.At < 0 || !marksFit(a.At, a.Marks, a.At+len(a.Tokens)):
 		return fmt.Errorf("a session at %d with marks %v and %d tokens", a.At, a.Marks, len(a.Tokens))

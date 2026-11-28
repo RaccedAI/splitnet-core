@@ -1,11 +1,12 @@
 // Package bridge is the meeting point of a network: it admits consumers, servers, pull clients and peer bridges on
-// one TLS port, groups consumers by model and layer range, pins each session to one consumer per range and has them
-// run it among themselves, relays the frames of stages that have no direct link, collects each session's tokens for
-// its server, relays chunk downloads, keeps pending connection requests for the operator to approve, and records
-// events.
+// one TLS port, and pages in a browser on a WebSocket port (ws.go), groups consumers by model and layer range, pins
+// each session to one consumer per range and has them run it among themselves, relays the frames of stages that have
+// no direct link, collects each session's tokens for its server, relays chunk downloads, keeps pending connection
+// requests for the operator to approve, and records events.
 package bridge
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/rpc"
+	"net/rpc/jsonrpc"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -207,43 +209,57 @@ func (b *Bridge) admit(ctx context.Context, conn net.Conn, ip string) {
 		}
 		return
 	}
+	b.serve(ctx, c, peer, false)
+}
+
+// serve serves an admitted peer by its role until its connection ends. A browser's connection (admitWS) carries JSON,
+// every other one gob.
+func (b *Bridge) serve(ctx context.Context, c net.Conn, peer auth.Peer, browser bool) {
 	log.Printf("%s: admitted %s@%s (%s)", peer.Addr, peer.Role, peer.Host, peer.Fingerprint())
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
-	switch peer.Role {
-	case auth.RoleConsumer:
-		b.serveConsumer(c, peer)
-	case auth.RoleBridge:
+	switch {
+	case peer.Role == auth.RoleBridge:
 		b.servePeer(c, peer)
+	case peer.Role != auth.RoleConsumer:
+		b.serveClient(ctx, c, peer, browser)
+	case browser:
+		b.serveConsumer(wire.NewJSONConn(c), peer, true)
 	default:
-		b.serveClient(ctx, c, peer)
+		b.serveConsumer(wire.NewConn(c), peer, false)
 	}
 }
 
 // serveConsumer serves one of the bridge's own consumers until its connection ends. Its first message says what it
-// hosts; the answer is its node id, or why the bridge will not have it.
-func (b *Bridge) serveConsumer(c net.Conn, peer auth.Peer) {
-	wc := wire.NewConn(c)
+// hosts; the answer is its node id, or why the bridge will not have it. A browser has no socket for direct links:
+// what one says of a socket is dropped, since its peers would send their probes there.
+func (b *Bridge) serveConsumer(wc *wire.Conn, peer auth.Peer, browser bool) {
 	var n *node
+	var why error // the bridge turned it away
 	err := wc.Serve(func(m *wire.Msg) {
 		if n != nil {
+			if browser {
+				m.Announce, m.Links = nil, nil
+			}
 			b.fromConsumer(n, m)
 			return
 		}
 		h := m.Hello
 		switch {
 		case h == nil || h.Info == nil:
-			wc.Close(errors.New("the first message was not a consumer's hello"))
+			why = errors.New("the first message was not a consumer's hello")
+			wc.Close(why)
 			return
 		case h.Proto != wire.Proto:
-			wc.Goodbye(m, fmt.Errorf("this bridge speaks protocol %d, the consumer %d", wire.Proto, h.Proto))
+			why = fmt.Errorf("this bridge speaks protocol %d, the consumer %d", wire.Proto, h.Proto)
+			wc.Goodbye(m, why)
 			return
 		}
 		info := *h.Info
 		info.ID, info.Key, info.Addr, info.Host = peer.Fingerprint(), peer.Key, peer.Addr, peer.Host // the certificate's host, sanitized
 		joined, err := b.registry.join(wc, info)
 		if err != nil {
-			log.Printf("%s: refused: %v", peer.Addr, err)
+			why = err
 			wc.Goodbye(m, err)
 			return
 		}
@@ -252,9 +268,11 @@ func (b *Bridge) serveConsumer(c net.Conn, peer auth.Peer) {
 		go ping(wc, &n.rtt) // so that it has a round trip before the next tick
 		log.Printf("consumer %s (%s@%s): model %q layers %s of %d embed=%v head=%v seed=%v", n.id, peer.Role, info.Host, info.Model, info.Layers, info.NLayers, info.HasEmbed, info.HasHead, info.Seed)
 	})
-	if n != nil {
-		b.registry.drop(n, "connection closed", err)
+	if n == nil { // also a hello that could not be read, which the author of a page looks for here
+		log.Printf("%s: %s@%s did not join: %v", peer.Addr, peer.Role, peer.Host, cmp.Or(why, err))
+		return
 	}
+	b.registry.drop(n, "connection closed", err)
 }
 
 // fromConsumer takes one message of one of the bridge's own consumers. It runs between two reads of the connection
@@ -328,9 +346,9 @@ func (b *Bridge) fromStage(n *node, m *wire.Msg) {
 	}
 }
 
-// serveClient serves the Bridge service to a server or pull connection until it closes, and then ends what the
-// connection had going.
-func (b *Bridge) serveClient(ctx context.Context, c net.Conn, peer auth.Peer) {
+// serveClient serves the Bridge service to a server, pull or app connection until it closes, and then ends what the
+// connection had going. Each role has its part of the service; a browser speaks it as JSON-RPC.
+func (b *Bridge) serveClient(ctx context.Context, c net.Conn, peer auth.Peer, browser bool) {
 	id := b.connSeq.Add(1)
 	info := wire.PeerInfo{ID: peer.Fingerprint(), Key: peer.Key, Host: peer.Host, Addr: peer.Addr, Role: string(peer.Role), Joined: b.now()}
 	b.clientsMu.Lock()
@@ -339,14 +357,22 @@ func (b *Bridge) serveClient(ctx context.Context, c net.Conn, peer auth.Peer) {
 	b.events.add(wire.Event{Kind: wire.EvServerJoined, Key: peer.Key, Host: peer.Host, Role: string(peer.Role)})
 	cctx, cancel := context.WithCancel(ctx)
 	srv := rpc.NewServer()
-	var api any = &serverAPI{pullAPI{b, peer, id, cctx}}
-	if peer.Role == auth.RolePull {
-		api = &pullAPI{b, peer, id, cctx}
+	cl := &client{b, peer, id, cctx}
+	var api any = &serverAPI{cl, sessionAPI{cl}, pullAPI{cl}}
+	switch peer.Role {
+	case auth.RolePull:
+		api = &pullAPI{cl}
+	case auth.RoleApp:
+		api = &sessionAPI{cl}
 	}
 	if err := srv.RegisterName("Bridge", api); err != nil {
 		panic(err) // the service's method set is fixed, so this is a bug
 	}
-	srv.ServeConn(c)
+	if browser {
+		srv.ServeCodec(jsonrpc.NewServerCodec(c))
+	} else {
+		srv.ServeConn(c)
+	}
 	cancel()
 	b.clientsMu.Lock()
 	delete(b.clients, id)

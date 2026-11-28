@@ -1,8 +1,9 @@
 # Server protocol
 
-What a client of `server` speaks: the OpenAI HTTP API with a few extensions, and the endpoints the web UI watches and
-runs the network through. The code is `internal/server`. The other components:
-[PROTOCOL-BRIDGE.md](PROTOCOL-BRIDGE.md), [PROTOCOL-CONSUMER.md](PROTOCOL-CONSUMER.md).
+What a client of `server` speaks: the OpenAI HTTP API with a few extensions, a WebSocket of token ids for a client
+that has the tokenizer itself, and the endpoints the web UI watches and runs the network through. The code is
+`internal/server`. The other components: [PROTOCOL-BRIDGE.md](PROTOCOL-BRIDGE.md),
+[PROTOCOL-CONSUMER.md](PROTOCOL-CONSUMER.md).
 
 Plain HTTP on `-listen` (`:8080`), JSON both ways. The generation endpoints take no credentials: put a proxy in front
 of a server that faces the internet. The admin endpoints take the token of `~/.splitmesh/admin_token` as
@@ -12,6 +13,7 @@ of a server that faces the internet. The admin endpoints take the token of `~/.s
 |---|---|---|
 | `POST /v1/chat/completions` | | A chat, whole or streamed |
 | `POST /v1/completions` | | A raw prompt, whole or streamed |
+| `GET /v1/tokens` | | A WebSocket: token ids in, token ids out |
 | `GET /v1/models` | | The one model served |
 | `GET /health` | | 200 when the consumers tile the model, else 503 |
 | `GET /v1/network` | optional | The bridge's view of the network |
@@ -104,6 +106,41 @@ One token's trip round the ring of consumers:
 | `step_ns` | The time from the token before, on the last consumer's clock |
 | `hops` | One per stage and pass, 4096 at most: `chunk` (the stage's place on the path), `consumer`, `layers`, `pos`, `t` (tokens), `in_bytes` and `out_bytes` as sent, `ns` at the stage, `compute_ns` of it in the engine, `link_ns` from the stage before (two machines' clocks: only its sum round the ring is exact), `ping_ns` (the round trip of that edge, when known), `direct` (the frame came over the consumers' UDP link, not through the bridge) |
 
+### Tokens
+
+`GET /v1/tokens` is a WebSocket for a client that has the tokenizer itself, as a page in a browser can: it sends the
+prompt as token ids and gets the answer as token ids. Every message is one JSON document, sent as text.
+
+| From | Message | |
+|---|---|---|
+| Client | `{"tokens": [248045, 846, …], …}` | A request: the prompt, 1 token or more, each an id of the model's vocabulary |
+| Server | `{"token": 9906}` | A sampled token. With `trace` in the request, `"trace"` is next to it: the trace above |
+| Server | `{"finish_reason", "usage"}` | The answer's end: `stop`, `length` or `cancelled`, and the usage above |
+| Server | `{"error": {"type", "message"}}` | In place of the answer, or of its end: an error below, without its status |
+| Client | `{"cancel": true}` | End the generation under way |
+
+A request also takes `max_tokens`, `max_completion_tokens`, `temperature`, `top_p`, `top_k` and `seed`, as above, and:
+
+| Field | |
+|---|---|
+| `mark` | How many of the tokens come before the generation prompt: the part of the prompt that the next turn repeats. The kept session is marked there, so the next turn continues it even when its prompt parts from this one after the mark. 0, the default: no mark |
+| `trace` | Each token's trace with it |
+
+`stop` is not read: the client has the text, and cancels when its stop string shows. The model's own end of a turn
+ends the answer with `stop`, and the token that says so is the last one sent.
+
+A socket carries one generation at a time, and any number one after another. A message that comes during a
+generation ends it, and the answer then ends with `cancelled`: a cancel does that alone, and a request is answered
+next. Hanging up ends the generation too. Replay and kept sessions are as below.
+
+The limits are the ones below, with a message for a request body: a longer one closes the socket. A socket holds a
+generation slot only while it generates. 256 sockets may be open; one more is a 503 `too_many_streams`.
+
+A browser lets any page open a WebSocket to any server, where it lets no page read another origin's HTTP answer. So a
+page's handshake is refused with a 403 `forbidden_origin` unless its `Origin` is the server's own, which is the `Host`
+it asks for, or one that `-origins` lists (`*`: every one). Behind a proxy that changes `Host`, list the origin. A
+handshake without an `Origin` is no browser's, and is taken like any request of the HTTP API.
+
 ### What a client can count on
 
 **Thinking.** With thinking on, the reasoning comes as `reasoning_content` and the rest as `content`. Stop strings are
@@ -140,6 +177,7 @@ the server does not have gets Go's plain-text 404 or 405 instead.
 | 400 | `context_length_exceeded` | The prompt is over the limit |
 | 400 | `unsupported` | `tools`, web search |
 | 401 | `unauthorized` | The admin token is missing or wrong |
+| 403 | `forbidden_origin` | A page of another origin opens the token socket |
 | 404 | `not_found` | No connection request of that id |
 | 408, 413, 429 | `request_timeout`, `request_too_large`, `rate_limited` | The limits above |
 | 502 | `bridge_error` | The bridge or a consumer refused or failed the request; the message says which |
@@ -147,7 +185,7 @@ the server does not have gets Go's plain-text 404 or 405 instead.
 | 503 | `pipeline_busy` | Every chain of consumers has one at its session limit |
 | 503 | `session_lost` | The session was lost, and so were its replays |
 | 503 | `bridge_unavailable`, `bridge_unauthorized` | The bridge cannot be reached, or does not admit the server's key (yet) |
-| 503 | `too_many_streams` | 256 event streams are open |
+| 503 | `too_many_streams` | 256 event streams are open, or 256 token sockets |
 
 ## The network
 

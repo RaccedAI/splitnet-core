@@ -3,15 +3,21 @@ package auth
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"splitmeshai/internal/ws"
 )
 
 // loadKey creates the key file dir/name, or reloads it.
@@ -244,4 +250,173 @@ func TestRedial(t *testing.T) {
 	}
 	echo(t, c)
 	c.Close()
+}
+
+// wsAsk is what a bridge's WebSocket port says first.
+type wsAsk struct{ Challenge, Key string }
+
+// browser plays a browser at the other end of a pipe from AdmitWS: it reads what the bridge asks, sends what hello
+// makes of it, and returns the verdict it was sent (Refused when none came) with what AdmitWS returned.
+func browser(t *testing.T, adm *Admitter, role Role, origin string, hello func(wsAsk) map[string]string) (Verdict, Peer, error) {
+	t.Helper()
+	a, b := net.Pipe()
+	defer b.Close()
+	type result struct {
+		p   Peer
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		p, err := adm.AdmitWS(a, role, "pipe", origin)
+		done <- result{p, err}
+	}()
+	var ask wsAsk
+	var got struct{ Verdict Verdict }
+	dec := json.NewDecoder(b)
+	if err := dec.Decode(&ask); err != nil {
+		t.Fatal(err)
+	}
+	if ask.Key != Public(adm.Key) || len(ask.Challenge) != 44 {
+		t.Fatalf("what the bridge asks: %+v", ask)
+	}
+	if hello != nil {
+		if err := json.NewEncoder(b).Encode(hello(ask)); err != nil {
+			t.Fatal(err)
+		}
+		dec.Decode(&got)
+	}
+	r := <-done
+	return got.Verdict, r.p, r.err
+}
+
+// signed is the answer of a browser that holds k and asks for role.
+func signed(k ed25519.PrivateKey, role Role) func(wsAsk) map[string]string {
+	return func(ask wsAsk) map[string]string {
+		return map[string]string{"Key": Public(k), "Host": "p@ge", "Sig": base64.StdEncoding.EncodeToString(ed25519.Sign(k, wsProof(role, ask.Key, ask.Challenge)))}
+	}
+}
+
+// A browser is admitted by its signature of the bridge's challenge, and from there as any peer is: a listed key gets
+// in, a key listed for another role or not at all is pending. The bridge takes the role from what was asked, spells
+// the key its own way, and names the peer by its page's origin. A signature for another role, of another key or of
+// nothing is refused, and so is a key that is none; a peer that says nothing is dropped at the timeout.
+func TestAdmitWS(t *testing.T) {
+	dir := t.TempDir()
+	listed, own, stranger := loadKey(t, dir, "listed"), loadKey(t, dir, "own"), loadKey(t, dir, "stranger")
+	authorized := NewAuthorized(filepath.Join(dir, "authorized_keys"))
+	if err := authorized.Add(Public(listed), RoleApp, "page"); err != nil {
+		t.Fatal(err)
+	}
+	adm := &Admitter{Key: own, Timeout: 2 * time.Second, Decide: func(p Peer) Verdict {
+		if e, ok, _ := authorized.Lookup(p.Key); ok && e.Allows(p.Role) {
+			return Admitted
+		}
+		return Pending
+	}}
+	v, p, err := browser(t, adm, RoleApp, "https://app.example:8443", signed(listed, RoleApp))
+	if v != Admitted || err != nil || p.Key != Public(listed) || p.Role != RoleApp || p.Host != "app.example-8443@pge" {
+		t.Fatalf("a listed key: verdict %d, peer %+v, %v", v, p, err)
+	}
+	if v, p, err = browser(t, adm, RoleApp, "", signed(listed, RoleApp)); v != Admitted || err != nil || p.Host != "pge" {
+		t.Fatalf("a listed key from no page: verdict %d, peer %+v, %v", v, p, err)
+	}
+	if v, _, err = browser(t, adm, RoleApp, "", signed(own, RoleApp)); v != Admitted || err != nil {
+		t.Fatalf("the bridge's own key: verdict %d, %v", v, err)
+	}
+	for name, c := range map[string]struct {
+		role  Role
+		hello func(wsAsk) map[string]string
+	}{
+		"listed for another role": {RoleConsumer, signed(listed, RoleConsumer)},
+		"not listed":              {RoleApp, signed(stranger, RoleApp)},
+	} {
+		if v, p, err := browser(t, adm, c.role, "", c.hello); v != Pending || !errors.Is(err, ErrPending) || p.Fingerprint() == "" {
+			t.Errorf("%s: verdict %d, peer %+v, %v; want it pending", name, v, p, err)
+		}
+	}
+	// The key with a line break in it is the same key to base64, and must be the same key to the bridge.
+	broken := func(ask wsAsk) map[string]string {
+		m := signed(listed, RoleApp)(ask)
+		m["Key"] = m["Key"][:10] + "\r\n" + m["Key"][10:]
+		return m
+	}
+	if v, p, err = browser(t, adm, RoleApp, "", broken); v != Admitted || err != nil || p.Key != Public(listed) {
+		t.Fatalf("a key spelled with a line break: verdict %d, key %q, %v", v, p.Key, err)
+	}
+	with := func(key, sig string) func(wsAsk) map[string]string {
+		return func(ask wsAsk) map[string]string {
+			m := signed(listed, RoleApp)(ask)
+			if key != "" {
+				m["Key"] = key
+			}
+			if sig != "" {
+				m["Sig"] = sig
+			}
+			return m
+		}
+	}
+	for name, hello := range map[string]func(wsAsk) map[string]string{
+		"a signature for another role": signed(listed, RoleConsumer),
+		"another key's signature":      with(Public(stranger), ""),
+		"a signature of nothing":       with("", "AAAA"),
+		"a short key":                  with("AAAA", ""),
+		"a key that is no base64":      with("not a key", ""),
+		"an old signature": func(ask wsAsk) map[string]string {
+			ask.Challenge = base64.StdEncoding.EncodeToString(make([]byte, 32))
+			return signed(listed, RoleApp)(ask)
+		},
+	} {
+		if v, _, err := browser(t, adm, RoleApp, "", hello); v != Refused || !errors.Is(err, ErrRefused) {
+			t.Errorf("%s: verdict %d, %v; want it refused", name, v, err)
+		}
+	}
+	adm.Timeout = 200 * time.Millisecond
+	t0 := time.Now()
+	if _, _, err := browser(t, adm, RoleApp, "", nil); err == nil || time.Since(t0) > 2*time.Second {
+		t.Fatalf("a browser that says nothing: %v after %s", err, time.Since(t0))
+	}
+}
+
+// DialWS is the same exchange over a real WebSocket: what it returns carries JSON both ways.
+func TestDialWS(t *testing.T) {
+	dir := t.TempDir()
+	listed, own, stranger := loadKey(t, dir, "listed"), loadKey(t, dir, "own"), loadKey(t, dir, "stranger")
+	adm := &Admitter{Key: own, Decide: func(p Peer) Verdict {
+		if p.Key == Public(listed) && p.Role == RoleConsumer {
+			return Admitted
+		}
+		return Refused
+	}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+WSPath+"{role}", func(w http.ResponseWriter, r *http.Request) {
+		c, err := ws.Accept(w, r, 4096)
+		if err != nil {
+			return
+		}
+		if _, err := adm.AdmitWS(c, Role(r.PathValue("role")), r.RemoteAddr, r.Header.Get("Origin")); err == nil {
+			io.Copy(c, c)
+			c.Close()
+		}
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	addr, ctx := ts.Listener.Addr().String(), context.Background()
+	c, err := DialWS(ctx, addr, listed, RoleConsumer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var got string
+	if err := json.NewEncoder(c).Encode("hi"); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewDecoder(c).Decode(&got); err != nil || got != "hi" {
+		t.Fatalf("echo through the WebSocket: %q, %v", got, err)
+	}
+	if _, err := DialWS(ctx, addr, stranger, RoleConsumer); !errors.Is(err, ErrRefused) {
+		t.Fatalf("an unlisted key: %v, want ErrRefused", err)
+	}
+	if _, err := DialWS(ctx, addr, listed, RoleApp); !errors.Is(err, ErrRefused) {
+		t.Fatalf("the key in another role: %v, want ErrRefused", err)
+	}
 }

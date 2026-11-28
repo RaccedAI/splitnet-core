@@ -18,6 +18,8 @@ const (
 	MaxFrame = 8 << 20
 	// MaxMsg is the largest message of the duplex stream: a relayed frame and its envelope.
 	MaxMsg = MaxFrame + 64<<10
+	// MaxJSON is the largest message of that stream as JSON, in which a frame is base64.
+	MaxJSON = MaxMsg/3*4 + 4096
 	// ConsumerReadLen is the largest piece of a file a bridge asks a consumer for.
 	ConsumerReadLen = 1 << 20
 	// MaxReadLen is the largest piece of a file a pull client asks a bridge for.

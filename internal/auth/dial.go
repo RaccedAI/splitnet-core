@@ -21,21 +21,25 @@ import (
 	"time"
 )
 
-// Role is what a client connects to the bridge as; it is declared in the client's certificate.
+// Role is what a client connects to the bridge as; it is declared in the client's certificate, or by the path a
+// browser asks for (AdmitWS).
 type Role string
 
-// The roles: three kinds of client, and a bridge peering with another bridge.
+// The roles: four kinds of client, and a bridge peering with another bridge. An app runs sessions on tokens of its own
+// making and has nothing else of a server's: it is what a page in a browser connects as, where a key is less safe than
+// in a file.
 const (
 	RoleConsumer Role = "consumer"
 	RoleServer   Role = "server"
 	RolePull     Role = "pull"
+	RoleApp      Role = "app"
 	RoleBridge   Role = "bridge"
 )
 
 // Valid reports whether r is one of the roles.
 func (r Role) Valid() bool {
 	switch r {
-	case RoleConsumer, RoleServer, RolePull, RoleBridge:
+	case RoleConsumer, RoleServer, RolePull, RoleApp, RoleBridge:
 		return true
 	}
 	return false
