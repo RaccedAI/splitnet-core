@@ -102,7 +102,7 @@ One token's trip round the ring of consumers:
 | `cached` | On a session's first step: the prompt tokens a kept session already held |
 | `token`, `piece` | The sampled id and its text |
 | `step_ns` | The time from the token before, on the last consumer's clock |
-| `hops` | One per stage and pass: `chunk` (the stage's place on the path), `consumer`, `layers`, `pos`, `t` (tokens), `in_bytes` and `out_bytes` as sent, `ns` at the stage, `compute_ns` of it in the engine, `link_ns` from the stage before (two machines' clocks: only its sum round the ring is exact), `ping_ns` (the round trip of that edge, when known), `direct` (the frame came over the consumers' UDP link, not through the bridge) |
+| `hops` | One per stage and pass, 4096 at most: `chunk` (the stage's place on the path), `consumer`, `layers`, `pos`, `t` (tokens), `in_bytes` and `out_bytes` as sent, `ns` at the stage, `compute_ns` of it in the engine, `link_ns` from the stage before (two machines' clocks: only its sum round the ring is exact), `ping_ns` (the round trip of that edge, when known), `direct` (the frame came over the consumers' UDP link, not through the bridge) |
 
 ### What a client can count on
 

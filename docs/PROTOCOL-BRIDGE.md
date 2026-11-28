@@ -28,12 +28,14 @@ Every TCP connection starts the same way, whatever its role.
 3. **The bridge sends one byte**: `1` admitted, `2` pending, `0` refused. After `2` and `0` it closes.
 
 The bridge admits its own key (in any role but `bridge`) and the keys that `authorized_keys` lists for the role. Any
-other key gets `2` and becomes a connection request, which lives 30 s past the client's last try. An admin approves it,
-which appends the key to `authorized_keys` for the role it asked for, or denies it, which refuses the key for 10
-minutes. Clients dial again every 2 s.
+other key gets `2` and becomes a connection request, which lives 30 s past the client's last try; clients dial again
+every 2 s. An admin approves it, which appends the key to `authorized_keys` for the role it asked for, or denies it,
+which refuses the key for 10 minutes. A request is for one role and hostname: while it is pending, the same key in
+another role gets `0`.
 
-Limits: 5 s for the handshake and the verdict; 32 handshakes at once, 4 from one address (one more is closed before
-its handshake); 64 pending requests, 4 from one address.
+Limits: 5 s for the handshake and the verdict; 32 handshakes at once (`-max-handshakes`) and 4 from one address, past
+which a connection is closed before its handshake; 64 pending requests (`-max-requests`) and 4 from one address, past
+which a key gets `0`.
 
 ## For servers: the `Bridge` service
 
@@ -56,22 +58,23 @@ answers. Calls may overlap. A `pull` connection has the last four methods only.
 | `Bridge.Read` | `DownloadRead` | `ReadReply` | Up to 4 MiB of one of its files |
 | `Bridge.Done` | `DoneArgs` | `Empty` | End the download |
 
-A session belongs to the connection that started it. Another connection's calls for it get `unknown session`, and when
-the connection closes the bridge frees its sessions, kept ones too.
+A session belongs to the connection that started it: to any other its number is an `unknown session`, and a `Free` of
+it does nothing. When the connection closes, the bridge frees its sessions, kept ones too.
 
 **Run.** `Session` is the server's name for the session: a random number, not 0, that no session on the bridge has.
 `Model` "" is the only hosted one. `Tokens` are 1 to 65536 ids. `Sampling` is for the last stage, which samples: `Temp`,
-`TopP`, `TopK`, `Seed`, `Stop` (the ids that end the generation), `MaxNew`, `MaxToken` (ids from it up are never
-sampled) and `Step0` (the tokens sampled before this session, in a replay). The bridge picks a path: the chain of layer
-ranges with the fewest hops, and on each range the consumer with the fewest sessions, one of its own before a peer's.
-It sends each an `Assign` and waits up to 10 s for all to answer; a consumer that answers busy is routed around. Only
-then does it feed the tokens to the first stage. Run returns the model and the path, the consumers' ids in order, once
-the tokens are on their way.
+`TopP` (1 at most), `TopK` (0 to 1048576), `Seed`, `Stop` (the ids that end the generation), `MaxNew` (1 to 65536),
+`MaxToken` (ids from it up are never sampled: 0 for no such limit, the model's vocabulary at most) and `Step0` (the
+tokens sampled before this session, in a replay). The bridge picks a path: the chain of layer ranges with the fewest
+hops, and on each range the consumer with the fewest sessions, one of its own before a peer's. It sends each an
+`Assign` and waits up to 10 s for all to answer; a consumer that answers busy is routed around. Only then does it feed
+the tokens to the first stage. Run returns the model and the path, the consumers' ids in order, once the tokens are on
+their way.
 
 **Next.** It returns the tokens after the first `After`, at once when there are any or the session is done, else when
 one arrives or `Wait` is over (30 s at most, and by default): an empty reply means ask again. `After` also
 acknowledges, and the bridge forgets the tokens before it. A `TokenEvent` is the token's `Step` and `ID` and the `Hops`
-of every pass since the token before. `Done` comes with `Why`:
+of the passes since the token before (the first 4096). `Done` comes with `Why`:
 
 | `Why` | |
 |---|---|
@@ -81,15 +84,22 @@ of every pass since the token before. `Done` comes with `Why`:
 | `failed` | A stage refused or failed it, or the head reported a token that cannot be the next. `Err` says which. A replay would fail too |
 | `freed` | The server freed or kept it while the poll waited |
 
+A session that is done with `stop` or `length` still holds its place on its consumers. The server ends every session,
+with `Free` or with `Keep`.
+
 **Keep, and continue.** `Keep` stops the session's stages without releasing their state, and says where the session
 can be continued from: `Marks`, the marked positions that every stage holds, and `End`, the position every stage
-stopped at (0 when they differ). Every consumer of the path must keep sessions (`Info.Keep`). To continue, `Run` again
-with the same `Session`, `At` one of those positions and `Tokens` the ones from position `At` on. It runs on the same
-consumers. `RunArgs.Marks` asks every stage to mark its state at those positions during the run: at most 2, ascending,
-past `At` and not past the end of `Tokens`. A `Keep` that fails frees the session. After a continue that fails, the
-server frees it and starts a new session with the whole prompt. The bridge frees a kept session when a consumer of its
-path leaves or drops its state, and when nobody continued it for `-session-idle` (10 min), which is also when it frees
-a live one that nobody polls.
+stopped at (0 when they differ). A position counts the tokens the stages have run. The token the head reported last
+has not run, so after `stop` or `length` `End` is one less than the prompt and the sampled tokens together. A session
+that was kept while it still generated may have run past the tokens its server read, and its `End` is then of no use.
+Every consumer of the path must keep sessions (`Info.Keep`).
+
+To continue, `Run` again with the same `Session`, `At` one of those positions and `Tokens` the ones from position `At`
+on. It runs on the same consumers, and `Next` counts from 0 again. `RunArgs.Marks` asks every stage to mark its state
+at those positions during the run: at most 2, ascending, past `At` and not past the end of `Tokens`. A session whose
+`Keep` or continue fails is of no more use: the server frees it, and starts a new one with the whole prompt. The bridge
+frees a kept session when a consumer of its path leaves or drops its state, and when nobody continued it for
+`-session-idle` (10 min), which is also when it frees a live one that nobody polls.
 
 **Errors.** `net/rpc` carries an error as its text, so the ones a server acts on start with fixed words:
 `pipeline incomplete` (the consumers do not tile the model), `no such model`, `pipeline busy` (every chain has a
@@ -105,9 +115,9 @@ process started, and ask from 0 if it changed.
 bridge's consumer is listed with `Bridge` set and not asked. `Steer` reaches the bridge's own consumers only.
 
 **Downloads.** `Manifest{Model, Chunk}` (chunks count from 1, in layer order) opens a download from one of the bridge's
-own consumers of that range that serves files, and lists them with sizes and SHA-256 sums. Each `Read` is fetched from
-that consumer in pieces of 1 MiB. `Done{Download, Err}` ends it. There are at most 8 downloads at once, and one that
-nobody read from for 60 s fails.
+own consumers of that range that serves files, and lists them with sizes and SHA-256 sums. A `Read` starts inside the
+file, so a reader stops by the listed size; the bridge fetches it from that consumer in pieces of 1 MiB.
+`Done{Download, Err}` ends the download. There are at most 8 at once, and one that nobody read from for 60 s fails.
 
 ## For consumers: the message stream
 
@@ -156,6 +166,8 @@ layer 0), `HasHead` (it has the last layer), `MaxSessions`, `ServesFiles`, `Seed
 | Bridge | `MoE`, `Steer` | Calls, answered with `Stats` within 5 s |
 | Bridge | `Manifest`, `Read` | Calls, answered with `Files` (15 min: it may still be hashing) and `Data` (2 min) |
 
+`End` and `Fail` have more fields, which nothing reads.
+
 **A session.**
 
 1. The bridge sends every stage its `Assign`: `Session`, `Index` (its place on the path), `Pred` and `Succ` (the node
@@ -186,9 +198,10 @@ fail, and when it dials again it gets a new node id.
 
 **Links.** When a session starts, the bridge works out for every edge whether its two ends can link up: both announced,
 and their addresses are of one reach (this host, a private network, the internet). An end that can be dialed (`direct`,
-`mapped`) is told `Passive`: stay silent until the other is heard. Of two such, the one with the greater address
-waits. Two behind NATs both send at once (`Method` `stun`), and two behind one public address also get each other's
-`Local` address. The same `Link` again changes nothing.
+`mapped`) is told `Passive`: stay silent until the other is heard. Of two such, the one whose address is the greater
+as text waits. Two behind NATs both send at once (`Method` `stun`), and two behind one public address also get each
+other's `Local` address. Every session start sends these again: that changes nothing for a link that is up, and has a
+failed one tried again.
 
 ## Between bridges
 

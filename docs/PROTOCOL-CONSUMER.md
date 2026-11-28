@@ -13,7 +13,8 @@ A consumer accepts no connection. It dials its bridge, and has one UDP socket (`
 | Its NAT | NAT-PMP (RFC 6886) | A port mapping, so that it can be dialed |
 | The consumers next to it | Sealed datagrams | Frames of up to 64 KiB |
 
-With `-direct=false` there is no socket, and every frame takes the bridge.
+With `-direct=false` there is no socket, and every frame takes the bridge. A consumer that only seeds files has none
+either.
 
 ## On the bridge connection
 
@@ -23,7 +24,7 @@ part:
 1. It dials, again every 2 s while the bridge cannot be reached or its key awaits approval. Then it calls
    `Hello{Proto: 1, Info}` and gets its node id in a `Welcome`, within 10 s. A bridge that admits the key and refuses
    the chunk is dialed again after a pause that doubles, up to a minute.
-2. With a socket it sends `Announce`, and again when its address or kind changes.
+2. With a socket, once STUN has answered, it sends `Announce`, and again when its address or kind changes.
 3. It serves the bridge's messages until the connection ends. Then every session ends and every state is released,
    the kept ones too, and it dials again. It serves one bridge connection at a time.
 
@@ -32,15 +33,16 @@ part:
 | `Assign` | Becomes a stage of the session and answers `Assigned` |
 | `Relay` | Hands the frame to the session's stage |
 | `Link` | Makes the link to that consumer, or keeps it |
-| `Keep` | Stops the stage after its pass, keeps the state, answers `Kept` |
+| `Keep` | Stops the stage, keeps the state, answers `Kept` |
 | `End` | Stops the stage and releases the state |
 | `MoE`, `Steer` | Answers `Stats`, the report of its routed experts (after the steering), between two passes |
 | `Manifest`, `Read` | Answers `Files` and `Data`: its chunk's files |
 
 It refuses an `Assign` with `Assigned.Err` when: it only seeds files; `First` and `Head` are not what its layers make
-it; `Pass` is not 1 to 4096 or `Index` not 0 to 255; it does not know `Enc`; a head gets no usable `Sampling`; `At` or
-a mark is past `-max-pos`; `At` is set and it keeps no sessions; or it has the session already. At `-max-sessions` it
-answers `Busy`, and the bridge tries another consumer of the range.
+it; `Pass` is not 1 to 4096 or `Index` not 0 to 255; it does not know `Enc`; a head gets no usable `Sampling`; `At` is
+negative or past `-max-pos`; `Marks` are more than 2, do not ascend from past `At`, or go past `-max-pos`; `At` is set
+and it cannot continue the session (Kept sessions, below); or it has the session already. At `-max-sessions` it answers
+`Busy`, and the bridge tries another consumer of the range.
 
 ## A session
 
@@ -56,8 +58,9 @@ last stage, the head, is the first. One frame is under way per session at any ti
 - **Passes.** The first stage cuts the tokens it holds into passes of at most `Assign.Pass`, and ends one at every
   position in `Assign.Marks`. The pass that takes the last token it holds is flagged last. On `next` it runs the next
   one.
-- **Positions.** A stage counts the rows it has run, and every frame says the position of its first row. A frame
-  behind the stage's position is a copy of one it has had, and is dropped. A frame ahead of it fails the session.
+- **Positions.** A stage counts the rows it has run, and every frame says the position of its first row; the head's
+  `next` and its token say the position after the pass. A frame behind the stage's position is a copy of one it has
+  had, and is dropped. A frame ahead of it fails the session.
 - **Runs.** Every frame carries its `Assign.Run`. A stage drops the frames of another run: late ones, from before a
   continue.
 - **Senders.** A stage takes frames from its `Pred` only. The first stage also takes token ids that come with no
@@ -82,7 +85,7 @@ What stages hand each other, in the same bytes over a link and through the bridg
 | 0 | u8 | Version: 1 |
 | 1 | u8 | Kind: 0 tokens, 1 hidden, 2 next, 3 warm |
 | 2 | u8 | Encoding of the payload: 0 raw, and for hidden states also 1 deflate, 2 fp4 |
-| 3 | u8 | Flags. Bit 0: the last pass of a prompt |
+| 3 | u8 | Flags. Bit 0: last, the head samples after this pass. The other bits are 0 |
 | 4 | u64 | Session |
 | 12 | u32 | Position of the first row |
 | 16 | u32 | T: rows |
@@ -91,7 +94,9 @@ What stages hand each other, in the same bytes over a link and through the bridg
 | 26 | u16 | Run |
 | 28 | | The payload, then the hop records |
 
-A frame is at most 8 MiB, and has at most 4096 rows (65536 of token ids).
+A frame is at most 8 MiB and has at most 4096 rows (65536 of token ids); of hidden states, in any encoding, no more
+rows than are 8 MiB raw. A frame that does not parse (another version, kind, encoding or flag, a length that does not
+add up) is dropped without a `Fail`, and its session stalls.
 
 | Kind | Payload | |
 |---|---|---|
@@ -100,9 +105,11 @@ A frame is at most 8 MiB, and has at most 4096 rows (65536 of token ids).
 | Next | None | From the head to the first stage: the pass went through |
 | Warm | None | No meaning. Sent every 100 ms along an edge that is relayed, so that the TCP connections on the way keep their windows open. The receiver drops it |
 
-**Hop records.** Every stage appends 42 bytes to the frame it sends on, and the head reports them with the token: u8
-stage index, u8 whether the frame came over a link, u32 position, u32 rows, u32 bytes in, u32 bytes out, then three
-i64 of that consumer's clock in nanoseconds: the frame arrived, the engine pass began, the result was handed on.
+**Hop records.** Every stage before the head appends 42 bytes to the frame it sends on. The head adds its own and
+reports them to the bridge in `Token.Hops`: those of the passes since the token before, the first 4096 of them. A
+record is: u8 stage index, u8 whether the frame came over a link, u32 position, u32 rows, u32 bytes in, u32 bytes out,
+then three i64 of that consumer's clock in nanoseconds: the frame arrived, the engine pass began, the result was
+handed on.
 
 **Encodings.** A stage sends hidden states as its `Assign.Enc` says, and reads whichever a frame says it is in.
 
@@ -110,7 +117,7 @@ i64 of that consumer's clock in nanoseconds: the frame arrived, the engine pass 
 |---|---|
 | 0 raw | float32 values |
 | 1 deflate | The same bytes as four planes, every float's top byte first and its lowest last, in one DEFLATE stream (RFC 1951). Nothing is lost. A payload that would not get smaller goes raw |
-| 2 fp4 | Four bits a value: the values change a little. Each row is on its own. First the row's ⌊w/256⌋ largest magnitudes as they are (u32 index, f32 value), which count as 0 below. Then for every 32 values a u16 scale and a nibble each, the low nibble first: bit 3 is the sign and bits 0 to 2 choose 0, 0.5, 1, 1.5, 2, 3, 4 or 6 times the scale, which is the float32 whose top 16 bits are the u16. A row of w values is 8⌊w/256⌋ + 2⌈w/32⌉ + ⌈w/2⌉ bytes |
+| 2 fp4 | Four bits a value: the values change a little. Each row is on its own. First the row's ⌊w/256⌋ largest magnitudes as they are (u32 index, f32 value), which count as 0 below. Then for every 32 values a u16 scale and a nibble each, the low nibble first: bit 3 is the sign and bits 0 to 2 choose 0, 0.5, 1, 1.5, 2, 3, 4 or 6 times the scale, which is the float32 whose top 16 bits are the u16. A row of w values is 8⌊w/256⌋ + 2⌈w/32⌉ + ⌈w/2⌉ bytes. The writer takes as scale the top 16 bits of a sixth of the block's largest magnitude, gives each value the nearest level, and writes one that is not a number as 0. A reader refuses a scale above `0x7e2a`, and an exact value that is not a number or not in the row |
 
 ## Getting a frame to the next stage
 
@@ -131,18 +138,19 @@ the process started.
 
 **Making a link.** The bridge's `Link` names the peer, 1 to 4 addresses to try, its key, and whether to stay passive.
 An end sends a probe to every address every 50 ms; a passive end only once it has heard the peer. A link is up when
-an end has heard the peer say that the peer hears it. When both ends are behind NATs (`Method` `stun`), the probes of
-the first 500 ms have a TTL of 2: they open the sender's own NAT and die before the peer's. A link that is not up
-after 5 s has failed, and is tried again when a `Link` asks 30 s later or the peer is heard. A link that is up sends a
-probe when it sent nothing for 2 s, goes down after 7 s without hearing the peer, and is closed when no session
-needed it for a minute.
+an end has heard the peer say that the peer hears it. When both ends are behind NATs (`Method` `stun`), an end's
+probes have a TTL of 2 for 500 ms, or until it hears the peer: they are meant to open its own NAT and die before the
+peer's. A link that is not up after 5 s has failed. It is tried again when the peer is heard, or when a `Link` comes
+30 s after the try began. A link that is up sends a probe when it sent nothing for 2 s, goes down after 7 s without
+hearing the peer, and is closed when no session needed it for a minute. A datagram belongs to a link by its tag and
+key, wherever it comes from, and a link that is up sends to the address it last heard the peer from.
 
 **Datagrams.** An 8-byte tag that names the link and the direction, then the plaintext sealed with AES-256-GCM: a
 random 12-byte nonce, the ciphertext, the 16-byte tag, with the 8-byte tag as additional data. The keys come from the
 X25519 secret of the two `Pub` through HKDF-SHA256 (salt: the two public keys, the lower first; info:
 `splitmesh link 1`): 80 bytes, two keys and then two tags, of which the end with the lower public key sends with the
-first. A datagram that starts with no link's tag, or does not open, is dropped. So a bridge, which passes the public
-keys on, can neither read nor forge one.
+first. A datagram that starts with no link's tag, or does not open, is dropped. So a bridge that passes the `Pub` keys
+on unchanged can neither read nor forge one. It is trusted to: nothing ties a key to its consumer.
 
 | Plaintext | |
 |---|---|
@@ -153,25 +161,29 @@ keys on, can neither read nor forge one.
 
 These integers are big-endian.
 
-**Messages.** A frame goes as one message: up to 64 blocks of 1024 bytes, sent all at once. The receiver delivers it
-when every block is there, and sends `A`. When the last block comes and others are missing it sends `R` at once, else
-15 ms after the latest block; a message that is not whole after 2 s is dropped. It knows the 64 newest messages it
-delivered, and answers a late copy with `A` alone. The sender waits for `A` for 250 ms on a link's first message and
-then four smoothed round trips, 60 ms at least, before the frame goes through the bridge. Two messages of more than one
-block in a row without an `A` take the link down. The consumer tells its bridge the round trips of its links
-(`Links`): a new one at once, a changed one every 2 s.
+**Messages.** A frame goes as one message: up to 64 blocks, each of 1024 bytes but the last, sent all at once. `seq`
+counts up with every message a socket sends, on any of its links. The receiver delivers a message when every block is
+there, and sends `A`. When the last block comes and others are missing it sends `R` at once, else 15 ms after the
+latest block. A message that is not whole after 2 s is dropped, and a link puts 64 together at once at most. A
+receiver remembers which of the 64 numbers up to the newest it delivered: a late copy of one of those gets `A` alone,
+and an older one no answer. The sender waits for `A` for 250 ms while the link has no round trip yet, then four
+smoothed round trips, 60 ms at least, before the frame goes through the bridge. Two messages of more than one block in
+a row without an `A` take the link down. The consumer tells its bridge the round trips of its links (`Links`): a new
+one at once, a changed one every 2 s.
 
 ## Kept sessions
 
 - **Marks.** After a pass that ends at one of `Assign.Marks`, a stage copies the session's state to host memory. It
   holds a session's last two marks.
-- **Keep.** On `Keep` a stage finishes the pass under way, stops and answers `Kept{Pos, Marks}`: where its state is,
-  and where its marks are. A stage that is being kept takes no more frames.
+- **Keep.** On `Keep` a stage stops at once and takes no more frames. A pass under way still runs to its end: its
+  result goes nowhere, but it counts in the answer, `Kept{Pos, Marks}`: where the state is, and where its marks are.
+  So the stages of a session that was stopped in the middle of a step can be at different positions.
 - **Continue.** An `Assign` with `At` for a session the consumer keeps: the stage puts its mark at `At` back, or stays
-  as it is when its state is at `At`, drops the marks past `At`, and only then answers `Assigned`.
+  as it is when its state is at `At`, drops the marks past `At`, and only then answers `Assigned`. A stage whose state
+  is gone, or is neither at `At` nor marked there, answers with `Err` and releases what it has.
 - **Eviction.** A consumer keeps `-keep-sessions` sessions (8), and drops the least recently used one for one more.
-  A live session that needs memory takes it from the kept ones. A consumer that drops a kept state tells its bridge
-  with a `Fail`, and the bridge frees the session.
+  A live session that needs memory takes it from the kept ones, and state that nothing used for an hour goes too. A
+  consumer that drops a kept state tells its bridge with a `Fail`, and the bridge frees the session.
 
 ## Files
 
