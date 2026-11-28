@@ -16,7 +16,9 @@ by cgo: Metal on macOS, CUDA on Linux. Models are GGUF files of the Qwen3.5 and 
 experts. It serves an OpenAI-compatible API and a web UI.
 
 What was left out of this implementation, what is planned and what has not been verified is in
-[docs/LEFT-OUT.md](docs/LEFT-OUT.md).
+[docs/LEFT-OUT.md](docs/LEFT-OUT.md). What each component speaks is in [docs/PROTOCOL-SERVER.md](docs/PROTOCOL-SERVER.md)
+(to its clients), [docs/PROTOCOL-BRIDGE.md](docs/PROTOCOL-BRIDGE.md) (to servers and consumers) and
+[docs/PROTOCOL-CONSUMER.md](docs/PROTOCOL-CONSUMER.md) (to its bridge and to other consumers).
 
 ## Quick start
 
