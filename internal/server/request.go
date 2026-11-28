@@ -115,8 +115,8 @@ func (s *Server) params(q *sampling) (genParams, *apiError) {
 	switch {
 	case p.max <= 0:
 		return p, invalid("max_tokens must be positive")
-	case p.topP < 0 || p.topP > 1 || p.topK > 1<<20:
-		return p, invalid("top_p must be in [0, 1] and top_k at most 1048576")
+	case p.topP < 0 || p.topP > 1 || p.topK < 0 || p.topK > 1<<20:
+		return p, invalid("top_p must be in [0, 1] and top_k in [0, 1048576]")
 	}
 	p.max = min(p.max, s.cfg.MaxTokensLimit)
 	if len(q.Stop) > 0 && string(q.Stop) != "null" {

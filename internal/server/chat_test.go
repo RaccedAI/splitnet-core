@@ -142,6 +142,7 @@ func TestChatRejects(t *testing.T) {
 		{"long stop", chatBody("Hi", map[string]any{"stop": []string{"a", strings.Repeat("x", 257)}}), nil, 400, "invalid_request_error", "256 bytes"},
 		{"top_p over 1", chatBody("Hi", map[string]any{"top_p": 1.5}), nil, 400, "invalid_request_error", "top_p"},
 		{"top_k over 2^20", chatBody("Hi", map[string]any{"top_k": 1<<20 + 1}), nil, 400, "invalid_request_error", "top_k"},
+		{"top_k negative", chatBody("Hi", map[string]any{"top_k": -1}), nil, 400, "invalid_request_error", "top_k"},
 		{"no messages", map[string]any{"messages": []any{}}, nil, 400, "invalid_request_error", "messages"},
 		{"image content", map[string]any{"messages": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "image_url"}}}}},
 			nil, 400, "invalid_request_error", "image_url"},
