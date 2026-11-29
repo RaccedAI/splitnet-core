@@ -14,7 +14,7 @@
 # startup, and the end of this script shows that line). Consumers can stop and start again, or be replaced by another split or
 # model, without a bridge restart. Another bridge peers with this one by dialing it (bridge -peer bridge-ai.racccoin.org:7100):
 # its request is approved like any other. Rerun to update. Logs: journalctl -u splitmesh-bridge.
-# BRIDGE_FLAGS is added to the bridge's command line, e.g. BRIDGE_FLAGS="-hidden fp4" ./deploy.sh. The unit is written
+# BRIDGE_FLAGS is added to the bridge's command line, e.g. BRIDGE_FLAGS="-hidden deflate" ./deploy.sh. The unit is written
 # anew by every run, so one without the variable takes its flags away again.
 set -euo pipefail
 cd "$(dirname "$0")"

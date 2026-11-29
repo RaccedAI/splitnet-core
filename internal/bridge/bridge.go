@@ -30,7 +30,7 @@ type Config struct {
 	Authorized         *auth.Authorized
 	Known              string        // the file that pins the keys of the bridges this one dials as a peer
 	Pass               int           // prompt tokens per pass through the pipeline (128)
-	Enc                uint8         // how the stages of its sessions send each other hidden states (wire.EncRaw; cmd/bridge asks for EncDeflate)
+	Enc                uint8         // how the stages of its sessions send each other hidden states (wire.EncRaw; cmd/bridge asks for EncFP4)
 	MaxHandshakes      int           // concurrent admissions (32)
 	MaxHandshakesPerIP int           // concurrent admissions from one address (4)
 	MaxRequests        int           // pending connection requests kept (64)

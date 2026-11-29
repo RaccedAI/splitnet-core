@@ -28,8 +28,8 @@ func main() {
 	keyFile := flag.String("key", auth.KeyFile, "this host's key file, created if missing: the bridge presents it to peers and admits it without listing")
 	authorized := flag.String("authorized-keys", auth.AuthorizedFile, "keys admitted, one per line (read on every connection, appended on approval)")
 	pass := flag.Int("pass", 128, "prompt tokens per pass through the pipeline")
-	hidden := flag.String("hidden", "deflate", "how the stages of a session send each other hidden states: deflate (float32, compressed: about "+
-		"a sixth smaller and the same values), raw (float32 as they are) or fp4 (4-bit floats, about a seventh of the bytes: the output changes a little)")
+	hidden := flag.String("hidden", "fp4", "how the stages of a session send each other hidden states: fp4 (4-bit floats, about a seventh of "+
+		"the bytes: the output changes a little), deflate (float32, compressed: about a sixth smaller and the same values) or raw (float32 as they are)")
 	maxHandshakes := flag.Int("max-handshakes", 32, "concurrent admissions (and 4 per address)")
 	maxRequests := flag.Int("max-requests", 64, "pending connection requests kept")
 	stall := flag.Duration("stall", 2*time.Minute, "a session without a token or a pass of its prompt for this long counts as lost")

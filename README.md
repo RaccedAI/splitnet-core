@@ -23,7 +23,7 @@ What was left out of this implementation, what is planned and what has not been 
 ## Quick start
 
 ```sh
-brew install ggml go node          # macOS; Linux: see Build
+brew install pkg-config ggml go node          # macOS; Linux: see Build
 ./build.sh
 M=models/Qwen3.5-0.8B-Q4_K_M
 bin/pull -out $M bartowski/Qwen_Qwen3.5-0.8B-GGUF Qwen_Qwen3.5-0.8B-Q4_K_M.gguf
@@ -38,7 +38,7 @@ quantization. It checks each file against the size and hash the Hub lists, and a
 
 `run.sh` builds everything and starts a bridge, three consumers that share this machine's GPU, and the server with
 the web UI on <http://localhost:8080/>. `FED=1 ./run.sh ...` starts two bridges that peer, with every second consumer
-on the second one. `DIRECT=0` keeps every frame on the relay, and `BRIDGE_FLAGS='-hidden fp4'` gives the bridge
+on the second one. `DIRECT=0` keeps every frame on the relay, and `BRIDGE_FLAGS='-hidden deflate'` gives the bridge
 flags. The file's header lists the other switches.
 
 ```sh
@@ -84,8 +84,8 @@ along it ten times a second, so that no TCP connection on the way falls back to 
 steps.
 
 **What goes between stages.** `bridge -hidden` sets how the stages of that bridge's sessions send each other hidden
-states. `raw` is their float32 values as they are: 4 KB a token on the 0.8B, 40 KB on Flash-Next. `deflate`, the
-default, sends the same values compressed, a sixth smaller, and the output stays what it was to the bit. `fp4`
+states. `raw` is their float32 values as they are: 4 KB a token on the 0.8B, 40 KB on Flash-Next. `deflate`
+sends the same values compressed, a sixth smaller, and the output stays what it was to the bit. `fp4`, the default,
 sends four bits a value, in blocks of 32 that share a scale, and of every 256 values of a row the largest as it is,
 because a model's hidden states have a few values tens or hundreds of times the others: 4.75 bits a value, about a
 seventh of the bytes. A decode step of the 0.8B is then one datagram and a pass of up to 107 tokens of its prompt
@@ -156,9 +156,9 @@ expert on the GPU counts only with `-expert-stats`, and cannot be steered: its r
 ### Build
 
 `./build.sh` builds `bin/{bridge,consumer,server,split,pull}` and the web UI (when npm is installed). The consumer
-needs ggml where pkg-config finds it: `brew install ggml` on macOS; on Linux, ggml v0.29.0 built with
-`cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70` (70: V100) and installed to `/usr/local`. Without ggml
-everything still builds, and a consumer can only seed files.
+needs ggml where pkg-config finds it: `brew install pkg-config ggml` on macOS; on Linux, pkg-config and ggml v0.29.0
+built with `cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70` (70: V100) and installed to `/usr/local`, then
+`ldconfig`. Without them everything still builds, and a consumer can only seed files.
 
 ### Run the processes by hand
 
@@ -244,7 +244,7 @@ hash its source lists, and a cut-off download resumes.
 
 | Script | What it does |
 |---|---|
-| `./deploy.sh [user@host]` | Installs the bridge on a Linux host as the systemd service `splitmesh-bridge` on port 7100 (TCP, and UDP for STUN). Rerun to update: its key and the keys it admits stay. `BRIDGE_FLAGS='-hidden fp4'` gives it flags, for as long as every run has them |
+| `./deploy.sh [user@host]` | Installs the bridge on a Linux host as the systemd service `splitmesh-bridge` on port 7100 (TCP, and UDP for STUN). Rerun to update: its key and the keys it admits stay. `BRIDGE_FLAGS='-hidden deflate'` gives it flags, for as long as every run has them |
 | `./package.sh` | Puts `consumer` (built for this host) and `split` and `pull` (macOS and Linux) in `dist/`, and builds Docker images of the bridge and of the server with the web UI |
 | `./vast.sh run <model> [A\|B\|C]` | Rents 8, 4 or 2 V100 instances on vast.ai. Each builds ggml and the consumer, pulls its chunk through the bridge (with `HF=`, its layer range from Hugging Face) and hosts it. `./vast.sh cleanup` destroys every instance on the account |
 
@@ -345,7 +345,7 @@ tests.
 | `bridge` | `-ws` | none | a second address, for pages in a browser: WebSocket over plain HTTP, as an `app` or a `consumer` |
 | `bridge` | `-peer` | none | a bridge to peer with (repeatable) |
 | `bridge` | `-pass` | 128 | prompt tokens per pass |
-| `bridge` | `-hidden` | `deflate` | how stages send each other hidden states: `deflate` (float32 compressed, a sixth smaller and the same values), `raw` (float32 as they are), `fp4` (4-bit floats, a seventh of the bytes: the output changes a little) |
+| `bridge` | `-hidden` | `fp4` | how stages send each other hidden states: `fp4` (4-bit floats, a seventh of the bytes: the output changes a little), `deflate` (float32 compressed, a sixth smaller and the same values), `raw` (float32 as they are) |
 | `bridge` | `-stall`, `-session-idle` | 2m, 10m | a session without progress is lost; one nobody polls is ended |
 | `bridge` | `-print-key` | | print this bridge's key line and exit |
 | `server` | `-model`, `-bridge`, `-listen`, `-ui` | | the model dir (tokenizer, template), its bridge, the HTTP address, the UI's files |
@@ -389,7 +389,7 @@ Dependencies point inward: `cmd` uses the packages of the second row, which use 
 
 On an M1 Pro (32 GB) unless said otherwise, greedy decoding, medians of the decode steps of one answer. Outside the
 paragraph that compares them, the hidden states went raw: what is now `-hidden raw` was the only way then, and
-`deflate`, today's default, adds 0.1 ms to a token of the 0.8B on one machine.
+`fp4`, today's default, adds 0.1 ms to a token of the 0.8B on one machine, as `deflate` does.
 
 **The ring (Qwen3.5-0.8B Q4_K_M).** One consumer: 8.5 ms per token. Three consumers on one machine: 9.4 through the
 relay, 9.3 over direct links, 9.3 across two peered bridges; the answers are the same text. With the bridge 20 ms

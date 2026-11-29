@@ -20,7 +20,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 rm -rf dist
 TAGS=ggml
-pkg-config --exists ggml 2> /dev/null || { TAGS=; echo "no ggml found by pkg-config: the consumer is built to seed files only" >&2; }
+pkg-config --print-errors --exists ggml || { TAGS=; echo "no ggml found by pkg-config (its reason is above): the consumer is built to seed files only" >&2; }
 go build -trimpath ${TAGS:+-tags $TAGS} -o "dist/consumer-$(go env GOOS)-$(go env GOARCH)" ./cmd/consumer
 for t in darwin/arm64 linux/amd64 linux/arm64; do
   for c in split pull; do

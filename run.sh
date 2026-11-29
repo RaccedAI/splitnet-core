@@ -10,7 +10,7 @@
 # DIRECT=0 keeps every frame on the bridge's relay (no direct links between the consumers).
 # GPUS=n, on a host with n NVIDIA GPUs, runs consumer i on GPU i mod n (CUDA_VISIBLE_DEVICES).
 # CONSUMER_FLAGS is passed to every consumer, e.g. CONSUMER_FLAGS="-gpu-weights 8GiB -expert-bias 0.5".
-# BRIDGE_FLAGS is passed to the bridges it starts, e.g. BRIDGE_FLAGS="-hidden fp4".
+# BRIDGE_FLAGS is passed to the bridges it starts, e.g. BRIDGE_FLAGS="-hidden deflate".
 # Keys: every process here shares ~/.splitmesh/key (created on first start) and a bridge admits its own key, so nothing
 # has to be approved for a local run.
 # BRIDGE=host[:7100] uses the bridge that is already running there instead of starting one: the consumers and the server
