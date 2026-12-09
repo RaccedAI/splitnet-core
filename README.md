@@ -525,3 +525,38 @@ host-side pick is the one kept; the in-graph one was measured and removed.
 **The 35B-A3B on one V100 (32 GB), as a pipeline.** One consumer with the whole model (12.6 GB) on the GPU: 8.2 ms
 per token. Two consumers with 134 of 256 experts each (7.5 GB together): 31.2 ms per token and the same text; with
 `-expert-bias 0.5`: 25.8 ms.
+
+**Flash-Next on one card, beside vLLM and Basalt** (2026-12-08, a rented RTX PRO 6000 Blackwell with 96 GB: Q4_K_M
+as one consumer of all 48 layers under `-hidden raw`, on ggml v0.29.0 built there with CUDA 13.0 and
+`-DCMAKE_CUDA_ARCHITECTURES=120`; vLLM with primitive-ai's NVFP4 checkpoint and its MTP draft of 3 tokens; Basalt
+v0.7.1 with its NVFP4-DQ6_K pack, drafting as it ships and, for 4 of the rounds, switched off. One engine loaded at a
+time and the same streamed requests to each: greedy, thinking off, 12 rounds of 19 requests drawn from 15 public
+datasets, then 4 and 8 clients in a closed loop for 3 minutes each. Medians; an answer's tokens are counted again
+with the model's tokenizer, since a drafting engine sends several in a chunk):
+
+| | vLLM | splitmeshai | Basalt | Basalt, no drafting |
+|---|---|---|---|---|
+| Decode, tokens a second | 158 | 132 | 308 | 196 |
+| The same prompts' decode rate against vLLM's | | 0.74 | 1.96 | 1.18 |
+| The first token of a prompt under 500 tokens | 138 ms | 105 ms | 130 ms | 168 ms |
+| The first token of a prompt of 16,200 tokens | 1.39 s | 12.5 s | 1.76 s | 1.77 s |
+| A prompt's tokens a second, at 4k and at 16k | 11,211 and 11,660 | 1,380 and 1,290 | 8,329 and 9,189 | 8,054 and 9,152 |
+| Decode after a prompt of 4k and of 16k | 150 and 152 | 95 and 60 | 296 and 307 | 192 and 193 |
+| Tokens a second over whole requests of the eight short kinds of prompt: 1, 4, 8 clients | 156, 388, 472 | 120, 138, 188 | 270, 322, 370 | 163 with 1 |
+| The same over all 16 kinds of prompt, 1 client | 133 | 72 | 218 | 148 |
+| A chat's later turns: the first token; prompt tokens kept, of 549 | 140 ms; 0 | 65 ms; 500 | 91 ms; 500 | 239 ms; 506 |
+| From the start of the processes to the first answer | 239 s | 42 s | 20 s | 19 s |
+| Most GPU memory in use, MiB | 95,197 | 85,756 | 78,954 | 77,232 |
+| Round 1 sent again: the same text | 4 of 19 | 18 of 19 | 19 of 19 | |
+
+All 48 layers fit on the card: 84.4 GB of weights (81,292 MiB in use after the load) and the 35.2 GB n-gram table on
+the host, read from the mapped file. With no draft a token takes 7.6 ms whatever is being written, 129 to 133 tokens
+a second over twelve kinds of answer, where vLLM's draft makes 133 (a story) to 231 (JSON) of its rate and Basalt's
+236 to 524; on stories the three-token draft buys vLLM nothing over splitmeshai (133 against 131). A prompt is where
+splitmeshai loses: its passes run at 1,300 tokens a second, a ninth of vLLM's rate, and a token after a long prompt
+is slower (95 a second after 4k, 60 after 16k). Clients share the consumer's one engine queue: on short prompts
+eight get 188 tokens a second between them where one gets 120, and vLLM's eight get 472 where one gets 156. Kept
+sessions show in a chat's later turns, the fastest of the three. The three engines counted the same prompt tokens as
+the Hugging Face tokenizer on a 16k document, a seven-message chat and a Japanese prompt, and passed the same answer
+checks within what 12 items can show (HumanEval 11 of 12 each; MMLU 9 for splitmeshai's Q4_K_M, 11 for the two NVFP4
+engines). One host, one evening, one run of each engine.

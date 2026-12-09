@@ -52,7 +52,12 @@ func (t *Tokenizer) EncodeText(text string) ([]int32, error) {
 	return t.encodeText(text, nil), nil
 }
 
+// encodeText appends the ids of text between added tokens. HF normalizes there too: it splits at the added tokens
+// first, none of these files' being a "normalized" one.
 func (t *Tokenizer) encodeText(text string, out []int32) []int32 {
+	if t.nfc {
+		text = nfc(text)
+	}
 	for i := 0; i < len(text); {
 		j := t.pieceEnd(text, i)
 		out = t.bpe(text[i:j], out)

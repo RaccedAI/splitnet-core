@@ -2,6 +2,9 @@
 // (special) tokens, so text from an API client can never become a control token; Encode does, for raw prompts whose
 // caller owns the whole string. Chat templates live in internal/chat, which inserts control tokens by id.
 //
+// Text is put in NFC first, the normalizer of those files (nfc.go), so tokens decode to the NFC of the text: for
+// nearly all text, the text itself.
+//
 // Merges are keyed by token ids and applied with a heap, so a piece of n bytes costs O(n log n) however hostile it
 // is; the pretokenizer runs over the bytes without copying; added tokens are only looked for at '<'.
 package tok
@@ -34,6 +37,7 @@ type Tokenizer struct {
 	special  map[string]int32 // added tokens by spelling
 	specials []string         // added tokens, longest first (all start with '<')
 	marks    bool             // the pretokenizer counts combining marks as letters, as the model's regex does
+	nfc      bool             // text is put in NFC first, the normalizer of tokenizer.json
 }
 
 // maxTokenID bounds the ids a tokenizer.json may use (the vocab tables are sized by the largest one).
@@ -42,7 +46,6 @@ const maxTokenID = 1 << 24
 func pairKey(a, b int32) uint64 { return uint64(uint32(a))<<32 | uint64(uint32(b)) }
 
 // Load reads dir/tokenizer.json.
-// ponytail: NFC normalization skipped (no stdlib support); non-NFC input tokenizes differently from HF.
 func Load(dir string) (*Tokenizer, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "tokenizer.json"))
 	if err != nil {
@@ -53,7 +56,8 @@ func Load(dir string) (*Tokenizer, error) {
 			ID      int32  `json:"id"`
 			Content string `json:"content"`
 		} `json:"added_tokens"`
-		PreTokenizer json.RawMessage `json:"pre_tokenizer"`
+		Normalizer   *struct{ Type string } `json:"normalizer"`
+		PreTokenizer json.RawMessage        `json:"pre_tokenizer"`
 		Model        struct {
 			Type   string           `json:"type"`
 			Vocab  map[string]int32 `json:"vocab"`
@@ -67,6 +71,12 @@ func Load(dir string) (*Tokenizer, error) {
 		return nil, fmt.Errorf("tokenizer.json: unsupported model type %q", tj.Model.Type)
 	}
 	t := &Tokenizer{merges: map[uint64]merge{}, special: map[string]int32{}, marks: strings.Contains(string(tj.PreTokenizer), `p{M}`)}
+	if n := tj.Normalizer; n != nil {
+		if n.Type != "NFC" {
+			return nil, fmt.Errorf("tokenizer.json: unsupported normalizer %q", n.Type)
+		}
+		t.nfc = true
+	}
 	enc, dec := byteTables()
 	maxID := int32(-1)
 	for _, id := range tj.Model.Vocab {
