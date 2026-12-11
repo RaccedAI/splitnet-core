@@ -38,6 +38,9 @@ func main() {
 	flag.Func("max-kv-bytes", "GPU memory all sessions together may hold, e.g. 4GiB or 512MiB (default 4GiB)",
 		func(s string) (err error) { maxKV, err = parseSize(s); return err })
 	batch := flag.Int("batch", maxBatch, "most single-token steps of different sessions per GPU pass (1: no batching)")
+	batchWait := flag.Duration("batch-wait", 500*time.Microsecond, "on a consumer that hosts every layer: how long a GPU pass waits for the "+
+		"steps of the other sessions that are mid-answer, which follow their last token at once, so that they share it (0: it takes "+
+		"the steps that are queued)")
 	serveFiles := flag.Bool("serve-files", true, "let pull clients download this chunk through the bridge")
 	seedOnly := flag.Bool("seed-only", false, "only seed this chunk's files to pull clients through the bridge: load no weights and "+
 		"host no sessions (needs no ggml build)")
@@ -76,12 +79,14 @@ func main() {
 		log.Fatal("-expert-bias takes 0 to 100; it and -slot-profile apply with -gpu-weights")
 	case *batch < 1 || *batch > maxBatch, *maxSessions < 1, o.MaxPos < 1, *keepSessions < 0:
 		log.Fatalf("-batch takes 1..%d; -max-sessions and -max-pos must be positive, -keep-sessions not negative", maxBatch)
+	case *batchWait < 0 || *batchWait > 10*time.Millisecond:
+		log.Fatal("-batch-wait takes 0 to 10ms: every pass of several sessions may wait that long")
 	case *seedOnly && !*serveFiles:
 		log.Fatal("-seed-only serves the chunk's files, so it takes no -serve-files=false")
 	}
-	// For measurements (splitnet-moe-research reads the files): every router pick, a line per pass, a cap on a pass's
-	// tokens.
-	o.Routes, o.PageLog = os.Getenv("SPLITMESH_ROUTES"), os.Getenv("SPLITMESH_PAGE_LOG")
+	// For measurements (splitnet-moe-research reads the first two files): every router pick, a line per pass with what
+	// its routers loaded, a line per pass with its sessions and whether its graph was built, a cap on a pass's tokens.
+	o.Routes, o.PageLog, o.PassLog = os.Getenv("SPLITMESH_ROUTES"), os.Getenv("SPLITMESH_PAGE_LOG"), os.Getenv("SPLITMESH_PASS_LOG")
 	o.MaxRows, _ = strconv.Atoi(os.Getenv("SPLITMESH_MAX_ROWS"))
 
 	key, err := auth.LoadKey(*keyFile) // before the model, so a key problem shows at once
@@ -101,7 +106,7 @@ func main() {
 	host, _ := os.Hostname()
 	l.info.Host = auth.SanitizeName(host)
 	cfg := consumer.Config{Engine: l.eng, Info: l.info, Files: l.files, MaxSessions: *maxSessions, KeepSessions: *keepSessions, SessionIdle: sessionIdle,
-		MaxPos: l.maxPos, MaxKVBytes: maxKV, MaxBatch: *batch, PassTimeout: passTimeout,
+		MaxPos: l.maxPos, MaxKVBytes: maxKV, MaxBatch: *batch, BatchWait: *batchWait, PassTimeout: passTimeout,
 		OnHang: func(d time.Duration) {
 			log.Fatalf("an engine pass has run for %v: the device hangs; exiting, to be restarted", d)
 		}}

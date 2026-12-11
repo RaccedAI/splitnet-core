@@ -1,8 +1,8 @@
 // Package consumer hosts one chunk of a model for a bridge. A consumer dials its bridge and says what it hosts; the
 // bridge then makes it a stage of sessions (stage.go): it takes each session's frames from the stage before it, runs
 // them through the chunk and hands the result to the stage after it, over a direct link to that consumer or through
-// the bridges (edge.go). One worker goroutine owns the engine and the sessions' state: it runs the queued passes in
-// order and lets single-token steps of different sessions share an engine pass. A consumer without an engine is a
+// the bridges (edge.go). One worker goroutine, on a thread of its own, owns the engine and the sessions' state: it runs
+// the queued passes in order and lets single-token steps of different sessions share an engine pass. A consumer without an engine is a
 // seeder: it serves its chunk's files to pull clients and takes no session.
 package consumer
 
@@ -34,6 +34,7 @@ type Config struct {
 	MaxPos       int           // most positions a session may reach
 	MaxKVBytes   int64         // device memory all sessions together may hold (0: no limit)
 	MaxBatch     int           // most single-token steps of different sessions in one engine pass (at least 1)
+	BatchWait    time.Duration // how long such a pass waits for the steps of sessions that are about to step again (0: it takes what is queued)
 
 	// Direct is the UDP address the consumer's direct links to other consumers use (":0" for any port); "" keeps every
 	// frame on the relay. Gateway is the NAT to ask for a port mapping: its address, "auto" to find it, "" not to ask.

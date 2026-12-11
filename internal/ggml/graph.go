@@ -64,7 +64,7 @@ func (b *builder) build() {
 			ln.n = c.kvLen(ln.S, ln.T)
 			ln.mask = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(ln.n), i64(ln.T)))
 			ln.rows = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I64, i64(ln.T)))
-			if hp := &c.hp; c.nQSA > 0 && (ln.pos+ln.T)/hp.kpool > hp.idxTop {
+			if c.sparse(ln.pos + ln.T) {
 				ln.qsa = b.newQSAInputs(ln)
 			}
 		}
@@ -144,7 +144,7 @@ func (b *builder) setInputs() {
 		setInput(ln.mask, mask)
 		setInput(ln.rows, rows)
 		if ln.qsa != nil {
-			ln.qsa.set(&b.c.hp, ln.pos, ln.T, n)
+			ln.qsa.set(b.c, ln.pos, ln.T, n)
 		}
 	}
 	setInput(b.pos, pos)
@@ -220,13 +220,14 @@ func (b *builder) cols(t tensor, ln *lane, d int) tensor {
 	return C.ggml_view_4d(b.ctx, t, ne[0], ne[1], ne[2], ne[3], t.nb[1], t.nb[2], t.nb[3], C.size_t(ln.t0)*t.nb[d])
 }
 
-// setRows writes t's rows (ne0*ne1 values each) into rows ln.rows of the cache c ([ne0, ne1, cap] or [ne0, cap]).
-func (b *builder) setRows(c, t tensor, ln *lane) {
+// setRows writes t's rows (ne0*ne1 values each) into the rows of the cache c ([ne0, ne1, cap] or [ne0, cap]) that rows
+// names: an i64 for each row of t, no two the same.
+func (b *builder) setRows(c, t, rows tensor) {
 	w := c.ne[0] * c.ne[1]
 	if c.ne[2] == 1 {
 		w = c.ne[0]
 	}
-	b.expand(C.ggml_set_rows(b.ctx, C.ggml_reshape_2d(b.ctx, c, w, C.ggml_nelements(c)/w), C.ggml_reshape_2d(b.ctx, t, w, i64(ln.T)), ln.rows))
+	b.expand(C.ggml_set_rows(b.ctx, C.ggml_reshape_2d(b.ctx, c, w, C.ggml_nelements(c)/w), C.ggml_reshape_2d(b.ctx, t, w, rows.ne[0]), rows))
 }
 
 // cat joins the lanes' parts along dimension d, the rows (the one part of a pass of one lane).

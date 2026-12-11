@@ -63,8 +63,9 @@ func (c *Chunk) HasHead() bool  { return c.Layer1 == c.hp.nLayer }
 // MaxPos is the most positions a session may reach.
 func (c *Chunk) MaxPos() int { return c.maxPos }
 
-// KVBytesPerPos is what one more position costs a session (float32 K and V of every attention layer, and the raw
-// indexer key of every sparse one).
+// KVBytesPerPos is the most that one more position costs a session: float32 K and V of every attention layer, and the
+// raw indexer key of every sparse one, which past the positions a session passes while dense is a pooled key for each
+// kpool of them (Chunk.kvBytes).
 func (c *Chunk) KVBytesPerPos() int64 { return int64(2*c.nAttn*c.kvRow() + 4*c.nQSA*c.hp.idxDim) }
 
 func (c *Chunk) kvRow() int { return 4 * c.hp.nHeadKV * c.hp.headDim }

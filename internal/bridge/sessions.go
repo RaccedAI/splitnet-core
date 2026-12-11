@@ -209,10 +209,20 @@ func (b *Bridge) claim(owner uint64, a *wire.RunArgs) (*run, error) {
 	return r, nil
 }
 
-// passFor is how many tokens a pass of a model with that many floats per token may carry: the bridge's setting, or as
-// many as fit a frame.
-func (b *Bridge) passFor(hidden int) int {
-	return max(1, min(b.cfg.Pass, (wire.MaxFrame-4096)/(4*hidden)))
+// passFor is how many tokens a pass of a session on path may carry: the bridge's setting, or as many rows as fit the
+// frame of every stage that hands hidden states on, in the way it sends them (raw from a stage that does not know the
+// bridge's encoding itself) and as the stage that reads them counts them: as raw ones, whatever the encoding, unless
+// it says wire.EncRows. The head hands on token ids, so a path of one consumer is held by the setting alone.
+func (b *Bridge) passFor(path []*node) int {
+	pass := b.cfg.Pass
+	for i, next := range path[1:] {
+		enc := min(b.encFor(path[i]), b.encFor(next))
+		if next.info.Encs>>wire.EncRows&1 == 0 {
+			enc = wire.EncRaw
+		}
+		pass = min(pass, wire.MaxRows(enc, next.info.Hidden))
+	}
+	return max(1, pass)
 }
 
 // encFor is how a stage encodes the hidden states it sends to next: the bridge's setting, or raw when next does not
@@ -235,9 +245,9 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 	r.mu.Lock()
 	answers, gen := r.answers, r.gen
 	r.mu.Unlock()
-	n := len(r.path)
+	n, pass := len(r.path), b.passFor(r.path)
 	for i, st := range r.path {
-		as := &wire.Assign{Session: r.id, Index: i, Pred: ids[(i+n-1)%n], Succ: ids[(i+1)%n], First: i == 0, Head: i == n-1, Pass: b.passFor(st.info.Hidden),
+		as := &wire.Assign{Session: r.id, Index: i, Pred: ids[(i+n-1)%n], Succ: ids[(i+1)%n], First: i == 0, Head: i == n-1, Pass: pass,
 			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Run: gen}
 		if as.Head {
 			s := a.Sampling

@@ -11,10 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"time"
 )
 
-// graphSize bounds the nodes of one pass (about 80 per layer for one session, more per extra session).
-const graphSize = 16384
+// graphSize bounds the nodes of one pass, and the tensors its graph is made of. A layer takes some 130 nodes for one
+// session and 35 more for each further one: eight sessions that attend sparsely through all 48 layers of
+// Qwen3.8-Flash-Next come to about 17500 (the tiny qwen4exp's counts, times six, with ten experts a token).
+const graphSize = 32768
 
 // Step is one session's share of a pass: T tokens at the session's position, ids on the first chunk, else T rows of
 // hidden states, and what to return.
@@ -45,6 +48,7 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 	if m := c.MaxRows(); m > 0 && steps[0].T > m {
 		return c.forwardInParts(steps[0], m)
 	}
+	start := time.Now()
 	for _, st := range steps {
 		if err := st.S.growKV(st.S.pos + st.T); err != nil {
 			return nil, err
@@ -52,7 +56,8 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 	}
 	key := c.passKey(steps)
 	b := c.prev
-	if b != nil && b.key == key { // the last pass's graph fits this one: only its inputs change
+	built := b == nil || b.key != key
+	if !built { // the last pass's graph fits this one: only its inputs change
 		for i, st := range steps {
 			b.lanes[i].Step, b.lanes[i].pos = st, st.S.pos
 		}
@@ -90,6 +95,7 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 	}
 	c.passEnd(b)
 	res := b.results()
+	var ids []uint64
 	for _, ln := range b.lanes {
 		ln.S.pos += ln.T
 		if b.pleEmb != nil {
@@ -97,6 +103,12 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 			s.pleTail = append(s.pleTail, ln.Tokens...)
 			s.pleTail = s.pleTail[max(0, len(s.pleTail)-(c.hp.pleNgram-1)):]
 		}
+		if c.passLog != nil {
+			ids = append(ids, ln.S.id)
+		}
+	}
+	if c.passLog != nil {
+		passLine(c.passLog, start, b.lanes[0].pos, b.T, ids, built, c.t0.Sub(start), time.Since(c.t0))
 	}
 	return res, nil
 }
@@ -145,15 +157,14 @@ func (c *Chunk) check(steps []Step) error {
 
 // passKey names the graph steps need: everything its shape and its tensors depend on. Inputs carry the rest (token
 // ids, hidden states, positions, masks, cache rows), so a graph serves every pass with its key, as long as no other
-// graph was allocated in between (the scheduler keeps one allocation).
+// graph was allocated in between (the scheduler keeps one allocation). A session's single-token passes keep a key
+// while the rows they attend over (kvLen) and the blocks they score (poolRows) keep their padded lengths: for 256
+// positions less the one by which the two paddings step apart.
 func (c *Chunk) passKey(steps []Step) string {
 	k := fmt.Sprint(steps[0].Head, steps[0].MaxID)
 	for _, st := range steps {
-		s, nb := st.S, 0
-		if c.nQSA > 0 && (s.pos+st.T)/c.hp.kpool > c.hp.idxTop {
-			nb = (s.pos + st.T) / c.hp.kpool
-		}
-		k += fmt.Sprintf("|%d %d %d %d %d %d", s.id, s.kvCap, st.T, c.kvLen(s, st.T), nb, st.TopK)
+		s, p := st.S, c.qsaPlan(st.S.pos, st.T)
+		k += fmt.Sprintf("|%d %d %d %d %d %t %t %d %d", s.id, s.kvCap, st.T, c.kvLen(s, st.T), p.n, p.ring, p.dense, p.held, st.TopK)
 	}
 	return k
 }

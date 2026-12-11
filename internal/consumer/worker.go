@@ -1,10 +1,12 @@
 package consumer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log"
+	"runtime"
 	"slices"
 	"time"
 )
@@ -66,15 +68,21 @@ func (c *Consumer) do(ctx context.Context, j *job) result {
 
 // worker owns the engine and the session table for the life of one connection.
 type worker struct {
-	c   *Consumer
-	tab *table
-	err error // the engine failed: every job gets this
+	c    *Consumer
+	tab  *table
+	err  error    // the engine failed: every job gets this
+	back []uint64 // the sessions of the last pass that step again at once: see take
 }
 
 // work runs the queued jobs in order until quit closes, then releases every session. Once the engine fails it calls
 // failed, so that the connection ends, fails every job still coming, and returns the engine's error. evicted hears of
 // every kept session whose state it dropped to make room or for idling.
 func (c *Consumer) work(quit <-chan struct{}, failed func(error), evicted func(uint64)) error {
+	// The engine is driven from one thread. A goroutine that waited for a job goes on wherever the scheduler puts it,
+	// and a pass launched from a thread that just woke took 1.76 times as long as one from the thread before it
+	// (8 sessions of the 0.8B on an RTX 5070 Ti: 11.3 ms against 6.4 ms): a GPU driver keeps state by thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	w := &worker{c: c, tab: newTable(c.cfg.MaxSessions, c.cfg.KeepSessions, c.cfg.SessionIdle, c.now, evicted)}
 	defer w.tab.clear()
 	var next *job
@@ -97,24 +105,52 @@ func (c *Consumer) work(quit <-chan struct{}, failed func(error), evicted func(u
 }
 
 // take returns j and, when j is a decode step, the decode steps of other sessions that ask the engine for the same
-// thing (the engine gives a pass one Head and one MaxToken) queued right behind it, up to MaxBatch and without waiting
-// for more. The first queued job it cannot add comes back as next, to run right after, so jobs run in the order they
-// came.
+// thing (the engine gives a pass one Head and one MaxToken), up to MaxBatch: those queued right behind it, and those
+// of the sessions in back, for which it waits up to BatchWait. Those are the sessions of the last pass that this
+// consumer is the whole path of: each steps again as soon as its token is sampled, microseconds later, and a pass that
+// starts on the first of them to come back runs without the others, which then run without it, pass after pass. One
+// that stays away that long has stopped, and none is waited for again until a pass names it. The first job it cannot
+// add comes back as next, to run right after, so jobs run in the order they came. The steps come sorted by session,
+// whatever order they came in: the engine keeps a pass's graph for the next pass of the same sessions in that order.
 func (w *worker) take(j *job) (batch []*job, next *job) {
 	batch = []*job{j}
-	for j.decode() && len(batch) < w.c.cfg.MaxBatch {
+	has := func(id uint64) bool {
+		return slices.ContainsFunc(batch, func(b *job) bool { return b.pass.session == id })
+	}
+	var late <-chan time.Time
+	more := func() *job { // the next job: one that is queued, else one that a session of back sends within the wait
 		select {
 		case k := <-w.c.jobs:
-			if !k.decode() || k.pass.maxToken != j.pass.maxToken || k.pass.head != j.pass.head ||
-				slices.ContainsFunc(batch, func(b *job) bool { return b.pass.session == k.pass.session }) {
-				return batch, k
-			}
-			batch = append(batch, k)
+			return k
 		default:
-			return batch, nil
+		}
+		if w.c.cfg.BatchWait <= 0 || !slices.ContainsFunc(w.back, func(id uint64) bool { return !has(id) }) {
+			return nil
+		}
+		if late == nil {
+			late = time.After(w.c.cfg.BatchWait)
+		}
+		select {
+		case k := <-w.c.jobs:
+			return k
+		case <-late:
+			w.back = nil
+			return nil
 		}
 	}
-	return batch, nil
+	for j.decode() && len(batch) < w.c.cfg.MaxBatch {
+		k := more()
+		if k == nil {
+			break
+		}
+		if !k.decode() || k.pass.maxToken != j.pass.maxToken || k.pass.head != j.pass.head || has(k.pass.session) {
+			next = k
+			break
+		}
+		batch = append(batch, k)
+	}
+	slices.SortFunc(batch, func(a, b *job) int { return cmp.Compare(a.pass.session, b.pass.session) })
+	return batch, next
 }
 
 // run runs a free on its own, or the passes of batch in one engine pass, and answers each job.
@@ -169,11 +205,15 @@ func (w *worker) run(batch []*job) {
 		}
 		return
 	}
+	w.back = w.back[:0]
 	for i, j := range jobs {
 		if e := w.tab.get(j.pass.session); j.pass.mark && reqs[i].Err == nil && e != nil {
 			m := eng.Mark(e.s)
 			e.mark(m)
 			w.c.markOnce.Do(func() { log.Printf("a mark of this chunk's state holds %d bytes", m.Bytes()) })
+		}
+		if j.pass.head && j.pass.tokens != nil && reqs[i].Err == nil { // its stage takes ids and samples: it feeds itself the token
+			w.back = append(w.back, j.pass.session)
 		}
 		j.done <- result{req: reqs[i], start: start, batch: len(reqs)}
 	}

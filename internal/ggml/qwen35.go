@@ -64,8 +64,8 @@ func (b *builder) attention(i int, L *layer, cur tensor) tensor {
 		}
 		ql, kl, vl, Tl := b.cols(q, ln, 2), b.cols(k, ln, 2), b.cols(v, ln, 2), i64(ln.T)
 		kc, vc := ln.S.k[i], ln.S.v[i]
-		b.setRows(kc, kl, ln)
-		b.setRows(vc, vl, ln)
+		b.setRows(kc, kl, ln.rows)
+		b.setRows(vc, vl, ln.rows)
 		n := i64(ln.n)
 		keys := C.ggml_permute(ctx, C.ggml_view_3d(ctx, kc, i64(hd), i64(KV), n, kc.nb[1], kc.nb[2], 0), 0, 2, 1, 3)                   // [hd, n, KV]
 		vals := C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_view_3d(ctx, vc, i64(hd), i64(KV), n, vc.nb[1], vc.nb[2], 0), 1, 2, 0, 3)) // [n, hd, KV]

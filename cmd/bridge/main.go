@@ -27,7 +27,8 @@ func main() {
 		"of their own tokenizer) or as a consumer; none by default. Plain HTTP: off this machine, put a proxy that speaks TLS in front")
 	keyFile := flag.String("key", auth.KeyFile, "this host's key file, created if missing: the bridge presents it to peers and admits it without listing")
 	authorized := flag.String("authorized-keys", auth.AuthorizedFile, "keys admitted, one per line (read on every connection, appended on approval)")
-	pass := flag.Int("pass", 128, "prompt tokens per pass through the pipeline")
+	pass := flag.Int("pass", 1024, "prompt tokens per pass through the pipeline, 4096 at most, and no more than fit a frame of every "+
+		"stage that hands hidden states on (-hidden): a model on one consumer hands on none")
 	hidden := flag.String("hidden", "fp4", "how the stages of a session send each other hidden states: fp4 (4-bit floats, about a seventh of "+
 		"the bytes: the output changes a little), deflate (float32, compressed: about a sixth smaller and the same values) or raw (float32 as they are)")
 	maxHandshakes := flag.Int("max-handshakes", 32, "concurrent admissions (and 4 per address)")

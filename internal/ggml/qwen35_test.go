@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
@@ -673,5 +674,219 @@ func TestMarkRewind(t *testing.T) {
 			t.Error("a rewind to another session's mark was taken")
 		}
 		t.Logf("a mark holds %d bytes", mk.Bytes())
+	})
+}
+
+// TestKeyPlan follows a session's indexer keys through passes of any length, marks and rewinds, moved as sparseMask
+// moves them by qsaPlan, each key a number of its own. Whenever the session is sparse, every complete block's pooled
+// key must be of that block's positions as they were last run, in order, and the open block must hold the keys of the
+// positions after them; while it is dense, its positions' rows must hold theirs. It needs no model.
+func TestKeyPlan(t *testing.T) {
+	const kp, limit = 4, 300
+	c := &Chunk{nQSA: 1}
+	c.hp.kpool, c.hp.idxTop = kp, 2
+	type state struct {
+		pos  int
+		open [kp]int
+	}
+	var (
+		s      state
+		marks  []state
+		idx    = make([]int, c.sparseFrom())
+		pooled = map[int][kp]int{}
+		key    = map[int]int{} // each position's key, as it was last run
+		keys   int
+	)
+	r := rand.New(rand.NewSource(1))
+	for step, sparse, rewinds := 0, 0, 0; step < 50000; step++ {
+		switch r.Intn(8) {
+		case 0:
+			marks = append(marks, s)
+		case 1:
+			if len(marks) > 0 { // back to a mark, which drops the later ones
+				i := r.Intn(len(marks))
+				s, marks, rewinds = marks[i], marks[:i+1], rewinds+1
+			}
+			continue
+		}
+		T := 1
+		if r.Intn(2) == 0 {
+			T = 1 + r.Intn(11)
+		}
+		if r.Intn(40) == 0 || s.pos+T > limit { // another session
+			s, marks = state{}, nil
+		}
+		p := c.qsaPlan(s.pos, T)
+		in := make([]int, T)
+		for i := range in {
+			keys++
+			in[i], key[s.pos+i] = keys, keys
+		}
+		switch {
+		case p.n == 0:
+			copy(idx[s.pos:], in)
+		case p.ring:
+			s.open[p.slot] = in[0]
+			pooled[p.first] = s.open
+		default:
+			held := idx
+			if !p.dense {
+				held = s.open[:]
+			}
+			held = held[:p.held]
+			in = append(slices.Clone(held), in...)
+			for j := range p.blocks {
+				pooled[p.first+j] = [kp]int(in[j*kp:])
+			}
+			copy(s.open[:p.left], in[p.blocks*kp:])
+		}
+		s.pos += T
+		if !c.sparse(s.pos) {
+			for q := range s.pos {
+				if idx[q] != key[q] {
+					t.Fatalf("step %d: dense at %d after a pass of %d, and position %d's row holds key %d, not %d", step, s.pos, T, q, idx[q], key[q])
+				}
+			}
+			continue
+		}
+		sparse++
+		for q := range s.pos {
+			got := s.open[q%kp]
+			if q/kp < s.pos/kp {
+				got = pooled[q/kp][q%kp]
+			}
+			if got != key[q] {
+				t.Fatalf("step %d: at %d after a pass of %d (%+v), block %d holds key %d for position %d, not %d", step, s.pos, T, p, q/kp, got, q, key[q])
+			}
+		}
+		if step == 49999 && (sparse < 10000 || rewinds < 1000) {
+			t.Errorf("%d sparse passes and %d rewinds: the walk checked little", sparse, rewinds)
+		}
+	}
+}
+
+// digest stands for a pass's logits where every one of them is to be compared: their bits, hashed.
+func digest(v []float32) uint64 {
+	h := uint64(14695981039346656037)
+	for _, x := range v {
+		h = (h ^ uint64(math.Float32bits(x))) * 1099511628211
+	}
+	return h
+}
+
+// TestDecodeGraph steps a session one token at a time from 12 positions to 263, across the rows it attends over
+// growing past 256 and, on qwen4exp, through 63 blocks completing. From its second step until a padded length steps,
+// at position 255, every pass must rerun one graph. Its logits must be, bit for bit, those of a session whose every
+// pass builds its graph anew, so nothing of a position is left in a graph that is rerun, and those of a session whose
+// cache was grown beforehand, so growing it on the way copies what it held.
+func TestDecodeGraph(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		c := load(t, path, -1, -1)
+		toks := refs[len(refs)-1].Tokens
+		const from, to = 12, 263
+		if len(toks) < to {
+			t.Fatalf("the long prompt has %d tokens", len(toks))
+		}
+		run := func(what string, before func(*Session), each func(pos int)) []uint64 {
+			s, err := c.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Release()
+			before(s)
+			var out []uint64
+			for pos := 0; pos < to; pos++ {
+				ids := toks[pos : pos+1]
+				if pos == 0 {
+					ids, pos = toks[:from], from-1
+				}
+				each(pos)
+				res, err := c.Forward([]Step{{S: s, Tokens: ids, T: len(ids), Head: true}})
+				if err != nil {
+					t.Fatalf("%s, at %d: %v", what, pos, err)
+				}
+				out = append(out, digest(res[0].Logits))
+			}
+			return out
+		}
+		var g *builder
+		rerun := run("one graph", func(*Session) {}, func(pos int) {
+			switch {
+			case pos == from+1:
+				g = c.prev
+			case pos > from+1 && pos < 255 && c.prev != g:
+				t.Fatalf("the pass at position %d built a new graph", pos-1)
+			}
+		})
+		for what, other := range map[string][]uint64{
+			"a graph built for every pass": run("built", func(*Session) {}, func(int) { c.reroute() }),
+			"a cache grown before the first pass": run("grown", func(s *Session) {
+				if err := s.growKV(512); err != nil {
+					t.Fatal(err)
+				}
+			}, func(int) {}),
+		} {
+			for i := range rerun {
+				if rerun[i] != other[i] {
+					t.Errorf("pass %d (position %d on): other logits than with %s", i, max(from-1, from-1+i), what)
+					break
+				}
+			}
+		}
+	})
+}
+
+// TestRewindInBlock rewinds to marks that lie inside a block of the sparse attention's, after passes of seven tokens
+// and of one: the session then gives the logits of a fresh one fed the same passes, and holds the same indexer keys,
+// the pooled ones of the complete blocks and the raw ones of the open block. (TestMarkRewind's mark is at a block's end.)
+func TestRewindInBlock(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		c := load(t, path, -1, -1)
+		toks := refs[len(refs)-1].Tokens
+		session := func() *Session {
+			s, err := c.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.Release)
+			return s
+		}
+		keys := func(s *Session) (out []float32) { // of every sparse layer, as far as the session's positions fill them
+			for i, L := range c.layers {
+				if L.qsa {
+					d, kp := c.hp.idxDim, c.hp.kpool
+					out = append(out, getOutput[float32](s.pooled[i])[:d*(s.pos/kp)]...)
+					out = append(out, getOutput[float32](s.open[i])[:d*(s.pos%kp)]...)
+				}
+			}
+			return out
+		}
+		for _, pass := range []int{7, 1} {
+			feed := func(s *Session, tb []int32) (out []float32) {
+				for i := 0; i < len(tb); i += pass {
+					part := tb[i:min(i+pass, len(tb))]
+					res, err := c.Forward([]Step{{S: s, Tokens: part, T: len(part), Head: true}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					out = res[0].Logits
+				}
+				return out
+			}
+			for m := 101; m <= 103; m++ {
+				s, fresh, other := session(), session(), toks[200:230]
+				feed(s, toks[:m])
+				mk := s.Mark()
+				feed(s, toks[m:m+30])
+				if err := s.Rewind(mk); err != nil {
+					t.Fatal(err)
+				}
+				got := feed(s, other)
+				feed(fresh, toks[:m])
+				if want := feed(fresh, other); !slices.Equal(got, want) || !slices.Equal(keys(s), keys(fresh)) {
+					t.Errorf("passes of %d, a rewind to %d: other logits or indexer keys than a fresh session's", pass, m)
+				}
+			}
+		}
 	})
 }

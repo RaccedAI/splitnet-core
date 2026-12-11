@@ -57,3 +57,28 @@ func TestRecorder(t *testing.T) {
 		t.Error("a routes file that cannot be made: want an error")
 	}
 }
+
+// The pass log's line, pinned for whoever reads the file.
+func TestPassLine(t *testing.T) {
+	var b strings.Builder
+	passLine(&b, time.UnixMicro(1796900000000123), 4096, 3, []uint64{4, 9, 7}, true, 1500*time.Microsecond, 7*time.Millisecond)
+	passLine(&b, time.UnixMicro(1796900000009000), 4097, 1, []uint64{4}, false, 0, 7*time.Millisecond)
+	if want := "1796900000000123,4096,3,4 9 7,1,1500,7000\n1796900000009000,4097,1,4,0,0,7000\n"; b.String() != want {
+		t.Errorf("pass log lines:\n%s", b.String())
+	}
+	dir := t.TempDir()
+	if f, err := openPassLog(""); f != nil || err != nil {
+		t.Errorf("no file asked for: %v, %v", f, err)
+	}
+	f, err := openPassLog(filepath.Join(dir, "passes.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if got, _ := os.ReadFile(filepath.Join(dir, "passes.csv")); string(got) != "unix_us,pos,rows,sessions,built,prep_us,compute_us\n" {
+		t.Errorf("the header: %q", got)
+	}
+	if _, err := openPassLog(filepath.Join(dir, "none", "passes.csv")); err == nil {
+		t.Error("a pass log that cannot be made: want an error")
+	}
+}

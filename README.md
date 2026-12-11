@@ -58,7 +58,7 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 **A session.** The server sends the prompt's tokens to its bridge. The bridge picks one consumer per layer range (the
 chain with the fewest hops, the least busy consumer of each range, one of its own before a peer's), tells each one
 its place (`Assign`) and, once all have answered, hands the prompt to the first. From there the consumers run the
-session among themselves, as a ring. The first cuts the prompt into passes of 128 tokens. Each stage runs its layers
+session among themselves, as a ring. The first cuts the prompt into passes of 1024 tokens. Each stage runs its layers
 and hands the hidden states to the next. The last stage, the head, samples the token, reports it to the bridge and
 sends it to the first stage, which starts the next step. The bridge is not in that loop. The server long-polls the
 bridge for the tokens and streams them.
@@ -158,7 +158,9 @@ expert on the GPU counts only with `-expert-stats`, and cannot be steered: its r
 `./build.sh` builds `bin/{bridge,consumer,server,split,pull}` and the web UI (when npm is installed). The consumer
 needs ggml where pkg-config finds it: `brew install pkg-config ggml` on macOS; on Linux, pkg-config and ggml v0.29.0
 built with `cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70` (70: V100) and installed to `/usr/local`, then
-`ldconfig`. Without them everything still builds, and a consumer can only seed files.
+`ldconfig`. With `-DGGML_CUDA_GRAPHS=ON` as well, a decode step of one session takes 2 to 3% less and a prompt pass 1
+to 4% more, with the same output (Flash-Next on an RTX PRO 6000; not measured on a V100). Without ggml everything still
+builds, and a consumer can only seed files.
 
 ### Run the processes by hand
 
@@ -334,6 +336,7 @@ tests.
 | `consumer` | `-natpmp` | `auto` | the NAT to ask for a port mapping: an address, `auto` (a guess), `off` |
 | `consumer` | `-stun` | the bridge's address | where to ask which address the UDP socket sends from |
 | `consumer` | `-batch`, `-max-sessions` | 8, 8 | single-token steps of different sessions per GPU pass; sessions at once |
+| `consumer` | `-batch-wait` | 500µs | on a consumer that hosts every layer: how long a GPU pass waits for the steps of the other sessions that are mid-answer, so that they share it; `0`: it takes the steps that are queued |
 | `consumer` | `-keep-sessions` | 8 | finished sessions whose state it keeps for the next turn of their chat; they hold GPU memory until a live session needs it |
 | `consumer` | `-max-pos`, `-max-kv-bytes` | 65536, 4GiB | positions a session may reach; GPU memory all sessions may hold |
 | `consumer` | `-gpu-weights` | everything on the GPU | most GPU memory for the weights; routed experts that do not fit are loaded when picked |
@@ -344,7 +347,7 @@ tests.
 | `bridge` | `-listen` | `:7100` | TCP for everything that dials in, UDP for STUN |
 | `bridge` | `-ws` | none | a second address, for pages in a browser: WebSocket over plain HTTP, as an `app` or a `consumer` |
 | `bridge` | `-peer` | none | a bridge to peer with (repeatable) |
-| `bridge` | `-pass` | 128 | prompt tokens per pass |
+| `bridge` | `-pass` | 1024 | prompt tokens per pass, 4096 at most, and no more than fit an 8 MiB frame of every stage that hands hidden states on, as it sends them: 1379 of Flash-Next's rows in `fp4`, 204 in the other two, and 204 to a consumer built before the count went by encoding. A model on one consumer hands on none. Larger passes run a prompt faster, hold a consumer's other sessions up for longer at a time and take more GPU memory (Flash-Next: 1.5 GB more at 1024 than at 128) |
 | `bridge` | `-hidden` | `fp4` | how stages send each other hidden states: `fp4` (4-bit floats, a seventh of the bytes: the output changes a little), `deflate` (float32 compressed, a sixth smaller and the same values), `raw` (float32 as they are) |
 | `bridge` | `-stall`, `-session-idle` | 2m, 10m | a session without progress is lost; one nobody polls is ended |
 | `bridge` | `-print-key` | | print this bridge's key line and exit |
@@ -354,7 +357,9 @@ tests.
 | `server` | `-origins` | none | origins besides the server's own whose pages may open `/v1/tokens`, separated by commas; `*`: every one |
 
 State lives in `~/.splitmesh` (`key`, `authorized_keys`, `known_bridges`, `admin_token`). For measurements the
-consumer reads `SPLITMESH_ROUTES` (a file that gets every router pick), `SPLITMESH_PAGE_LOG` and `SPLITMESH_MAX_ROWS`.
+consumer reads `SPLITMESH_ROUTES` (a file that gets every router pick), `SPLITMESH_PAGE_LOG`, `SPLITMESH_MAX_ROWS` and
+`SPLITMESH_PASS_LOG` (a file that gets a line per GPU pass: when, at which position, its rows, its sessions, whether its
+graph was built or the one before rerun, and the microseconds before and in the computation).
 
 ### Test
 
@@ -389,7 +394,8 @@ Dependencies point inward: `cmd` uses the packages of the second row, which use 
 
 On an M1 Pro (32 GB) unless said otherwise, greedy decoding, medians of the decode steps of one answer. Outside the
 paragraph that compares them, the hidden states went raw: what is now `-hidden raw` was the only way then, and
-`fp4`, today's default, adds 0.1 ms to a token of the 0.8B on one machine, as `deflate` does.
+`fp4`, today's default, adds 0.1 ms to a token of the 0.8B on one machine, as `deflate` does. Outside the last
+paragraph a pass carried 128 prompt tokens, the default then.
 
 **The ring (Qwen3.5-0.8B Q4_K_M).** One consumer: 8.5 ms per token. Three consumers on one machine: 9.4 through the
 relay, 9.3 over direct links, 9.3 across two peered bridges; the answers are the same text. With the bridge 20 ms
@@ -560,3 +566,52 @@ sessions show in a chat's later turns, the fastest of the three. The three engin
 the Hugging Face tokenizer on a 16k document, a seven-message chat and a Japanese prompt, and passed the same answer
 checks within what 12 items can show (HumanEval 11 of 12 each; MMLU 9 for splitmeshai's Q4_K_M, 11 for the two NVFP4
 engines). One host, one evening, one run of each engine.
+
+**Flash-Next on one card, with larger passes and shared decode passes** (2026-12-10, another rented RTX PRO 6000
+Blackwell, the requests and settings of the paragraph above. "Before" is that paragraph's build, commit `62a24e9`, run
+again that day. The other columns are the build that keeps a session's pooled indexer keys, grows its caches on the
+GPU, reruns one decode graph for 256 tokens and has a decode pass wait for the other sessions' steps, at three
+settings of `-pass`. Medians; 12 rounds for the first two columns, 4 for the others):
+
+| | Before, `-pass 128` | `-pass 128` | `-pass 512` | `-pass 1024` |
+|---|---|---|---|---|
+| The first token of a prompt of 350 tokens | 265 ms | 263 ms | 161 ms | 166 ms |
+| of 730 tokens | 505 ms | 501 ms | 316 ms | 214 ms |
+| of 1,413 tokens | 967 ms | 968 ms | 528 ms | 423 ms |
+| of 4,080 tokens | 2.92 s | 2.89 s | 1.41 s | 1.05 s |
+| of 16,184 tokens | 12.4 s | 12.3 s | 6.22 s | 4.77 s |
+| A prompt's tokens a second at 16k | 1,306 | 1,314 | 2,602 | 3,388 |
+| Decode, tokens a second: short prompts, after 4k, after 16k | 135, 97, 61 | 136, 105, 69 | 135, 106, 69 | 136, 105, 69 |
+| Tokens a second with 4 and with 8 clients | 141 and 187 | 214 and 254 | | 224 and 270 |
+| Most GPU memory in use, MiB | 85,050 | 84,850 | 85,520 | 86,368 |
+
+A pass costs less a row the more rows it has: 85 to 98 ms for 128 rows, 169 to 200 for 512 and 253 to 307 for 1024
+(the higher figures past 2052 positions, where attention is sparse). So `-pass` is now 1024, which leaves vLLM's
+prompt rate at 3.4 times splitmeshai's where it was 9 times; a prompt of 350 tokens is one pass at 512 already and
+gains nothing more. After a long prompt a token no longer waits for a graph: a decode step's graph was built every
+fourth token there and is now built twice in 256 (a step after 4k: 9.44 ms at the median and 9.55 at the 95th
+percentile, against 9.60 and 12.35). The step at which a session's caches grow takes 13 to 20 ms at 4,097 positions
+and 21 ms at 16,385, against 40 ms and 127 to 294 ms, and the caches take 51.5 KB a position at 16k where they took
+55.3. With several clients a decode pass waits up to 0.5 ms for the steps of the other sessions that are mid-answer
+(`-batch-wait`): each of 15,963 passes then carried them all, where without the wait one in ten did, at 142 and 193
+tokens a second. Passes of 1024 tokens hold the other sessions up for longer at a time: with 8 clients one gap between
+two tokens in a thousand is over 210 ms, against 155 ms with passes of 128. Between a prompt's last pass and the
+generation prompt's, where the session's state is copied to the host for the next turn, the consumer's pass log shows
+9 ms, and 40 to 57 ms in one request of seven; the earlier build's first tokens jump the same way.
+
+At `-pass 128` the answers were the earlier build's word for word in 219 of 228 requests. The other 9 follow the 16k
+prompts, where the earlier build gave another text than its own repeat an hour later in 3 of 3: ggml's top-k on CUDA
+does not promise the same pick among more than 4096 candidates, and a 16k context has 4160 blocks. The logits of 2,940
+passes of the two small test models were the same in both builds, bit for bit. Another `-pass` rounds a prompt longer
+than the smaller pass differently, in the earlier build too: 16 to 18 of 76 answers were another text at 204, 512 and
+1024 than at 128, none of them after a prompt of at most 128 tokens.
+
+With ggml built with `-DGGML_CUDA_GRAPHS=ON` the same build decodes at 139, 108 and 70 tokens a second and gives the
+same logits, runs a prompt pass 1 to 4% slower and gains nothing with several clients (217 and 253);
+`GGML_CUDA_GRAPH_OPT=1` adds nothing to that. Without ggml's fused kernels (`GGML_CUDA_DISABLE_FUSION=1`) a token
+takes a fifth longer (113 a second). One host, one afternoon, one run of each setting.
+
+A consumer built before a frame's rows went by its encoding takes fewer of them, and the bridge sees that (the 0.8B as
+two consumers on the M1 Pro, `-pass 4096`, a prompt of 4,137 tokens): with such a consumer second, the passes are of
+the 2,047 rows it takes; with it first, or with two of this build, the prompt goes in a pass of 4,096 rows and one of
+the rest. The same answer each way.

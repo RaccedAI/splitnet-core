@@ -396,6 +396,19 @@ func TestHidden(t *testing.T) {
 	if HiddenOf(EncRaw, nil, 1, 0) != nil {
 		t.Error("rows of no width: taken")
 	}
+	// A frame holds more rows in FP4 than raw, and a stage takes as many as it holds: of Flash-Next's 10240 floats a
+	// token 1379 against 204.
+	const wide = 10240
+	if fp, raw := MaxRows(EncFP4, wide), MaxRows(EncRaw, wide); fp != 1379 || raw != 204 || MaxRows(EncDeflate, wide) != raw {
+		t.Errorf("a frame holds %d rows of %d floats in FP4 and %d raw", fp, wide, raw)
+	}
+	zeros := make([]byte, (MaxRows(EncFP4, wide)+1)*fp4Len(wide)) // rows of zeros, in FP4
+	if n := MaxRows(EncRaw, wide) + 1; HiddenOf(EncFP4, zeros[:n*fp4Len(wide)], n, wide) == nil {
+		t.Error("FP4, a row more than a frame holds raw: refused")
+	}
+	if HiddenOf(EncFP4, zeros, len(zeros)/fp4Len(wide), wide) != nil {
+		t.Error("FP4, a row more than a frame holds: taken")
+	}
 	finite := func(what string, x []float32) (decoded bool) {
 		for _, v := range x {
 			if v-v != 0 {

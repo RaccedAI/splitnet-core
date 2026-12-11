@@ -819,6 +819,59 @@ func TestLongPrompt(t *testing.T) {
 	}
 }
 
+// A pass carries the bridge's setting, or as many rows as fit the frame of every stage that hands hidden states on, in
+// the way that stage sends them: a path of one consumer hands on none. A stage built before the rows of a frame went
+// by its encoding reads FP4, but no more rows of it than fit raw.
+func TestPassFor(t *testing.T) {
+	const hidden = 10240 // Flash-Next's floats a token: a frame holds 204 rows of them raw and 1379 in FP4
+	old, cur := &node{info: wire.Info{Hidden: hidden}}, &node{info: wire.Info{Hidden: hidden, Encs: wire.Encs}}
+	prev := &node{info: wire.Info{Hidden: hidden, Encs: wire.Encs &^ (1 << wire.EncRows)}}
+	for _, c := range []struct {
+		what string
+		enc  uint8
+		pass int
+		path []*node
+		want int
+	}{
+		{"one consumer", wire.EncFP4, 4096, []*node{cur}, 4096},
+		{"one consumer older than the encodings", wire.EncFP4, 4096, []*node{old}, 4096},
+		{"FP4 between consumers of this build", wire.EncFP4, 4096, []*node{cur, cur, cur}, 1379},
+		{"a stage that reads no FP4", wire.EncFP4, 4096, []*node{cur, old, cur}, 204},
+		{"a first stage that sends no FP4", wire.EncFP4, 4096, []*node{old, cur}, 204},
+		{"a stage of the build before, which reads 204 rows", wire.EncFP4, 4096, []*node{cur, prev, cur}, 204},
+		{"a first stage of the build before, which reads none", wire.EncFP4, 4096, []*node{prev, cur}, 1379},
+		{"one consumer of the build before", wire.EncFP4, 1024, []*node{prev}, 1024},
+		{"deflate, which may go raw", wire.EncDeflate, 4096, []*node{cur, cur}, 204},
+		{"raw", wire.EncRaw, 4096, []*node{cur, cur}, 204},
+		{"the setting, when it is less", wire.EncFP4, 128, []*node{cur, cur}, 128},
+	} {
+		if got := (&Bridge{cfg: Config{Enc: c.enc, Pass: c.pass}}).passFor(c.path); got != c.want {
+			t.Errorf("%s: passes of %d tokens, want %d", c.what, got, c.want)
+		}
+	}
+}
+
+// A pass of more rows than a frame holds raw goes through stages that send each other FP4: 300 rows of Flash-Next's
+// width are 12 MB raw and under 2 MB in FP4.
+func TestWidePass(t *testing.T) {
+	const hidden, rows = 10240, 300
+	_, row := wire.Hidden(wire.EncFP4, make([]float32, hidden), hidden)
+	n := newNetwork(t, func(c *Config) { c.Enc, c.Pass = wire.EncFP4, rows })
+	srv := n.server("server")
+	n.startConsumer("c1", 0, 12, wide(hidden))
+	n.startConsumer("c2", 12, 24, wide(hidden))
+	n.awaitComplete(true)
+	prompt := make([]int32, rows)
+	prompt[rows-1] = 5
+	s := generate(t, srv, prompt, 2)
+	if !slices.Equal(s.ids(), echo(5, 2)) {
+		t.Fatalf("tokens %v, want %v", s.ids(), echo(5, 2))
+	}
+	if h := s.got[0].Hops; len(h) < 2 || h[1].T != rows || h[1].InBytes != rows*len(row) {
+		t.Errorf("the prompt's hops %+v: want %d rows in %d bytes at the second stage", h, rows, rows*len(row))
+	}
+}
+
 // The bridge's setting is how the stages of its sessions send each other hidden states: every hop carries that many
 // bytes, and the tokens are those of raw ones. Deflating changes no value, and FP4 sends a row's largest value as it
 // is, which here is the first, the one the echo engine reads. A stage that does not say it reads an encoding, as a

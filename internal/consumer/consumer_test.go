@@ -326,6 +326,83 @@ func TestCoalescing(t *testing.T) {
 	}
 }
 
+// A decode pass waits for the steps of the sessions of the last pass that the consumer is the whole path of, since
+// each steps again as soon as its token is sampled: a session that comes back first does not run a pass of its own.
+// The steps run in the order of their sessions. Nothing waits for a session that is in the pass, and one that does not
+// come back within the wait is not waited for again.
+func TestBatchWait(t *testing.T) {
+	const wait = 200 * time.Millisecond
+	eng := &fakeEngine{}
+	c, err := New(Config{Engine: eng, Info: fakeInfo(0, 24), MaxSessions: 8, MaxPos: 1 << 16, MaxBatch: 8, BatchWait: wait})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := func(session uint64) *job {
+		return &job{pass: pass{session: session, pos: 2, T: 1, tokens: []int32{0}, head: true}}
+	}
+	w := &worker{c: c}
+	take := func(what string, back []uint64, j *job, want []uint64, slow bool) *job {
+		t.Helper()
+		w.back = back
+		start := time.Now()
+		batch, next := w.take(j)
+		var got []uint64
+		for _, b := range batch {
+			got = append(got, b.pass.session)
+		}
+		if took := time.Since(start); !slices.Equal(got, want) || slow != (took >= wait) || slow && w.back != nil {
+			t.Errorf("%s: a pass of sessions %v after %v, with %v still awaited; want %v", what, got, took, w.back, want)
+		}
+		return next
+	}
+	c.jobs <- step(3)
+	c.jobs <- step(1)
+	take("steps that are queued", nil, step(2), []uint64{1, 2, 3}, false)
+	take("a session alone", []uint64{1}, step(1), []uint64{1}, false)
+	take("a session that stays away", []uint64{1, 2}, step(1), []uint64{1}, true)
+	go func() { c.jobs <- step(1) }()
+	take("a session that comes back", []uint64{1, 2}, step(2), []uint64{1, 2}, false)
+	free := &job{pass: pass{session: 2}, free: true}
+	c.jobs <- free
+	if next := take("a job that shares no pass", []uint64{1, 2}, step(1), []uint64{1}, false); next != free {
+		t.Errorf("after it runs %+v, want the job that ended the wait", next)
+	}
+
+	// the worker fills back itself: the prompts of two sessions, then the step of one, which waits for the other's
+	quit := make(chan struct{})
+	go c.work(quit, nil, nil)
+	defer close(quit)
+	var wg sync.WaitGroup
+	run := func(session uint64, pos, T int) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p := pass{session: session, pos: pos, T: T, tokens: make([]int32, T), head: true}
+			if r := c.do(context.Background(), &job{pass: p}); r.err != nil || r.req.Err != nil {
+				t.Errorf("session %d at %d: %v, %v", session, pos, r.err, r.req)
+			}
+		}()
+	}
+	run(2, 0, 2)
+	wg.Wait()
+	run(1, 0, 2)
+	wg.Wait()
+	first := step(2)
+	first.done = make(chan result, 1)
+	c.jobs <- first
+	waitFor(t, "the worker to take the step", func() bool { return len(c.jobs) == 0 })
+	run(1, 2, 1)
+	wg.Wait()
+	if r := <-first.done; r.err != nil || r.req.Err != nil {
+		t.Errorf("the step that waited: %v, %v", r.err, r.req)
+	}
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if want := []int{1, 1, 2}; !slices.Equal(eng.batches, want) {
+		t.Errorf("the engine's passes held %v sessions, want %v", eng.batches, want)
+	}
+}
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	for start := time.Now(); !cond(); time.Sleep(time.Millisecond) {

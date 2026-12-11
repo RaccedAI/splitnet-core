@@ -94,9 +94,12 @@ What stages hand each other, in the same bytes over a link and through the bridg
 | 26 | u16 | Run |
 | 28 | | The payload, then the hop records |
 
-A frame is at most 8 MiB and has at most 4096 rows (65536 of token ids); of hidden states, in any encoding, no more
-rows than are 8 MiB raw. A frame that does not parse (another version, kind, encoding or flag, a length that does not
-add up) is dropped without a `Fail`, and its session stalls.
+A frame is at most 8 MiB and has at most 4096 rows (65536 of token ids); of hidden states no more rows than fit a
+frame in its encoding, with 4096 bytes left for the header and the hop records: an FP4 row has one length, and a raw or
+a deflated one counts as raw. A consumer from before the count went by encoding takes no more rows than fit raw,
+whatever the encoding: bit 7 of the `Encs` in its `Info` is not set, and the bridge keeps a session's passes to what
+the stage that reads them takes. A frame that does not parse (another version, kind, encoding or flag, a length that
+does not add up) is dropped without a `Fail`, and its session stalls.
 
 | Kind | Payload | |
 |---|---|---|
@@ -220,4 +223,5 @@ the way in for one. What a browser lacks sets it apart:
 | Positions of a session | `-max-pos` | 65536, and the model's context at most |
 | GPU memory of all sessions | `-max-kv-bytes` | 4 GiB. Kept sessions go first; then the pass is refused |
 | Single-token steps of different sessions in one engine pass | `-batch` | 8 |
+| How long such a pass waits for the steps of the sessions it is the whole path of | `-batch-wait` | 500µs |
 | An engine pass | | 5 min, then the process exits: the device hangs |

@@ -328,24 +328,81 @@ func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
 	return C.ggml_add(ctx, res, C.ggml_add(ctx, gated, conv))
 }
 
+// A session keeps a sparse layer's indexer keys in three places. While it attends densely, a pass only stores the raw
+// key of each position (idx), as ever: a dense lane's graph has nothing else to do with them. The pass that turns the
+// session sparse pools every complete block from those, and from then on each block is pooled once, by the pass that
+// completes it (pooled), with the raw keys of the block that is not complete yet kept apart (open): a sparse pass
+// reads no key of the context but the pooled ones its tokens score. keyPlan says which of this a pass does.
+type keyPlan struct {
+	n      int  // the pooled keys its tokens score, padded (poolRows); 0: the lane attends densely, and the rest is unset
+	ring   bool // one token of a session that is sparse already: the pass's graph serves the next token too (sparseMask)
+	dense  bool // the session was dense so far: the raw keys it holds are its positions' rows of idx, else the open block's
+	held   int  // raw keys it holds that are in no pooled block yet; the pass's own follow them
+	blocks int  // blocks the pass pools from those, into rows first, first+1, ... of the pooled keys
+	first  int
+	left   int // keys left over, which are the open block's first ones after the pass
+	slot   int // ring: the token's place in the open block
+}
+
+// sparseFrom is how many positions a session holds when its sparse layers start to attend sparsely: one block more
+// than a token attends to.
+func (c *Chunk) sparseFrom() int { return c.hp.kpool * (c.hp.idxTop + 1) }
+
+// sparse reports whether a session that holds n positions attends sparsely, as a lane whose pass ends there does.
+func (c *Chunk) sparse(n int) bool { return c.nQSA > 0 && n >= c.sparseFrom() }
+
+// poolRows is how many pooled keys the tokens of a pass that ends at n positions score: the complete blocks, padded
+// as llama.cpp pads them (kpool_pad in llama-memory-hybrid-idx.cpp), since the top-k sort's network depends on the row
+// length, which decides between blocks of equal score (a block whose every head's dot product is negative scores 0).
+// A cache of n positions holds as many rows of pooled keys, so that a pass reads them where they are.
+func (c *Chunk) poolRows(n int) int { return max(64, (n/c.hp.kpool+64)/64*64) }
+
+// idxRows is how many raw keys a cache of n positions holds: those of the positions a session passes while dense.
+func (c *Chunk) idxRows(n int) int { return min(n, c.sparseFrom()) }
+
+// qsaPlan is the plan of a pass of T tokens of a session at pos.
+func (c *Chunk) qsaPlan(pos, T int) (p keyPlan) {
+	kp := c.hp.kpool
+	if !c.sparse(pos + T) {
+		return p
+	}
+	p.n, p.first, p.slot = c.poolRows(pos+T), pos/kp, pos%kp
+	switch {
+	case !c.sparse(pos):
+		p.dense, p.held, p.first = true, pos, 0
+	case T == 1:
+		p.ring, p.blocks = true, 1
+		return p
+	default:
+		p.held = p.slot
+	}
+	p.blocks, p.left = (p.held+T)/kp, (p.held+T)%kp
+	return p
+}
+
 // qsaInputs are a sparse pass's inputs, shared by its sparse attention layers (llama.cpp's llm_graph_input_kpool for one
 // sequence whose cells are its positions).
 type qsaInputs struct {
-	nb int // complete blocks of kpool positions, the candidates
-	n  int // nb padded as llama.cpp pads it: the top-k sort's network depends on the row length, which
-	// decides between blocks of equal score (a block whose every head's dot product is negative scores 0)
-	blockPos tensor // where each block's pooled key is rotated to: its first position, in each M-RoPE section
-	poolMask tensor // f16 [n, T]: 0 where a token sees a block, -inf elsewhere and on the padding
-	cells    tensor // [kpool, n]: each block's positions, past the last cell for the padding
-	tail     tensor // [kpool-1, T]: each token's positions in its incomplete block, padded with one past the last
-	weights  tensor // the indexer heads' weights, all 1/sqrt(idxDim)
+	keyPlan          // as the graph was built for: of a graph that is rerun only n, ring, dense, held, blocks and left hold
+	blockPos  tensor // where each pooled block's key is rotated to: its first position, in each M-RoPE section
+	blockRows tensor // i64: the rows of the pooled keys the pass's blocks go to
+	slotRow   tensor // i64 [1], ring: the row of the open block the token's key goes to
+	poolMask  tensor // f16 [n, T]: 0 where a token sees a block, -inf elsewhere and on the padding
+	cells     tensor // [kpool, n]: each block's positions, past the last cell for the padding
+	tail      tensor // [kpool-1, T]: each token's positions in its incomplete block, padded with one past the last
+	weights   tensor // the indexer heads' weights, all 1/sqrt(idxDim)
 }
 
 func (b *builder) newQSAInputs(ln *lane) *qsaInputs {
 	ctx, hp, T := b.ctx, &b.c.hp, i64(ln.T)
-	q := &qsaInputs{nb: (ln.pos + ln.T) / hp.kpool}
-	q.n = max(64, (q.nb+64)/64*64) // kpool_pad in llama.cpp's llama-memory-hybrid-idx.cpp
-	q.blockPos = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(4*q.nb)))
+	q := &qsaInputs{keyPlan: b.c.qsaPlan(ln.pos, ln.T)}
+	if q.blocks > 0 {
+		q.blockPos = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(4*q.blocks)))
+		q.blockRows = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I64, i64(q.blocks)))
+	}
+	if q.ring {
+		q.slotRow = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I64, 1))
+	}
 	q.poolMask = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F16, i64(q.n), T))
 	q.cells = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, i64(hp.kpool), i64(q.n)))
 	q.tail = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, i64(hp.kpool-1), T))
@@ -358,12 +415,23 @@ func (b *builder) newQSAInputs(ln *lane) *qsaInputs {
 // set fills the inputs of T tokens from position pos0, as llama.cpp's set_input_kpool does for one sequence: block j
 // holds positions [kpool*j, kpool*j+kpool); a token at p sees the blocks that end at or before p, and its tail is p
 // and the positions before it in its own block, (p+1)%kpool of them. Cells at or past n, the mask's length, are
-// skipped by top_k_mask: they pad the padded blocks and tails.
-func (q *qsaInputs) set(hp *hparams, pos0, T, n int) {
-	kp, nb, npool, sentinel := hp.kpool, q.nb, q.n, int32(n)
-	bpos := make([]int32, 4*nb)
-	for i := range bpos {
-		bpos[i] = int32(kp * (i % nb))
+// skipped by top_k_mask: they pad the padded blocks and tails. The blocks the pass pools go to their rows, each
+// rotated to its first position; where they go is all that a rerun graph's plan says anew.
+func (q *qsaInputs) set(c *Chunk, pos0, T, n int) {
+	kp, nb, npool, sentinel := c.hp.kpool, (pos0+T)/c.hp.kpool, q.n, int32(n)
+	if p := c.qsaPlan(pos0, T); q.blocks > 0 {
+		bpos, rows := make([]int32, 4*q.blocks), make([]int64, q.blocks)
+		for i := range bpos {
+			bpos[i] = int32(kp * (p.first + i%q.blocks))
+		}
+		for i := range rows {
+			rows[i] = int64(p.first + i)
+		}
+		setInput(q.blockPos, bpos)
+		setInput(q.blockRows, rows)
+		if q.ring {
+			setInput(q.slotRow, []int64{int64(p.slot)})
+		}
 	}
 	cells := make([]int32, kp*npool)
 	for i := range cells {
@@ -385,7 +453,6 @@ func (q *qsaInputs) set(hp *hparams, pos0, T, n int) {
 			mask[t*npool+j] = 0xfc00 // f16 -inf
 		}
 	}
-	setInput(q.blockPos, bpos)
 	setInput(q.cells, cells)
 	setInput(q.tail, tail)
 	setInput(q.poolMask, mask)
@@ -400,30 +467,66 @@ func (b *builder) indexer(L *layer, cur tensor) (keys, queries tensor) {
 	return keys, queries
 }
 
-// sparseMask is build_qsa_sel for one lane. Every pass writes the lane's raw indexer keys to its session. A sparse
-// lane then pools each complete block's keys (their mean, normed and rotated to the block's first position), scores
-// the blocks each token sees with the lightning indexer, and keeps the cells of the idxTop best blocks plus the
-// token's tail. In a dense lane no token sees more than idxTop blocks, so it would keep them all: that is the causal
-// mask.
-// ponytail: a sparse lane pools every block again, reading all raw keys of the layer; keep the pooled keys in the
-// session if that shows in long-context decode.
-func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) tensor {
+// pooledKeys is build_qsa_sel's pooling: of each block of rows ([idxDim, kpool, n], a block's raw keys side by side)
+// the mean, normed and rotated to the block's first position (pos).
+func (b *builder) pooledKeys(L *layer, rows, pos tensor) tensor {
 	ctx, hp := b.ctx, &b.c.hp
-	d, kc := i64(hp.idxDim), ln.S.idx[i]
-	b.setRows(kc, b.cols(keys, ln, 1), ln)
+	d, n := rows.ne[0], rows.ne[2]
+	p := C.ggml_cont(ctx, C.ggml_view_2d(ctx, rows, d, n, rows.nb[2], 0))
+	for k := 1; k < hp.kpool; k++ {
+		p = C.ggml_add(ctx, p, C.ggml_view_2d(ctx, rows, d, n, rows.nb[2], C.size_t(k)*rows.nb[1]))
+	}
+	p = b.norm(C.ggml_scale(ctx, p, C.float(1/float32(hp.kpool))), L.idxKN)
+	return b.ropeAt(C.ggml_reshape_3d(ctx, p, d, 1, n), pos)
+}
+
+// sparseMask is build_qsa_sel for one lane. A dense lane stores the raw indexer key of each of its positions: no token
+// of it sees more than idxTop blocks, so it would keep them all, which is the causal mask. A sparse lane pools the
+// blocks its pass completes (pooledKeys), from the raw keys the session holds that are in no block yet and the pass's
+// own, and stores them with the pooled keys of the blocks before; then it scores the blocks each token sees with the
+// lightning indexer and keeps the cells of the idxTop best blocks plus the token's tail.
+//
+// A pass of one token (ring) does the same in a graph that the next token reruns: the key goes to its place in the
+// open block, and the open block as it then is, pooled, to the row of its own block. That is the block's key when the
+// token is its last. Before that it is the key of nothing, in a row whose block no token sees yet, as none sees the
+// rows past it, which hold zeros or what a rewound session left: the pool mask hides them all, and each is written
+// again by the pass that completes its block.
+func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) tensor {
+	ctx, hp, s := b.ctx, &b.c.hp, ln.S
+	d, kp := i64(hp.idxDim), i64(hp.kpool)
+	kl := b.cols(keys, ln, 1)
 	q := ln.qsa
 	if q == nil {
+		b.setRows(s.idx[i], kl, ln.rows)
 		return ln.mask
 	}
-	rows := C.ggml_view_3d(ctx, kc, d, i64(hp.kpool), i64(q.nb), kc.nb[1], C.size_t(hp.kpool)*kc.nb[1], 0) // [d, kpool, nb]
-	pooled := C.ggml_cont(ctx, C.ggml_view_2d(ctx, rows, d, i64(q.nb), rows.nb[2], 0))
-	for k := 1; k < hp.kpool; k++ {
-		pooled = C.ggml_add(ctx, pooled, C.ggml_view_2d(ctx, rows, d, i64(q.nb), rows.nb[2], C.size_t(k)*rows.nb[1]))
+	open, pooled := s.open[i], s.pooled[i]
+	var blocks tensor // [d, kpool, q.blocks]
+	if q.ring {
+		b.setRows(open, kl, q.slotRow)
+		blocks = C.ggml_view_3d(ctx, open, d, kp, 1, open.nb[1], C.size_t(kp)*open.nb[1], 0)
+	} else {
+		in := kl
+		if q.held > 0 {
+			from := open
+			if q.dense {
+				from = s.idx[i]
+			}
+			in = C.ggml_concat(ctx, C.ggml_view_2d(ctx, from, d, i64(q.held), from.nb[1], 0), kl, 1)
+		}
+		if q.blocks > 0 {
+			blocks = C.ggml_view_3d(ctx, in, d, kp, i64(q.blocks), in.nb[1], C.size_t(kp)*in.nb[1], 0)
+		}
+		if q.left > 0 {
+			rest := C.ggml_view_2d(ctx, in, d, i64(q.left), in.nb[1], C.size_t(q.blocks*hp.kpool)*in.nb[1])
+			b.expand(C.ggml_cpy(ctx, rest, C.ggml_view_2d(ctx, open, d, i64(q.left), open.nb[1], 0)))
+		}
 	}
-	pooled = b.norm(C.ggml_scale(ctx, pooled, C.float(1/float32(hp.kpool))), L.idxKN)
-	pooled = b.ropeAt(C.ggml_reshape_3d(ctx, pooled, d, 1, i64(q.nb)), q.blockPos)
-	pooled = C.ggml_pad(ctx, pooled, 0, 0, C.int(q.n-q.nb), 0)                                    // zero keys for the padding, which the mask hides
-	score := C.ggml_lightning_indexer(ctx, b.cols(queries, ln, 2), pooled, q.weights, q.poolMask) // [n, T]
+	if blocks != nil {
+		b.setRows(pooled, b.pooledKeys(L, blocks, q.blockPos), q.blockRows)
+	}
+	k := C.ggml_view_3d(ctx, pooled, d, 1, i64(q.n), pooled.nb[1], pooled.nb[1], 0)
+	score := C.ggml_lightning_indexer(ctx, b.cols(queries, ln, 2), k, q.weights, q.poolMask) // [n, T]
 	top := C.ggml_top_k(ctx, score, C.int(min(q.n, hp.idxTop)))
 	return C.ggml_top_k_mask(ctx, ln.mask, top, score, q.cells, q.tail)
 }

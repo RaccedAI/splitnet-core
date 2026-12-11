@@ -26,7 +26,10 @@ type Options struct {
 
 	// For measurements: MaxRows caps the tokens of a pass (0: no cap), so that chunks with and without paging can run
 	// passes of one length, which the kernels' rounding depends on; Routes names a file that gets every pick of every
-	// pass, and PageLog one that gets a line per pass ("" for none).
+	// pass, and PageLog one that gets a line per pass ("" for none). Both make the passes of a chunk with routed experts
+	// stop after each layer's routing, as Watch does. PassLog names a file that gets a line per pass of any chunk at no
+	// such cost: when, at which position, how many rows, of which sessions, whether its graph was built, and how long.
 	MaxRows         int
 	Routes, PageLog string
+	PassLog         string
 }

@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -107,4 +109,29 @@ func (r *recorder) close() {
 	for _, f := range r.files {
 		f.Close()
 	}
+}
+
+// openPassLog makes the pass log at path with its header; "" is no log.
+func openPassLog(path string) (*os.File, error) {
+	if path == "" {
+		return nil, nil
+	}
+	f, err := os.Create(path)
+	if err == nil {
+		_, err = f.WriteString("unix_us,pos,rows,sessions,built,prep_us,compute_us\n")
+	}
+	return f, err
+}
+
+// passLine writes a pass's line of the pass log: when it began, the position its first session was at, its rows, the
+// sessions that shared it (each the process's count of them, as in the routes file, with spaces between), whether its
+// graph was built (1) or the one before rerun (0), and the microseconds before the computation, which a cache that
+// grows and a graph that is built take, and of the computation with its results read back.
+func passLine(w io.Writer, start time.Time, pos, rows int, sessions []uint64, built bool, prep, compute time.Duration) {
+	b := 0
+	if built {
+		b = 1
+	}
+	fmt.Fprintf(w, "%d,%d,%d,%s,%d,%d,%d\n", start.UnixMicro(), pos, rows, strings.Trim(fmt.Sprint(sessions), "[]"), b,
+		prep.Microseconds(), compute.Microseconds())
 }

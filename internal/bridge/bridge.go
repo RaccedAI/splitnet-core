@@ -29,7 +29,7 @@ type Config struct {
 	Key                ed25519.PrivateKey
 	Authorized         *auth.Authorized
 	Known              string        // the file that pins the keys of the bridges this one dials as a peer
-	Pass               int           // prompt tokens per pass through the pipeline (128)
+	Pass               int           // prompt tokens per pass through the pipeline (1024); fewer where a stage's frame holds fewer rows (passFor)
 	Enc                uint8         // how the stages of its sessions send each other hidden states (wire.EncRaw; cmd/bridge asks for EncFP4)
 	MaxHandshakes      int           // concurrent admissions (32)
 	MaxHandshakesPerIP int           // concurrent admissions from one address (4)
@@ -55,7 +55,7 @@ func (c *Config) defaults() {
 			*v = d
 		}
 	}
-	def(&c.Pass, 128)
+	def(&c.Pass, 1024)
 	def(&c.MaxHandshakes, 32)
 	def(&c.MaxHandshakesPerIP, 4)
 	def(&c.MaxRequests, 64)

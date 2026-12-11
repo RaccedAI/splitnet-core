@@ -18,8 +18,14 @@ const (
 	// EncFP4: four bits a value, which changes the values a little (fp4Row).
 	EncFP4
 
-	// Encs is what a consumer of this build reads besides EncRaw: the bits of Info.Encs.
-	Encs = 1<<EncDeflate | 1<<EncFP4
+	// EncRows is no encoding but one more bit of Info.Encs: a consumer that sets it reads as many rows as a frame holds
+	// in its encoding (MaxRows). One without it, built before the count went by encoding, reads no more than a frame
+	// holds raw, whatever the encoding, so its bridge sends it no more.
+	EncRows = 7
+
+	// Encs is what a consumer of this build says in Info.Encs: a bit for each encoding it reads besides EncRaw, and
+	// the bit EncRows.
+	Encs = 1<<EncDeflate | 1<<EncFP4 | 1<<EncRows
 )
 
 const (
@@ -181,11 +187,21 @@ func Hidden(enc uint8, x []float32, width int) (uint8, []byte) {
 	return EncRaw, Floats(x)
 }
 
+// MaxRows is how many rows of width hidden states a frame holds in the encoding enc, with 4096 bytes left for its
+// header and hop records. A row in FP4 has one length; a deflated one may come out raw, so it counts as raw.
+func MaxRows(enc uint8, width int) int {
+	row := 4 * width
+	if enc == EncFP4 {
+		row = fp4Len(width)
+	}
+	return (MaxFrame - 4096) / row
+}
+
 // HiddenOf decodes a frame's payload as rows of width hidden states in the encoding enc. It returns nil unless b is
-// exactly that, and for more rows than a frame holds raw: no stage sends more, and so a few deflated bytes cannot make
-// a consumer allocate without bound.
+// exactly that, and for more rows than a frame holds in that encoding: no stage sends more, and so a few deflated
+// bytes cannot make a consumer allocate without bound.
 func HiddenOf(enc uint8, b []byte, rows, width int) []float32 {
-	if rows < 1 || width < 1 || rows > MaxFrame/4/width {
+	if rows < 1 || width < 1 || rows > MaxRows(enc, width) {
 		return nil
 	}
 	n := rows * width

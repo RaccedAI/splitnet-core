@@ -26,6 +26,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime/cgo"
 	"slices"
 	"strconv"
@@ -59,6 +60,7 @@ type pager struct {
 	scores    []float32         // scratch: a stop's router logits, and the weights of its picks (host pick)
 	weights   []float32
 	rec       *recorder // Options.Routes and Options.PageLog
+	passLog   *os.File  // Options.PassLog
 	pass      PageStats // of the pass being computed
 	Stats     PageStats // since Load
 }
@@ -269,6 +271,9 @@ func (c *Chunk) startPager(o Options) (err error) {
 		L.page = p
 	}
 	c.maxRows = o.MaxRows
+	if c.passLog, err = openPassLog(o.PassLog); err != nil {
+		return err
+	}
 	if c.rec, err = newRecorder(o.Routes, o.PageLog, E, c.hp.nExpertUsed, c.hp.nLayer, c.Layer0, c.Layer1); err != nil {
 		return err
 	}
@@ -290,6 +295,9 @@ func (c *Chunk) stopPager() {
 	}
 	if c.rec != nil {
 		c.rec.close()
+	}
+	if c.passLog != nil {
+		c.passLog.Close()
 	}
 }
 

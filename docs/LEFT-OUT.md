@@ -88,7 +88,7 @@ Found while building, and left for later:
 | Regenerate and edit in the web UI | The UI sends every turn of a chat, so it continues kept sessions, but has no buttons for a regenerated answer or an edited message: API clients only |
 | Kept state across a consumer's reconnect or a bridge's restart | A consumer drops what it keeps with its connection to its bridge, and the bridge forgets its kept sessions when it restarts: the next turn runs the whole conversation |
 | Incentives, and checking another machine's work | A session can be replayed with the same seed and gives the same tokens, which is the hook. Nothing checks |
-| Passes that shrink while other sessions decode | One engine queue per consumer: a decode step waits behind a 128-token pass (measured: 9 ms becomes 88). `bridge -pass` is the only knob |
+| Passes that shrink while other sessions decode | One engine queue per consumer: a decode step waits behind a prompt pass (measured with passes of 128 tokens: 9 ms becomes 88; a pass of 1024 tokens of Flash-Next takes 0.25 to 0.3 s on an RTX PRO 6000). `bridge -pass` is the only knob |
 | Finding the NAT's address properly | `/proc/net/route` on Linux, else a guess (`x.y.z.1`). `-natpmp <address>` names it. No PCP or UPnP |
 | Releasing a NAT port mapping at exit | It runs out by itself (an hour at most) |
 | More than three peer bridges or pull clients in the UI's graph | A fourth runs off the left edge |

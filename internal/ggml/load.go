@@ -184,6 +184,9 @@ func Load(path string, o Options) (*Chunk, error) {
 		C.watch_routed(c.sched, C.uintptr_t(c.handle))
 	}
 	log.Printf("ggml: %.2f GB of weights for layers [%d,%d)", float64(C.ggml_backend_buffer_get_size(c.buf))/1e9, layer0, layer1)
+	if c.nQSA > 0 { // what a long session's memory comes to: its raw indexer keys stop at the positions it passes while dense
+		log.Printf("ggml: a session's caches take %d bytes a position, %d at %d positions", c.KVBytesPerPos(), c.kvBytes(maxPos)/int64(maxPos), maxPos)
+	}
 	if c.paged() {
 		log.Printf("ggml: %d to %d of each layer's %d routed experts are on the device, the others are loaded from the mapped files when picked; passes of at most %d tokens",
 			c.Slots(), slices.Max(c.slots), hp.nExpert, c.MaxRows())
