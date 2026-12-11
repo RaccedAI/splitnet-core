@@ -3,7 +3,9 @@
 # the model's tokenizer, runs llama-debug on it in passes of <pass> tokens with Metal's and CUDA's fusion of ops off,
 # checks that llama-debug used exactly the stored token ids, and writes llama.cpp's 32 largest last-position logits,
 # best first (ties to the lower id). Default is flash attention on a float16 cache; --old makes the -fa off f32-cache
-# references. --dump-full keeps each case's full logits (float32, vocab-sized) as DIR/<file>-<case>.bin.
+# references. --dump-full keeps each case's full logits (float32, vocab-sized) as DIR/<file>-<case>.bin. llama-debug
+# runs with 4 CPU threads, as the engine's CPU backend does: what ggml-cuda leaves to the CPU (the tiny models'
+# attention, whose heads are 32 wide) sums in an order that depends on the thread count when a pass has one row.
 #
 #   uv run --with tokenizers python3 internal/ggml/testdata/refs.py OUT_DIR [--models DIR] [--bin llama-debug]
 #       [--cuda] [--old] [--only 0.8B,tiny,tiny-merged,35B,tiny-wide] [--dump-full DIR]
@@ -50,7 +52,7 @@ for name in a.only.split(","):
             text = tok.decode(c["tokens"], skip_special_tokens=False)
             open(os.path.join(d, "prompt.txt"), "w").write(text)
             cmd = [a.bin, "-m", model, "-f", os.path.join(d, "prompt.txt"), "--no-escape", "--save-logits",
-                   "--logits-output-dir", d, *cache, *EXTRA.get(name, []), "-ngl", "99",
+                   "--logits-output-dir", d, *cache, *EXTRA.get(name, []), "-ngl", "99", "-t", "4",
                    "-b", str(max(512, len(c["tokens"]))), "-ub", str(c["pass"])]  # -b: the whole prompt
             r = subprocess.run(cmd, env={**os.environ, "GGML_METAL_FUSION_DISABLE": "1", "GGML_CUDA_DISABLE_FUSION": "1"},
                                capture_output=True, text=True)

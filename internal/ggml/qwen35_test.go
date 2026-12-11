@@ -43,7 +43,10 @@ import (
 // prompt gets another next token) and 0.57 on the 35B-A3B, while llama.cpp on the same GPU matches as closely as on
 // Metal. The files here are an RTX PRO 6000 Blackwell's. With the fusion on, the engine and llama.cpp part there in
 // one case of twelve, the merged tiny model's long prompt, by 0.21 and to another next token. Other GPUs, with other
-// kernels, need references of their own; on a backend without its own, TestLlamaCpp only bounds the drift (0.2).
+// kernels, need references of their own; on a backend without its own, TestLlamaCpp only bounds the drift (0.2). The
+// tiny models' files are also their host's: ggml-cuda has no flash attention for heads of 32 values and leaves theirs
+// to the CPU, and on a second host of that card llama.cpp's logits for them came out 0.0003 to 0.0005 from these (the
+// engine's with them), the 0.8B's the same to the last digit.
 //
 // The files are bartowski's Qwen_Qwen3.5-0.8B-GGUF (Q4_K_M) and Qwen_Qwen3.5-35B-A3B-GGUF (Q2_K, small enough to run
 // next to llama.cpp on a 32 GB Mac), and the random tiny qwen4exp that testdata/tiny_qwen4exp.py writes (Qwen3.8-Flash-
@@ -221,8 +224,12 @@ func against(t *testing.T, c *Chunk, refs []refCase, tol float64) {
 // it so in llama.cpp, with --override-kv), so that a token picks 64 blocks of up to 1000, many of them with close
 // scores, as Qwen3.8-Flash-Next's tokens pick 512. llama.cpp's float16 cache rounds every raw and every pooled key as it
 // stores it, and so does the engine (idxType): 4000 tokens in passes of 250 and 1500 one at a time match llama.cpp to
-// 1e-5, where keys kept in float32 gave logits 0.010 and 0.035 from its. It runs where the references are of the
-// backend's own kind.
+// 1e-5, where keys kept in float32 gave logits 0.010 and 0.035 from its. It runs where there are references of the
+// backend's own kind. On CUDA none is kept here, and refs.py --cuda makes them on the box: the tiny model's attention
+// runs on the CPU there, whose sums depend on the CPU and, in a pass of one row, on the thread count, and in these
+// cases a last digit moves a pick. Made on the box by llama-debug with the engine's four threads, as refs.py runs it,
+// they gave 5e-6 in both cases on an RTX PRO 6000 Blackwell (0.011 in the first with float32 keys); with
+// llama-debug's own thread count the second case was 0.0016 off.
 func TestIndexerKeys(t *testing.T) {
 	if err := initBackend(); err != nil {
 		t.Fatal(err)

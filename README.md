@@ -382,7 +382,9 @@ an RTX PRO 6000 Blackwell's, and another kind of GPU needs them remade on it. Th
 ggml's fusion of ops off, on both backends. Model tests skip when their file is missing. One set of cases
 (`--only tiny-wide`) loads the tiny qwen4exp model with a wider budget of positions, so that a token chooses among many
 blocks with close scores: there a pick turns on how the indexer's keys are rounded, which the other cases never show.
-It has Metal references only so far.
+Its CUDA references are not kept here but made on the box that runs the test: ggml-cuda leaves the tiny models'
+attention to the CPU, so their logits are their host's (0.0003 to 0.0005 between two hosts of one card), and that is
+enough to move a pick in these cases.
 
 ### Layout
 
@@ -705,15 +707,31 @@ blocks can then fall otherwise. llama.cpp is 0.39 from itself there between pass
 0.60.
 
 The indexer's keys are float16 since, the raw and the pooled ones: rounded when they are stored, as llama.cpp's cache
-rounds them, and pooled and scored as stored. No card has run that build, so every number above is of float32 keys.
-What is measured is the M1 Pro's: the tiny test model with a budget of 256 positions in place of its 8, so that a token
-picks 64 blocks of up to a thousand, gives the logits of llama.cpp's float16 cache to 5e-6 over 4,000 tokens in passes
-of 250 and over 1,500 one at a time, where float32 keys left it 0.010 and 0.035 from them (`TestIndexerKeys`).
-Twenty-one more such prompts of 400 to 4,000 tokens, at budgets of 64 and 256, match it to 5e-6 too, where float32
-keys left eighteen of them 0.00005 to 0.014 off; the next token is the same in every one, with either keys. With its
-own budget of 8 the tiny model never showed the difference, at 3,000 tokens either. By the count of the table a
-session's caches take 27.6 KB a position now, and 16.1 with the 8-bit cache, whose indexer keys are float16 too: 19 MB
-less for a session of 16k.
+rounds them, and pooled and scored as stored. Every number above is of float32 keys. That evening a fourth RTX PRO 6000
+Blackwell ran both builds on one host, the one above (float32 keys) and this one: 6 rounds each with 4 and 8 clients,
+then 4 rounds each again. With ggml-cuda's fusion of ops off on both sides, as the tests run, Flash-Next's logits are
+llama.cpp's to 5e-6 at 279 tokens and at 4,300, in passes of 1,024 and one token at a time; float32 keys leave them
+0.34 and 0.55 apart at 4,300. With the fusion on, as a consumer runs, one token at a time is the same to 5e-6 as well
+(float32 keys: 0.29) and passes of 1,024 are 0.11 apart (0.51): which ops ggml fuses depends on the graph, and the two
+graphs are not the same there. Nothing a client measures moved. After a 16k prompt the two builds decode at 126.6 and
+126.2 tokens a second, 126.8 both in the repeat, and a step takes 7.86 and 7.87 ms; the 16k prompt's first token
+comes after 3.53 and 3.56 s, a chat's later turns' after 36 to 40 and 38 to 41 ms, and 4 and 8 clients get 245 and
+302 tokens a second under either. (That host is the faster one: short prompts decode at 138 tokens a second on it,
+114 on the morning's.) A session's caches take 27.6 KB a position where they took 30.7, 19 MB less for a session of
+16k; with the 8-bit cache, whose indexer keys are float16 too, that count comes to 16.1. Where attention is dense,
+under 2,052 prompt tokens, all 102 answers are the float32 build's text; of the 12 past it 11 are another text, where
+a build run twice gives another text than its own in 2 of 8 to 6 of 12. The engine's tests on that card: 132 pass and
+the same 6 fail.
+
+What a small model shows is measured on both. The tiny test model with a budget of 256 positions in place of its 8, so
+that a token picks 64 blocks of up to a thousand, gives the logits of llama.cpp's float16 cache to 5e-6 over 4,000
+tokens in passes of 250 and over 1,500 one at a time (`TestIndexerKeys`): on the M1 Pro, where float32 keys left it
+0.010 and 0.035 from them, and on the card, where they left 0.011 in the first. On the card that holds only against
+references made by llama-debug with the engine's four CPU threads: the tiny model's attention runs on the CPU there, a
+pass of one row sums in an order that depends on the thread count, and with llama-debug's own count the second case is
+0.0016 off. On the M1 Pro twenty-one more such prompts of 400 to 4,000 tokens, at budgets of 64 and 256, match to 5e-6
+too, where float32 keys left eighteen of them 0.00005 to 0.014 off; the next token is the same in every one, with
+either keys. With its own budget of 8 the tiny model never showed the difference, at 3,000 tokens either.
 
 A ring takes a mark inside a pass only when every stage says it can (the 0.8B as two consumers on the M1 Pro, a prompt
 of 4,137 tokens): with a consumer of the earlier build first or second, the first stage still ends a pass at the mark
