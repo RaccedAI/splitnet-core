@@ -570,7 +570,10 @@ func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) te
 	if blocks != nil {
 		b.setRows(pooled, b.pooledKeys(L, blocks, q.blockPos), q.blockRows)
 	}
-	k := C.ggml_cast(ctx, C.ggml_view_3d(ctx, pooled, d, 1, i64(q.n), pooled.nb[1], pooled.nb[1], 0), C.GGML_TYPE_F32)
+	// The pooled keys are scored where they are, in idxType: llama.cpp's graph gathers them into float32 first, and
+	// ggml-metal's indexer kernel and ggml-cuda's for 4 heads read either into the same values (its kernel for 32 or 64
+	// heads on tensor cores takes float16 keys only: a model with so many would need the keys cast here, to score alike).
+	k := C.ggml_view_3d(ctx, pooled, d, 1, i64(q.n), pooled.nb[1], pooled.nb[1], 0)
 	score := C.ggml_lightning_indexer(ctx, b.cols(queries, ln, 2), k, q.weights, q.poolMask) // [n, T]
 	top := C.ggml_top_k(ctx, score, C.int(min(q.n, hp.idxTop)))
 	return C.ggml_top_k_mask(ctx, q.keep, top, score, q.cells, q.tail)
