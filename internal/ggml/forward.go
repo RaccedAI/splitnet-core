@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 )
 
@@ -29,18 +30,25 @@ type Step struct {
 	Head   bool  // the last row's logits (a chunk with the output layer), else every row's hidden state
 	TopK   int   // with Head: the TopK best ids and their logits, best first, instead of the logits
 	MaxID  int32 // with Head: ids at or above it are padding rows, never returned (0: none)
+	MarkAt int   // a mark of the session as it is after this many of the T rows (0: none): T, or fewer in a pass of one step
 }
 
-// Result is what a step returned: Hidden (T rows), Logits (below MaxID), or TopIDs and TopLogits.
+// Result is what a step returned: Hidden (T rows), Logits (below MaxID), or TopIDs and TopLogits; and the mark that
+// Step.MarkAt asked for, nil when the device had no memory for it, which is logged.
 type Result struct {
 	Hidden, Logits []float32
 	TopIDs         []int32
 	TopLogits      []float32
+	Mark           *Mark
 }
 
 // Forward runs one pass: one step of any T, or single-token steps of distinct sessions that share Head and MaxID,
 // which share every weight read of the pass. Candidates come from the device sorted by logit; at the TopK-th place a
 // tie may go to either id. An error other than ErrDevice leaves every session as it was.
+//
+// A mark at a row inside the pass (Step.MarkAt) is written by the pass's graph, where each layer's state passes that
+// row: the session's state itself is only what the whole pass leaves. So the mark's tensors come first, and the graph
+// is that mark's alone.
 func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 	if err := c.check(steps); err != nil {
 		return nil, err
@@ -55,6 +63,15 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 		}
 	}
 	key := c.passKey(steps)
+	var inner *Mark
+	if st := steps[0]; st.MarkAt > 0 && st.MarkAt < st.T {
+		var err error
+		if inner, err = st.S.newMark(st.S.pos + st.MarkAt); err != nil {
+			log.Printf("ggml: no mark at position %d: %v", st.S.pos+st.MarkAt, err)
+		} else {
+			key += fmt.Sprint("|mark ", inner.id)
+		}
+	}
 	b := c.prev
 	built := b == nil || b.key != key
 	if !built { // the last pass's graph fits this one: only its inputs change
@@ -72,6 +89,7 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 			b.lanes = append(b.lanes, &lane{Step: st, t0: b.T, pos: st.S.pos})
 			b.T += st.T
 		}
+		b.lanes[0].mk = inner
 		b.crop = b.head && len(steps) == 1 && b.T > 1
 		b.build()
 		if i := C.first_unsupported(backend, b.gf); i >= 0 && cpu != nil && !c.fellBack {
@@ -82,6 +100,9 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 		C.ggml_backend_sched_reset(c.sched)
 		if !C.ggml_backend_sched_alloc_graph(c.sched, b.gf) {
 			C.ggml_free(ctx)
+			if inner != nil {
+				inner.Release()
+			}
 			return nil, errors.New("ggml: out of device memory for the pass")
 		}
 		c.prev = b
@@ -96,15 +117,30 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 	c.passEnd(b)
 	res := b.results()
 	var ids []uint64
-	for _, ln := range b.lanes {
-		ln.S.pos += ln.T
+	for i, ln := range b.lanes {
+		s := ln.S
+		s.pos += ln.T
 		if b.pleEmb != nil {
-			s := ln.S
-			s.pleTail = append(s.pleTail, ln.Tokens...)
-			s.pleTail = s.pleTail[max(0, len(s.pleTail)-(c.hp.pleNgram-1)):]
+			tail := func(tokens []int32) []int32 { // the n-gram hash's tokens once the session has run these too
+				all := append(slices.Clone(s.pleTail), tokens...)
+				return all[max(0, len(all)-(c.hp.pleNgram-1)):]
+			}
+			if ln.mk != nil {
+				ln.mk.pleTail = tail(ln.Tokens[:ln.MarkAt])
+			}
+			s.pleTail = tail(ln.Tokens)
+		}
+		switch {
+		case ln.mk != nil:
+			res[i].Mark = ln.mk
+		case ln.MarkAt == ln.T: // at the pass's end: the session's state as it is now
+			var err error
+			if res[i].Mark, err = s.Mark(); err != nil {
+				log.Printf("ggml: no mark at position %d: %v", s.pos, err)
+			}
 		}
 		if c.passLog != nil {
-			ids = append(ids, ln.S.id)
+			ids = append(ids, s.id)
 		}
 	}
 	if c.passLog != nil {
@@ -144,6 +180,8 @@ func (c *Chunk) check(steps []Step) error {
 			return errors.New("ggml: chunk has no output layer")
 		case st.TopK < 0 || st.MaxID < 0:
 			return errors.New("ggml: negative TopK or MaxID")
+		case st.MarkAt < 0 || st.MarkAt > st.T:
+			return fmt.Errorf("ggml: a mark after %d of %d rows", st.MarkAt, st.T)
 		}
 		for _, id := range st.Tokens {
 			if id < 0 || int(id) >= c.hp.vocab {
@@ -178,12 +216,16 @@ func (c *Chunk) kvLen(s *Session, T int) int {
 	return min((s.pos+T+255)/256*256, s.kvCap)
 }
 
-// forwardInParts runs a step of more tokens than a pass carries as passes of at most m, one after another.
+// forwardInParts runs a step of more tokens than a pass carries as passes of at most m, one after another; the one
+// that reaches the step's mark takes it.
 func (c *Chunk) forwardInParts(st Step, m int) ([]Result, error) {
 	h, out := c.Hidden(), Result{}
 	for i := 0; i < st.T; i += m {
 		j := min(i+m, st.T)
 		part := Step{S: st.S, T: j - i, Head: st.Head && j == st.T, TopK: st.TopK, MaxID: st.MaxID}
+		if i < st.MarkAt && st.MarkAt <= j {
+			part.MarkAt = st.MarkAt - i
+		}
 		if st.Tokens != nil {
 			part.Tokens = st.Tokens[i:j]
 		} else {
@@ -196,7 +238,11 @@ func (c *Chunk) forwardInParts(st Step, m int) ([]Result, error) {
 			}
 			return nil, err
 		}
+		if res[0].Mark != nil {
+			out.Mark = res[0].Mark
+		}
 		if part.Head {
+			res[0].Mark = out.Mark
 			return res, nil
 		}
 		out.Hidden = append(out.Hidden, res[0].Hidden...)

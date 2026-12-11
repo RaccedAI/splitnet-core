@@ -147,9 +147,10 @@ vocabulary or `ConfigHash`.
 
 `Info` says what the consumer hosts: `Model`, `ConfigHash`, `Layers`, `NLayers`, `Hidden`, `Vocab`, `HasEmbed` (it has
 layer 0), `HasHead` (it has the last layer), `MaxSessions`, `ServesFiles`, `Seed` (files only: no sessions), `Arch`,
-`Context`, `Experts`, `ExpertsUsed`, `Encs` (the encodings of hidden states it reads besides raw, a bit each, and bit
-7 when it reads as many rows as a frame holds in its encoding, where an older consumer stops at what fits raw) and
-`Keep` (the sessions it keeps). `ID`, `Key`, `Addr` and `Host` are the bridge's to fill in, from the connection.
+`Context`, `Experts`, `ExpertsUsed`, `Encs` (the encodings of hidden states it reads besides raw, a bit each, bit 7 when
+it reads as many rows as a frame holds in its encoding, where an older consumer stops at what fits raw, and bit 6 when
+it marks its state at a row inside a pass) and `Keep` (the sessions it keeps). `ID`, `Key`, `Addr` and `Host` are the
+bridge's to fill in, from the connection.
 
 **Messages.**
 
@@ -179,7 +180,8 @@ layer 0), `HasHead` (it has the last layer), `MaxSessions`, `ServesFiles`, `Seed
    prompt tokens of one pass: `-pass`, 1024, or as many rows as fit the frame of every stage that hands hidden states
    on, as that stage sends them and as the next one counts them, which is as raw rows unless its `Encs` has bit 7; a
    path of one stage hands on none), `Enc` (how it sends hidden states: `-hidden`, or raw when `Succ` does not read
-   that), `Sampling` (the head's), and `At`, `Marks` and `Run` (see Keep). It also sends a `Link` to both ends of
+   that), `Sampling` (the head's), `Inner` (every stage says bit 6 of `Encs`: the first stage then ends no pass at a
+   mark), and `At`, `Marks` and `Run` (see Keep). It also sends a `Link` to both ends of
    every edge that can have one.
 2. When every stage has answered `Assigned`, the first one gets the prompt: a `Relay` without `From`, holding a frame
    of token ids at position `At`. So no frame reaches a stage before its `Assign`.

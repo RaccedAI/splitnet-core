@@ -123,7 +123,13 @@ func Load(path string, o Options) (*Chunk, error) {
 	if hp.nCtxOrig > 0 {
 		maxPos = min(maxPos, hp.nCtxOrig)
 	}
-	c := &Chunk{Layer0: layer0, Layer1: layer1, hp: hp, maxPos: maxPos}
+	c := &Chunk{Layer0: layer0, Layer1: layer1, hp: hp, maxPos: maxPos, kvType: C.GGML_TYPE_F16}
+	switch {
+	case o.KV == "q8_0" && hp.headDim%32 == 0: // a head's keys are whole blocks of the type
+		c.kvType = C.GGML_TYPE_Q8_0
+	case o.KV != "":
+		return nil, fmt.Errorf("%s: no KV cache of type %q for heads of %d values (q8_0 takes a multiple of 32)", path, o.KV, hp.headDim)
+	}
 	c.stacks = map[string][]byte{}
 
 	tied := layout.Tied
@@ -184,6 +190,9 @@ func Load(path string, o Options) (*Chunk, error) {
 		C.watch_routed(c.sched, C.uintptr_t(c.handle))
 	}
 	log.Printf("ggml: %.2f GB of weights for layers [%d,%d)", float64(C.ggml_backend_buffer_get_size(c.buf))/1e9, layer0, layer1)
+	if o.KV != "" {
+		log.Printf("ggml: KV caches of type %s, %d bytes a position", o.KV, 2*c.nAttn*c.kvRow())
+	}
 	if c.nQSA > 0 { // what a long session's memory comes to: its raw indexer keys stop at the positions it passes while dense
 		log.Printf("ggml: a session's caches take %d bytes a position, %d at %d positions", c.KVBytesPerPos(), c.kvBytes(maxPos)/int64(maxPos), maxPos)
 	}

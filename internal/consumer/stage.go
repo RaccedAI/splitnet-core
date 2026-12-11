@@ -18,8 +18,9 @@ import (
 // prompt) and from the head (each sampled token), and cuts what it is fed into passes; the head samples, and closes
 // the ring by sending the first stage the token, or "next" after a pass that is not the prompt's last. One frame is
 // under way per session at any time, so a stage is a loop in a goroutine of its own, around the worker all sessions
-// share. Every stage marks the session's state after the passes that end at its assignment's marks, which the first
-// stage cuts its passes at. A stage that continues a kept session (Assign.At) first brings its state back to At.
+// share. Every stage marks the session's state at the rows of its passes that are its assignment's marks; the first
+// stage ends a pass at a mark inside it only when a stage of the path cannot mark there (Assign.Inner).
+// A stage that continues a kept session (Assign.At) first brings its state back to At.
 type stage struct {
 	c      *Consumer
 	conn   *wire.Conn // the bridge connection the session came over
@@ -128,6 +129,11 @@ func (st *stage) exit() {
 	st.conn.Send(&wire.Msg{Kept: k})
 }
 
+// marksIn are the marks a pass of T rows from pos holds, ascending: positions past pos and no further than its end.
+func marksIn(marks []int, pos, T int) []int {
+	return slices.DeleteFunc(slices.Clone(marks), func(m int) bool { return m <= pos || m > pos+T })
+}
+
 // take runs one frame through the chunk and hands the result on. A frame behind the stage's position is a copy of one
 // it has had (frames may come both ways) and is dropped; any other frame it did not expect ends the session.
 func (st *stage) take(in inFrame) error {
@@ -158,16 +164,24 @@ func (st *stage) take(in inFrame) error {
 		return fmt.Errorf("a frame of kind %d with %d rows and %d bytes, which this stage does not take", f.Kind, f.T, len(f.Payload))
 	}
 	if a.First {
-		p.T = min(len(st.pending), a.Pass)
-		if i := slices.IndexFunc(a.Marks, func(m int) bool { return st.pos < m && m < st.pos+p.T }); i >= 0 {
-			p.T = a.Marks[i] - st.pos // a pass ends at each mark
+		pass := a.Pass
+		if a.Head && st.c.cfg.Pass > 0 {
+			pass = st.c.cfg.Pass
+		}
+		p.T = min(len(st.pending), pass)
+		// A pass holds at most one mark, and it ends at the first unless every stage marks inside a pass.
+		if ms := marksIn(a.Marks, st.pos, p.T); len(ms) > 1 || len(ms) == 1 && ms[0] < st.pos+p.T && !(a.Inner || a.Head) {
+			p.T = ms[0] - st.pos
 		}
 		p.tokens, last = st.pending[:p.T], p.T == len(st.pending)
 	}
 	if st.pos+p.T > st.c.cfg.MaxPos {
 		return fmt.Errorf("position %d is past the %d this consumer takes", st.pos+p.T, st.c.cfg.MaxPos)
 	}
-	p.session, p.pos, p.mark = a.Session, st.pos, slices.Contains(a.Marks, st.pos+p.T)
+	p.session, p.pos = a.Session, st.pos
+	if ms := marksIn(a.Marks, st.pos, p.T); len(ms) > 0 {
+		p.mark = ms[0] - st.pos
+	}
 	if s := a.Sampling; a.Head && last {
 		p.head, p.topK, p.maxToken = true, sample.Want(s.Temp, s.TopK), s.MaxToken
 	}

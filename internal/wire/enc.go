@@ -23,9 +23,13 @@ const (
 	// holds raw, whatever the encoding, so its bridge sends it no more.
 	EncRows = 7
 
+	// EncInner is no encoding either but one more bit of Info.Encs: a consumer that sets it marks its state at a row
+	// inside a pass, so the first stage of a path whose every stage says it need not end a pass at a mark.
+	EncInner = 6
+
 	// Encs is what a consumer of this build says in Info.Encs: a bit for each encoding it reads besides EncRaw, and
-	// the bit EncRows.
-	Encs = 1<<EncDeflate | 1<<EncFP4 | 1<<EncRows
+	// the bits EncRows and EncInner.
+	Encs = 1<<EncDeflate | 1<<EncFP4 | 1<<EncRows | 1<<EncInner
 )
 
 const (

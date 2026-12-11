@@ -33,6 +33,7 @@ type Config struct {
 	SessionIdle  time.Duration // a session's state unused for longer is released when the next pass comes in (0: never)
 	MaxPos       int           // most positions a session may reach
 	MaxKVBytes   int64         // device memory all sessions together may hold (0: no limit)
+	Pass         int           // for measurements: a stage that is the whole path cuts passes of this many tokens whatever Assign.Pass says (0: as assigned)
 	MaxBatch     int           // most single-token steps of different sessions in one engine pass (at least 1)
 	BatchWait    time.Duration // how long such a pass waits for the steps of sessions that are about to step again (0: it takes what is queued)
 

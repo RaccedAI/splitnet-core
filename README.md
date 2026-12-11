@@ -122,24 +122,25 @@ continues the same sequence. A session without progress for `-stall` counts as l
 **Kept sessions.** A chat's next turn repeats the whole conversation, so instead of running all of it again the
 server has the bridge keep a finished session on its consumers (`server -keep 8`) and continues it. While a prompt
 goes through, every stage takes a mark where the generation prompt starts, at the end of the conversation before the
-new turn: a copy in host memory of its recurrent state there (the conv and delta-net state of each recurrent layer,
-and Flash-Next's PLE history; 20 MB for the whole 0.8B, 66 MB for the 35B-A3B). The first stage ends a pass there,
-which costs a prompt one more trip round the ring. The KV rows need no copy: a session that runs on from an earlier
-position overwrites the rows past it. After the request the server asks the bridge to keep the session: every stage
-stops, keeps its state and says where it is and which marks it holds. A later request whose prompt shares a prefix
-with a kept session continues it from the furthest mark in the shared part, or from its end when every stage stopped
-at the same position. The bridge assigns the same consumers again, each puts its mark back, and only the rest of the
-prompt runs. With the Qwen3.5 template, which renders earlier answers without their thinking, a turn continues from
-the mark before the previous answer: that answer, the new message and the generation prompt run. With the Qwen3.8
-template, which keeps the thinking when the client sends `reasoning_content` back (the web UI does), a turn continues
-from the end when the answer encodes to the tokens that were sampled, and only the new message runs. A stage holds a
-session's last two marks: a regenerated answer runs only the generation prompt, and an edit of the last message
-continues from the turn before. A consumer keeps up to `-keep-sessions 8` sessions, and a live session that needs GPU
-memory takes it from the least recently used kept one. The bridge frees a kept session after `-session-idle`, when a
-consumer of its path leaves or drops its state, and when its server goes. Sessions through a peer bridge's consumers
-are kept the same way. A continue that fails for any reason frees the session, and a new one runs the whole prompt. A
-continued session runs its prompt in other passes than a new one would, so its logits differ in rounding, as a
-replay's already do: a seeded request can come out differently with and without a kept session.
+new turn: a copy in GPU memory of its recurrent state there (the conv and delta-net state of each recurrent layer,
+and Flash-Next's PLE history; 20 MB for the whole 0.8B, 66 MB for the 35B-A3B). A stage takes it at a row inside a
+pass: the first stage ends a pass there only when a stage of the path is older than that, which costs a prompt one
+more trip round the ring. The KV rows need no copy: a session that runs on from an earlier position overwrites the
+rows past it. After the request the server asks the bridge to keep the session: every stage stops, keeps its state
+and says where it is and which marks it holds. A later request whose prompt shares a prefix with a kept session
+continues it from the furthest mark in the shared part, or from its end when every stage stopped at the same
+position. The bridge assigns the same consumers again, each puts its mark back, and only the rest of the prompt runs.
+With the Qwen3.5 template, which renders earlier answers without their thinking, a turn continues from the mark
+before the previous answer: that answer, the new message and the generation prompt run. With the Qwen3.8 template,
+which keeps the thinking when the client sends `reasoning_content` back (the web UI does), a turn continues from the
+end when the answer encodes to the tokens that were sampled, and only the new message runs. A stage holds a session's
+last two marks: a regenerated answer runs only the generation prompt, and an edit of the last message continues from
+the turn before. A consumer keeps up to `-keep-sessions 8` sessions, and a live session that needs GPU memory takes
+it from the least recently used kept one. The bridge frees a kept session after `-session-idle`, when a consumer of
+its path leaves or drops its state, and when its server goes. Sessions through a peer bridge's consumers are kept the
+same way. A continue that fails for any reason frees the session, and a new one runs the whole prompt. A continued
+session runs its prompt in other passes than a new one would, so its logits differ in rounding, as a replay's already
+do: a seeded request can come out differently with and without a kept session.
 
 **Mixtures of experts.** `-gpu-weights 8GiB` keeps only as many of each layer's routed experts on the GPU as fit, and
 loads the others from the mapped file when a token picks them. `-slot-profile layers.csv` gives the layers that load
@@ -338,7 +339,7 @@ tests.
 | `consumer` | `-batch`, `-max-sessions` | 8, 8 | single-token steps of different sessions per GPU pass; sessions at once |
 | `consumer` | `-batch-wait` | 500µs | on a consumer that hosts every layer: how long a GPU pass waits for the steps of the other sessions that are mid-answer, so that they share it; `0`: it takes the steps that are queued |
 | `consumer` | `-keep-sessions` | 8 | finished sessions whose state it keeps for the next turn of their chat; they hold GPU memory until a live session needs it |
-| `consumer` | `-max-pos`, `-max-kv-bytes` | 65536, 4GiB | positions a session may reach; GPU memory all sessions may hold |
+| `consumer` | `-max-pos`, `-max-kv-bytes` | 65536, 4GiB | positions a session may reach; GPU memory all sessions may hold, their marks too |
 | `consumer` | `-gpu-weights` | everything on the GPU | most GPU memory for the weights; routed experts that do not fit are loaded when picked |
 | `consumer` | `-slot-profile` | the same number per layer | a `layers.csv` of expert loads by layer and slot count |
 | `consumer` | `-expert-bias` | 0 | added to the router's score of the experts on the GPU; `100` loads none. The start value: `POST /v1/moe/steer` changes it |
@@ -347,7 +348,7 @@ tests.
 | `bridge` | `-listen` | `:7100` | TCP for everything that dials in, UDP for STUN |
 | `bridge` | `-ws` | none | a second address, for pages in a browser: WebSocket over plain HTTP, as an `app` or a `consumer` |
 | `bridge` | `-peer` | none | a bridge to peer with (repeatable) |
-| `bridge` | `-pass` | 1024 | prompt tokens per pass, 4096 at most, and no more than fit an 8 MiB frame of every stage that hands hidden states on, as it sends them: 1379 of Flash-Next's rows in `fp4`, 204 in the other two, and 204 to a consumer built before the count went by encoding. A model on one consumer hands on none. Larger passes run a prompt faster, hold a consumer's other sessions up for longer at a time and take more GPU memory (Flash-Next: 1.5 GB more at 1024 than at 128) |
+| `bridge` | `-pass` | 1024 | prompt tokens per pass, 4096 at most, and no more than fit an 8 MiB frame of every stage that hands hidden states on, as it sends them: 1379 of Flash-Next's rows in `fp4`, 204 in the other two, and 204 to a consumer built before the count went by encoding. A model on one consumer hands on none. Larger passes run a prompt faster, hold a consumer's other sessions up for longer at a time and take more GPU memory (Flash-Next: 1.8 GB more at 4000 than at 1024) |
 | `bridge` | `-hidden` | `fp4` | how stages send each other hidden states: `fp4` (4-bit floats, a seventh of the bytes: the output changes a little), `deflate` (float32 compressed, a sixth smaller and the same values), `raw` (float32 as they are) |
 | `bridge` | `-stall`, `-session-idle` | 2m, 10m | a session without progress is lost; one nobody polls is ended |
 | `bridge` | `-print-key` | | print this bridge's key line and exit |
@@ -357,9 +358,12 @@ tests.
 | `server` | `-origins` | none | origins besides the server's own whose pages may open `/v1/tokens`, separated by commas; `*`: every one |
 
 State lives in `~/.splitmesh` (`key`, `authorized_keys`, `known_bridges`, `admin_token`). For measurements the
-consumer reads `SPLITMESH_ROUTES` (a file that gets every router pick), `SPLITMESH_PAGE_LOG`, `SPLITMESH_MAX_ROWS` and
+consumer reads `SPLITMESH_ROUTES` (a file that gets every router pick), `SPLITMESH_PAGE_LOG`, `SPLITMESH_MAX_ROWS`,
 `SPLITMESH_PASS_LOG` (a file that gets a line per GPU pass: when, at which position, its rows, its sessions, whether its
-graph was built or the one before rerun, and the microseconds before and in the computation).
+graph was built or the one before rerun, and the microseconds before and in the computation), `SPLITMESH_KV=q8_0` (an
+8-bit KV cache, where the default is float16: ggml-cuda then reads it with other kernels, without the one that gathers
+only a token's picked rows) and `SPLITMESH_PASS=N` (a consumer that is a session's whole path cuts passes of N tokens
+whatever its bridge says; the bridge holds `-pass` to 4096).
 
 ### Test
 
@@ -371,8 +375,11 @@ SPLITMESH_TEST_35B=1 go test -tags ggml -run /35B ./internal/ggml
 cd web && npm test
 ```
 
-The engine's tests compare its logits with llama.cpp's on the same files (`internal/ggml/testdata`), on Metal and,
-with their own references, on CUDA. Model tests skip when their file is missing.
+The engine's tests compare its logits with llama.cpp's flash attention (`-fa on -ctk f16 -ctv f16`) on the same files
+(`internal/ggml/testdata`), on Metal and, with references of their own, on CUDA. `uv run --with tokenizers python3
+internal/ggml/testdata/refs.py OUT_DIR` remakes the references (`--old`, `--cuda` and `--only` choose what); CUDA's are
+an RTX PRO 6000 Blackwell's, and another kind of GPU needs them remade on it. The tests and the references run with
+ggml's fusion of ops off, on both backends. Model tests skip when their file is missing.
 
 ### Layout
 
@@ -395,7 +402,7 @@ Dependencies point inward: `cmd` uses the packages of the second row, which use 
 On an M1 Pro (32 GB) unless said otherwise, greedy decoding, medians of the decode steps of one answer. Outside the
 paragraph that compares them, the hidden states went raw: what is now `-hidden raw` was the only way then, and
 `fp4`, today's default, adds 0.1 ms to a token of the 0.8B on one machine, as `deflate` does. Outside the last
-paragraph a pass carried 128 prompt tokens, the default then.
+two paragraphs a pass carried 128 prompt tokens, the default then.
 
 **The ring (Qwen3.5-0.8B Q4_K_M).** One consumer: 8.5 ms per token. Three consumers on one machine: 9.4 through the
 relay, 9.3 over direct links, 9.3 across two peered bridges; the answers are the same text. With the bridge 20 ms
@@ -615,3 +622,86 @@ A consumer built before a frame's rows went by its encoding takes fewer of them,
 two consumers on the M1 Pro, `-pass 4096`, a prompt of 4,137 tokens): with such a consumer second, the passes are of
 the 2,047 rows it takes; with it first, or with two of this build, the prompt goes in a pass of 4,096 rows and one of
 the rest. The same answer each way.
+
+**Flash-Next on one card, with flash attention on a float16 cache and marks inside a pass** (2026-12-11, a third rented
+RTX PRO 6000 Blackwell, the requests and settings of the two paragraphs above. "Before" is the build of the paragraph
+above, commit `a8668ce`, run again that day; this host is slower than that paragraph's, and the same build decodes short
+prompts at 113 tokens a second on it where it did 136. The other columns are the build that attends with ggml's flash
+attention on a float16 cache and takes a prompt's mark at a row inside a pass, at two settings of `-pass`. Medians; 12
+rounds for the first two columns, 4 for the third):
+
+| | Before, `-pass 1024` | `-pass 1024` | `-pass 4096` |
+|---|---|---|---|
+| The first token of a prompt under 200 tokens | 103 ms | 61 ms | 65 ms |
+| of 350 tokens | 163 ms | 126 ms | 130 ms |
+| of 730 tokens | 217 ms | 175 ms | 178 ms |
+| of 1,413 tokens | 411 ms | 365 ms | 271 ms |
+| of 4,080 tokens | 973 ms | 902 ms | 727 ms |
+| of 16,184 tokens | 4.36 s | 3.80 s | 3.23 s |
+| A prompt's tokens a second at 16k, and its passes | 3,707 in 17 | 4,256 in 16 | 5,019 in 4 |
+| The first token of a chat's later turns | 72 to 80 ms | 40 to 43 ms | 39 to 42 ms |
+| Decode, tokens a second: short prompts, after 4k, after 16k | 113, 102, 67 | 114, 104, 104 | 115, 106, 105 |
+| Tokens a second with 4 and with 8 clients | 217 and 259 | 237 and 289 | |
+| A session's caches, KB a position | 55.3 | 30.7 | 30.7 |
+| Most GPU memory in use, MiB | 86,408 | 85,024 | 86,254 |
+
+The 16,184-token prompt alone, 5 rounds at each size of pass (a frame carries 4,096 rows at most, so the passes of 8,000
+are a consumer's own, through `SPLITMESH_PASS`):
+
+| Rows a pass | 1,024 | 2,000 | 4,000 | 8,000 |
+|---|---|---|---|---|
+| Passes | 16 | 9 | 5 | 3 |
+| The first token | 3.80 s | 3.38 s | 3.12 s | 3.09 s |
+| The prompt's tokens a second | 4,256 | 4,782 | 5,177 | 5,230 |
+| Most GPU memory in use, MiB | 85,024 | 86,036 | 86,852 | 88,482 |
+
+After a long prompt a token costs what it costs after a shorter one: a step takes 9.58 ms after 16k and 9.53 after 4k,
+where it took 14.87 and 9.75, so the 0.42 ms a step gained per 1,000 tokens of context are gone. Before, every step
+copied each attention layer's cached values and scored all of its rows; flash attention reads the keys and values where
+they lie. From 4,102 cached rows on, ggml's CUDA kernel for one to four query rows reads only the rows the indexer
+picked, 2,051 at most. At 16k that saves nothing a client can measure: with `SPLITMESH_KV=q8_0`, a cache that kernel
+does not take, a step after 16k takes 9.47 ms. The 8-bit cache holds 19.2 KB a position and costs a chat's later turn 2
+ms; 5 of 36 of its answers are the float16 cache's text, and llama.cpp's references are made with float16.
+
+A prompt's passes get no such kernel below about 33,000 cached rows: they read the whole cache as before, and gain from
+what a pass costs. A row of a 1,024-row pass costs 228 µs at the start of the 16k prompt and 247 at its end, where it
+cost 214 and 309; in passes of 4,000 rows it costs 181 to 199, and in passes of 8,000 the same, so the gain ends near
+the 4,096 rows a pass may have. A pass of exactly 4,096 rows takes 814 ms where one of 4,000 takes 723, which is why
+`-pass 4000` runs the 16k prompt faster than `-pass 4096`.
+
+The generation prompt no longer runs as a pass of its own, and a mark is a copy on the GPU and not one to host memory. A
+request takes one pass less, 16 for the 16k prompt and one for a chat's later turn; the first token of a prompt under
+200 tokens comes after 61 ms where it took 103, and that of a later turn after 40 to 43 ms where it took 72 to 80. The
+rounds peak 1.4 GB lower.
+
+Four and eight clients get 237 and 289 tokens a second between them where they got 217 and 259, and with eight one gap
+between two tokens in a thousand is over 174 ms where it was over 196. A session's caches take 30.7 KB a position where
+they took 55.3.
+
+The answers are no longer the earlier build's: 79 of 228 are the same text, and the others part from it after 26 tokens
+at the median. Float16 keys and values and other attention kernels round otherwise, and a prompt's last rows, the
+generation prompt's, now run in the prompt's own wide pass and not in a pass of 7 rows, which CUDA multiplies with other
+kernels. Each build repeats itself: half an hour later the earlier one gave its own text again in 71 of 76 requests and
+this one in 73 of 76, all but one of the others after 16k prompts. What an answer can be checked against came out alike
+over the 12 rounds, earlier build first: MMLU's letter 9 and 9 of 12, GSM8K's number 6 and 5, HotpotQA's answer 10 and
+10, JSON that parses 12 and 12, HumanEval's tests 11 and 11.
+
+The references before were llama.cpp's with the attention the engine had then (`-fa off`, float32 caches). In the small
+models' twelve cases the next token is the same under both. Over every pass of the engine's dump test the two builds
+pick the same next token in 3,918 of 3,960 passes on the M1 Pro, all 990 of the 0.8B's among them, and in 4,848 of 4,950
+on the card, never where the earlier build's choice led by more than 0.33.
+
+On the card the engine's logits are those of llama.cpp v0.9.0 built there to 5e-6 in the small models' twelve cases,
+once ggml-cuda's fusion of ops is off on both sides, as the tests now run; with it on, in eleven. Flash-Next itself was
+held against llama.cpp there too, on the first 4,300 tokens of a 16k document, in passes of 1,024 and one token at a
+time. Against llama.cpp with flash attention on float32 caches its logits are the same to 5e-6 both ways, as the earlier
+build's were against llama.cpp with the attention of its day. Against llama.cpp with float16 caches, the references'
+setting, they are the same to 5e-6 under 2,052 positions and 0.3 to 0.5 apart at 4,300, with the same next token:
+llama.cpp keeps the indexer's keys in the type of its cache, the engine keeps them float32, and a pick among a thousand
+blocks can then fall otherwise. llama.cpp is 0.39 from itself there between passes of 1,024 and of one, and the engine
+0.60.
+
+A ring takes a mark inside a pass only when every stage says it can (the 0.8B as two consumers on the M1 Pro, a prompt
+of 4,137 tokens): with a consumer of the earlier build first or second, the first stage still ends a pass at the mark
+and the prompt takes 6 passes; with two of this build it takes 5. The second turn continued from the kept session each
+way, 4,130 tokens cached. One host, one morning, one run of each setting.

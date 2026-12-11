@@ -85,9 +85,13 @@ func main() {
 		log.Fatal("-seed-only serves the chunk's files, so it takes no -serve-files=false")
 	}
 	// For measurements (splitnet-moe-research reads the first two files): every router pick, a line per pass with what
-	// its routers loaded, a line per pass with its sessions and whether its graph was built, a cap on a pass's tokens.
+	// its routers loaded, a line per pass with its sessions and whether its graph was built, a cap on a pass's tokens,
+	// the type of the KV caches, and the tokens of a pass of a session this consumer is the whole path of, whatever its
+	// bridge says, which holds a pass to 4096.
 	o.Routes, o.PageLog, o.PassLog = os.Getenv("SPLITMESH_ROUTES"), os.Getenv("SPLITMESH_PAGE_LOG"), os.Getenv("SPLITMESH_PASS_LOG")
 	o.MaxRows, _ = strconv.Atoi(os.Getenv("SPLITMESH_MAX_ROWS"))
+	o.KV = os.Getenv("SPLITMESH_KV")
+	ownPass, _ := strconv.Atoi(os.Getenv("SPLITMESH_PASS"))
 
 	key, err := auth.LoadKey(*keyFile) // before the model, so a key problem shows at once
 	if err != nil {
@@ -106,7 +110,7 @@ func main() {
 	host, _ := os.Hostname()
 	l.info.Host = auth.SanitizeName(host)
 	cfg := consumer.Config{Engine: l.eng, Info: l.info, Files: l.files, MaxSessions: *maxSessions, KeepSessions: *keepSessions, SessionIdle: sessionIdle,
-		MaxPos: l.maxPos, MaxKVBytes: maxKV, MaxBatch: *batch, BatchWait: *batchWait, PassTimeout: passTimeout,
+		MaxPos: l.maxPos, MaxKVBytes: maxKV, Pass: ownPass, MaxBatch: *batch, BatchWait: *batchWait, PassTimeout: passTimeout,
 		OnHang: func(d time.Duration) {
 			log.Fatalf("an engine pass has run for %v: the device hangs; exiting, to be restarted", d)
 		}}

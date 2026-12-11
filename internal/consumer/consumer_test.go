@@ -25,6 +25,7 @@ type fakeEngine struct {
 	gate     chan struct{}
 	entered  atomic.Int32 // passes that began
 	released atomic.Int32
+	marksOut atomic.Int32 // marks released
 	mu       sync.Mutex
 	batches  []int
 }
@@ -42,21 +43,23 @@ func (s *fakeSession) Release()            { s.e.released.Add(1) }
 type fakeMark struct {
 	s        *fakeSession
 	pos, run int
+	gone     bool
 }
 
-func (m fakeMark) Pos() int     { return m.pos }
-func (m fakeMark) Bytes() int64 { return 16 }
+func (m *fakeMark) Pos() int     { return m.pos }
+func (m *fakeMark) Bytes() int64 { return 16 }
+func (m *fakeMark) Release() {
+	if !m.gone {
+		m.gone = true
+		m.s.e.marksOut.Add(1)
+	}
+}
 
 func (e *fakeEngine) NewSession() (Session, error) { return &fakeSession{e: e}, nil }
 func (e *fakeEngine) KVBytesPerPos() int64         { return 1 }
 
-func (e *fakeEngine) Mark(s Session) Mark {
-	fs := s.(*fakeSession)
-	return fakeMark{fs, fs.pos, fs.run}
-}
-
 func (e *fakeEngine) Rewind(s Session, m Mark) error {
-	fs, fm := s.(*fakeSession), m.(fakeMark)
+	fs, fm := s.(*fakeSession), m.(*fakeMark)
 	if fm.s != fs || fm.pos > fs.pos {
 		return errors.New("fake: a mark of another session, or past this one's position")
 	}
@@ -74,7 +77,11 @@ func (e *fakeEngine) Forward(batch []*Request) error {
 	e.mu.Unlock()
 	for _, r := range batch {
 		s := r.Session.(*fakeSession)
+		start := s.pos
 		s.pos += r.T
+		if r.MarkAt > 0 && !e.memory {
+			r.Mark = &fakeMark{s: s, pos: start + r.MarkAt}
+		}
 		if e.memory {
 			r.Hidden = make([]float32, r.T*fakeHidden)
 			for i := range r.T {
@@ -85,6 +92,9 @@ func (e *fakeEngine) Forward(batch []*Request) error {
 					in = in[i:]
 				}
 				s.run = (s.run*7 + int(in[0]) + 1) % 89
+				if i+1 == r.MarkAt {
+					r.Mark = &fakeMark{s: s, pos: start + i + 1, run: s.run}
+				}
 				r.Hidden[i*fakeHidden], r.Hidden[i*fakeHidden+1] = float32(s.run), float32(s.run)
 			}
 			if r.Head {
@@ -580,8 +590,8 @@ func TestKeepAndContinue(t *testing.T) {
 	r := newRing(t, Config{Engine: &fakeEngine{memory: true}, KeepSessions: 2})
 	prompt := []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3}
 	got, hops := r.generate(1, 0, 0, []int{6}, prompt, 3)
-	if want := [][2]int{{0, 4}, {4, 2}, {6, 4}}; !slices.Equal(passes(hops), want) {
-		t.Fatalf("the prompt ran in passes %v, want %v (cut at the mark at 6)", passes(hops), want)
+	if want := [][2]int{{0, 4}, {4, 4}, {8, 2}}; !slices.Equal(passes(hops), want) {
+		t.Fatalf("the prompt ran in passes %v, want %v (the mark at 6 is inside the second)", passes(hops), want)
 	}
 	if k := r.keep(1); k.Err != "" || k.Pos != 12 || !slices.Equal(k.Marks, []int{6}) {
 		t.Fatalf("kept after the first run: %+v", k)
@@ -617,6 +627,74 @@ func TestKeepAndContinue(t *testing.T) {
 	fresh2, _ := r.generate(3, 0, 0, nil, append(slices.Clone(prompt[:6]), other...), 3)
 	if !slices.Equal(cont2, fresh2) {
 		t.Errorf("continued from the mark: %v, a fresh session: %v", cont2, fresh2)
+	}
+}
+
+// Keep while the pass that holds a mark inside it runs reports the pass's end position and that mark.
+func TestKeepInnerMark(t *testing.T) {
+	eng := &fakeEngine{memory: true, gate: make(chan struct{})}
+	r := newRing(t, Config{Engine: eng, KeepSessions: 2})
+	if a := r.assign(1, 0, 0, []int{2}, 3); a.Err != "" {
+		t.Fatalf("the assignment: %+v", a)
+	}
+	r.feed(1, 0, 0, []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3})
+	waitFor(t, "the first pass", func() bool { return eng.entered.Load() == 1 })
+	r.wc.Send(&wire.Msg{Keep: &wire.Keep{Session: 1}})
+	time.Sleep(20 * time.Millisecond)
+	close(eng.gate)
+	if m := await(t, r.msgs); m.Kept == nil || m.Kept.Err != "" || m.Kept.Pos != 4 || !slices.Equal(m.Kept.Marks, []int{2}) {
+		t.Fatalf("kept during the first pass: %+v", m)
+	}
+}
+
+// A pass holds at most one mark and ends at the first of two; marks past wire.MaxMarks release the oldest, and no
+// mark is released while it is held.
+func TestTwoMarksInPass(t *testing.T) {
+	eng := &fakeEngine{memory: true}
+	r := newRing(t, Config{Engine: eng, KeepSessions: 2})
+	_, hops := r.generate(1, 0, 0, []int{2, 3}, []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3}, 3)
+	if want := [][2]int{{0, 2}, {2, 4}, {6, 4}}; !slices.Equal(passes(hops), want) {
+		t.Fatalf("the prompt ran in passes %v, want %v", passes(hops), want)
+	}
+	if k := r.keep(1); k.Err != "" || k.Pos != 12 || !slices.Equal(k.Marks, []int{2, 3}) || eng.marksOut.Load() != 0 {
+		t.Fatalf("kept: %+v, %d marks released", k, eng.marksOut.Load())
+	}
+	r.generate(1, 1, 12, []int{13}, []int32{5, 5}, 1)
+	if k := r.keep(1); k.Err != "" || !slices.Equal(k.Marks, []int{3, 13}) || eng.marksOut.Load() != 1 {
+		t.Fatalf("kept after a third mark: %+v, %d marks released, want 1", k, eng.marksOut.Load())
+	}
+	r.wc.Send(&wire.Msg{End: &wire.End{Session: 1}})
+	waitFor(t, "the marks' release", func() bool { return eng.marksOut.Load() == 3 })
+}
+
+// Config.Pass sets the passes of a stage that is the whole path, and of no other; a first stage that is not the whole
+// path ends a pass at a mark inside it unless its Assign says Inner.
+func TestFirstStageCut(t *testing.T) {
+	r := newRing(t, Config{Engine: &fakeEngine{}, Pass: 3})
+	_, hops := r.generate(1, 0, 0, nil, []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3}, 1)
+	if want := [][2]int{{0, 3}, {3, 3}, {6, 3}, {9, 1}}; !slices.Equal(passes(hops), want) {
+		t.Errorf("a whole path with Config.Pass 3 ran %v, want %v", passes(hops), want)
+	}
+	wc, msgs := bridgedWith(t, Config{Engine: &fakeEngine{}, Info: fakeInfo(0, 8), MaxSessions: 8, MaxPos: 1 << 16, MaxBatch: 8, Pass: 3})
+	for i, c := range []struct {
+		marks []int
+		inner bool
+		want  int
+	}{{nil, false, 4}, {[]int{2}, false, 2}, {[]int{2}, true, 4}, {[]int{4}, false, 4}} {
+		id := uint64(i + 1)
+		wc.Send(&wire.Msg{Assign: &wire.Assign{Session: id, First: true, Succ: "s", Pass: 4, Marks: c.marks, Inner: c.inner}})
+		if m, _ := next(t, msgs, 5*time.Second); m == nil || m.Assigned == nil || m.Assigned.Err != "" {
+			t.Fatalf("case %d: the answer to the assignment: %+v", i, m)
+		}
+		f := wire.Frame{Kind: wire.KindTokens, Session: id, T: 6, Payload: wire.Tokens([]int32{1, 2, 3, 4, 5, 6})}
+		wc.Send(&wire.Msg{Relay: &wire.Relay{Session: id, Frame: f.Append(nil)}})
+		m, _ := next(t, msgs, 5*time.Second)
+		if m == nil || m.Relay == nil {
+			t.Fatalf("case %d: %+v", i, m)
+		}
+		if out, err := wire.ParseFrame(m.Relay.Frame); err != nil || out.T != c.want {
+			t.Errorf("case %d (marks %v, inner %v): a first pass of %d rows, want %d (%v)", i, c.marks, c.inner, out.T, c.want, err)
+		}
 	}
 }
 

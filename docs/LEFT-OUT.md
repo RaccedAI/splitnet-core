@@ -13,7 +13,7 @@ Dropped on purpose. The code is still in `~/splitnet`.
 | The own-kernel `gpu` engine (splitnet's Metal and CUDA kernels) and `consumer -engine` | You chose ggml and GGUF only. There is one engine, so no flag |
 | The MLX safetensors loader and every MLX 4-bit model dir | Same choice. Models are GGUF files |
 | `quantize` (an unquantized Hugging Face checkpoint to 4 bits) | It wrote MLX files. Quantized GGUFs are downloaded |
-| `consumer -prefill fp16` and `-kv fp16` | Options of the dropped engine. ggml keeps the KV cache as it does |
+| `consumer -prefill fp16` and `-kv fp16` | Options of the dropped engine. The KV cache is float16, as llama.cpp's is by default |
 | Built-in web search (`web_search_options`, `-search-key`, `-tool-rounds`) and the capture of the model's tool calls | You chose to leave it out. `tools` in a request is a 400, a `tool` message is refused, and `/health` has no `features` |
 | The bridge driving every hop (`Consumer.Forward`) and sampling | Replaced by the ring: consumers hand frames to each other and the head samples. `sample_ns` and `round` are gone from the trace |
 | The bridge's `-ping` loop | Every connection now carries heartbeats both ways (5 s idle, dead after 20 s of silence). The bridge also probes each of its consumers and peers every 5 s for the round trip (`wire.Conn.Ping`), which `/v1/network` shows as `rtt_ns` |

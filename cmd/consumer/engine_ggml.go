@@ -24,8 +24,7 @@ func (e engine) NewSession() (consumer.Session, error) {
 
 func (e engine) KVBytesPerPos() int64 { return e.c.KVBytesPerPos() }
 
-// Mark and Rewind copy a session's recurrent state to the host and put it back, for continuing a kept session.
-func (e engine) Mark(s consumer.Session) consumer.Mark { return s.(*ggml.Session).Mark() }
+// Rewind puts a mark of a session's recurrent state back, for continuing a kept session.
 func (e engine) Rewind(s consumer.Session, m consumer.Mark) error {
 	return s.(*ggml.Session).Rewind(m.(*ggml.Mark))
 }
@@ -35,12 +34,13 @@ func (e engine) MoE() wire.MoE            { return e.c.MoE() }
 func (e engine) Steer(s wire.Steer) error { return e.c.Steer(s) }
 
 // Forward runs a batch in one pass (single-token steps of several sessions share it), with the candidates picked on
-// the device. A batch the engine refuses before running anything runs request by request, so only the one at fault
-// fails.
+// the device and the marks the requests ask for taken on it. A batch the engine refuses before running anything runs
+// request by request, so only the one at fault fails.
 func (e engine) Forward(batch []*consumer.Request) error {
 	steps := make([]ggml.Step, len(batch))
 	for i, r := range batch {
-		steps[i] = ggml.Step{S: r.Session.(*ggml.Session), Tokens: r.Tokens, X: r.X, T: r.T, Head: r.Head, TopK: r.TopK, MaxID: r.MaxToken}
+		steps[i] = ggml.Step{S: r.Session.(*ggml.Session), Tokens: r.Tokens, X: r.X, T: r.T, Head: r.Head, TopK: r.TopK, MaxID: r.MaxToken,
+			MarkAt: r.MarkAt}
 	}
 	res, err := e.c.Forward(steps)
 	switch {
@@ -59,6 +59,9 @@ func (e engine) Forward(batch []*consumer.Request) error {
 	}
 	for i, r := range batch {
 		r.Hidden, r.Logits, r.TopIDs, r.TopLogits = res[i].Hidden, res[i].Logits, res[i].TopIDs, res[i].TopLogits
+		if m := res[i].Mark; m != nil { // a nil *ggml.Mark would be a Mark that is not nil
+			r.Mark = m
+		}
 	}
 	return nil
 }

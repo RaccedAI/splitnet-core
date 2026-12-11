@@ -225,6 +225,11 @@ func (b *Bridge) passFor(path []*node) int {
 	return max(1, pass)
 }
 
+// innerFor says whether every stage of path marks its state at a row inside a pass (wire.EncInner).
+func innerFor(path []*node) bool {
+	return !slices.ContainsFunc(path, func(n *node) bool { return n.info.Encs>>wire.EncInner&1 == 0 })
+}
+
 // encFor is how a stage encodes the hidden states it sends to next: the bridge's setting, or raw when next does not
 // say it reads that, as a consumer older than the encodings does not. An older stage sends raw whatever it is told.
 func (b *Bridge) encFor(next *node) uint8 {
@@ -248,7 +253,7 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 	n, pass := len(r.path), b.passFor(r.path)
 	for i, st := range r.path {
 		as := &wire.Assign{Session: r.id, Index: i, Pred: ids[(i+n-1)%n], Succ: ids[(i+1)%n], First: i == 0, Head: i == n-1, Pass: pass,
-			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Run: gen}
+			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Inner: innerFor(r.path), Run: gen}
 		if as.Head {
 			s := a.Sampling
 			as.Sampling = &s

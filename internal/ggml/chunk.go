@@ -44,6 +44,7 @@ type Chunk struct {
 	ple            *hostTable // qwen4exp: the n-gram embedding table, on the host of the chunk with the PLE layer
 	layers         []layer
 	nAttn, nQSA    int
+	kvType         C.enum_ggml_type // of a session's K and V caches
 	sched          C.ggml_backend_sched_t
 	prev           *builder // the last pass's graph, still allocated: the next pass reruns it if its key matches
 	maxPos         int
@@ -63,12 +64,22 @@ func (c *Chunk) HasHead() bool  { return c.Layer1 == c.hp.nLayer }
 // MaxPos is the most positions a session may reach.
 func (c *Chunk) MaxPos() int { return c.maxPos }
 
-// KVBytesPerPos is the most that one more position costs a session: float32 K and V of every attention layer, and the
-// raw indexer key of every sparse one, which past the positions a session passes while dense is a pooled key for each
+// KVBytesPerPos is the most that one more position costs a session: K and V of every attention layer, and the raw
+// indexer key of every sparse one, which past the positions a session passes while dense is a pooled key for each
 // kpool of them (Chunk.kvBytes).
-func (c *Chunk) KVBytesPerPos() int64 { return int64(2*c.nAttn*c.kvRow() + 4*c.nQSA*c.hp.idxDim) }
+func (c *Chunk) KVBytesPerPos() int64 { return int64(2*c.nAttn*c.kvRow() + c.nQSA*c.idxRow()) }
 
-func (c *Chunk) kvRow() int { return 4 * c.hp.nHeadKV * c.hp.headDim }
+// kvRow is the bytes of a position's keys, or values, in a layer's cache.
+func (c *Chunk) kvRow() int { return int(C.ggml_row_size(c.kvType, i64(c.hp.nHeadKV*c.hp.headDim))) }
+
+// idxType is the type a session keeps the sparse attention's indexer keys in, the raw and the pooled ones: float16,
+// as llama.cpp keeps them next to a float16 cache (its indexer's cache takes the K cache's type). A key is rounded
+// when it is stored, and pooled and scored as it is stored (sparseMask): a token's pick turns on that rounding once
+// it chooses among many blocks. The keys are float16 next to an 8-bit cache too.
+const idxType = C.GGML_TYPE_F16
+
+// idxRow is the bytes of an indexer key.
+func (c *Chunk) idxRow() int { return int(C.ggml_row_size(idxType, i64(c.hp.idxDim))) }
 
 // bind points the chunk's layers at their tensors.
 func (c *Chunk) bind(tied bool) error {

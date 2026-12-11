@@ -95,11 +95,13 @@ type Registry struct {
 // the stage's place on the path, and Enc how it encodes the hidden states it sends (EncRaw, EncDeflate, EncFP4): what
 // Succ reads, by its Info. The consumer answers with Assigned.
 //
-// Marks are positions at which every stage takes a mark, a host copy of the session's state there: the first stage
-// ends a pass at each, and every stage marks after the pass that ends on one. At > 0 continues a session the stage
-// keeps (Keep): it goes back to its mark at At, or stays where it is when that is At, before it answers. Run counts the
-// session's runs, 0 for its first and one more for each continue: every frame carries it, and a stage drops the frames
-// of another run.
+// Marks are positions at which every stage takes a mark, a copy of the session's state there: a pass holds at most
+// one, and every stage marks at its row. The first stage ends a pass at a mark that is not at the pass's end unless
+// Inner says that every stage of the path marks inside a pass (EncInner), or the stage is the whole path: an older
+// bridge never sets Inner, and the first stage then ends a pass at each mark as before. At > 0 continues a session
+// the stage keeps (Keep): it goes back to its mark at At, or stays where it is when that is At, before it answers.
+// Run counts the session's runs, 0 for its first and one more for each continue: every frame carries it, and a stage
+// drops the frames of another run.
 type Assign struct {
 	Session     uint64 `json:",string"`
 	Home        string // the bridge that runs the session, as the forwarding bridge fills it in
@@ -111,6 +113,7 @@ type Assign struct {
 	Sampling    *Sampling
 	At          int
 	Marks       []int
+	Inner       bool
 	Run         uint16
 }
 

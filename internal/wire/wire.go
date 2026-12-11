@@ -67,10 +67,11 @@ func (r Range) Valid(n int) bool { return 0 <= r.Layer0 && r.Layer0 < r.Layer1 &
 // routed experts of each layer with how many a token runs (0 for a dense model, and from a consumer older than
 // these fields, which says none of the four). Encs is how it reads hidden states besides raw, a bit per encoding
 // (bit EncFP4 for EncFP4): none from a consumer older than the encodings, to which every stage then sends raw. Its
-// bit EncRows says that it reads as many rows as a frame holds in its encoding, not only as many as fit raw. Keep is
-// how many sessions it keeps for a continue after their run (wire.Keep): 0 from one that keeps none, or that is older
-// than kept sessions. A bridge older than them does not know the field either, so it never passes it on to its peers:
-// Keep > 0 also says that every bridge between the consumer and the one that reads it forwards Keep.
+// bit EncRows says that it reads as many rows as a frame holds in its encoding, not only as many as fit raw, and its
+// bit EncInner that it marks its state at a row inside a pass. Keep is how many sessions it keeps for a continue after
+// their run (wire.Keep): 0 from one that keeps none, or that is older than kept sessions. A bridge older than them
+// does not know the field either, so it never passes it on to its peers: Keep > 0 also says that every bridge between
+// the consumer and the one that reads it forwards Keep.
 type Info struct {
 	ID          string `json:"id"`
 	Key         string `json:"key,omitempty"`

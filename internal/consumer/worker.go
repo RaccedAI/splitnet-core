@@ -16,7 +16,8 @@ var errTooLarge = errors.New("session too large for this consumer's memory budge
 
 // pass is one forward a stage asks the worker for: T tokens of a session at pos, as ids on the chunk with the
 // embedding and as T*Hidden floats elsewhere. head asks the chunk with the output layer for the last row's candidates
-// (topK > 0) or logits; pos 0 starts the session afresh. mark takes a mark of the session after the pass.
+// (topK > 0) or logits; pos 0 starts the session afresh. mark is the row after which the pass takes a mark of the
+// session (0: none).
 type pass struct {
 	session  uint64
 	pos, T   int
@@ -25,7 +26,7 @@ type pass struct {
 	head     bool
 	topK     int
 	maxToken int32
-	mark     bool
+	mark     int
 }
 
 // job is one call queued for the worker: a pass, (free) the release of pass.session, or (call) something else to do
@@ -200,6 +201,11 @@ func (w *worker) run(batch []*job) {
 	}
 	if err != nil {
 		w.err = fmt.Errorf("consumer: engine failed: %w", err)
+		for _, r := range reqs {
+			if r.Mark != nil {
+				r.Mark.Release()
+			}
+		}
 		for _, j := range jobs {
 			j.done <- result{err: w.err}
 		}
@@ -207,10 +213,13 @@ func (w *worker) run(batch []*job) {
 	}
 	w.back = w.back[:0]
 	for i, j := range jobs {
-		if e := w.tab.get(j.pass.session); j.pass.mark && reqs[i].Err == nil && e != nil {
-			m := eng.Mark(e.s)
-			e.mark(m)
-			w.c.markOnce.Do(func() { log.Printf("a mark of this chunk's state holds %d bytes", m.Bytes()) })
+		if m := reqs[i].Mark; m != nil {
+			if e := w.tab.get(j.pass.session); e != nil && reqs[i].Err == nil {
+				e.mark(m)
+				w.c.markOnce.Do(func() { log.Printf("a mark of this chunk's state holds %d bytes", m.Bytes()) })
+			} else {
+				m.Release()
+			}
 		}
 		if j.pass.head && j.pass.tokens != nil && reqs[i].Err == nil { // its stage takes ids and samples: it feeds itself the token
 			w.back = append(w.back, j.pass.session)
@@ -266,7 +275,7 @@ func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
 	} else {
 		tab.touch(e)
 	}
-	r := &Request{Session: e.s, Tokens: p.tokens, X: p.x, T: p.T, Head: p.head, MaxToken: p.maxToken}
+	r := &Request{Session: e.s, Tokens: p.tokens, X: p.x, T: p.T, Head: p.head, MaxToken: p.maxToken, MarkAt: p.mark}
 	if p.head {
 		r.TopK = p.topK // candidates only come from the head
 	}

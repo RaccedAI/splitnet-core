@@ -32,4 +32,7 @@ type Options struct {
 	MaxRows         int
 	Routes, PageLog string
 	PassLog         string
+	// KV is the type of a session's key and value caches: "" for float16, llama.cpp's default too. "q8_0", 8 bits a
+	// value, is for measurements: on CUDA only float16 caches get the kernel that reads a token's picked rows alone.
+	KV string
 }

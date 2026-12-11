@@ -81,18 +81,12 @@ type echoMark struct {
 	pos, run int
 }
 
-func (m echoMark) Pos() int     { return m.pos }
-func (m echoMark) Bytes() int64 { return 16 }
-
-func (e *echoEngine) Mark(s cons.Session) cons.Mark {
-	es := s.(*echoSession)
-	es.mu.Lock()
-	defer es.mu.Unlock()
-	return echoMark{es, es.pos, es.run}
-}
+func (m *echoMark) Pos() int     { return m.pos }
+func (m *echoMark) Bytes() int64 { return 16 }
+func (m *echoMark) Release()     {}
 
 func (e *echoEngine) Rewind(s cons.Session, m cons.Mark) error {
-	es, em := s.(*echoSession), m.(echoMark)
+	es, em := s.(*echoSession), m.(*echoMark)
 	es.mu.Lock()
 	defer es.mu.Unlock()
 	if em.s != es || em.pos > es.pos {
@@ -122,11 +116,18 @@ func (e *echoEngine) Forward(batch []*cons.Request) error {
 		}
 		s := r.Session.(*echoSession)
 		s.mu.Lock()
+		start := s.pos
 		s.pos += r.T
+		if r.MarkAt > 0 && !e.memory {
+			r.Mark = &echoMark{s: s, pos: start + r.MarkAt}
+		}
 		if e.memory {
 			folded := make([]float32, r.T)
 			for i := range r.T {
 				s.run = (s.run*7 + int(row(i)) + 1) % 61
+				if i+1 == r.MarkAt {
+					r.Mark = &echoMark{s: s, pos: start + i + 1, run: s.run}
+				}
 				folded[i] = float32(s.run)
 			}
 			row = func(i int) float32 { return folded[i] }
@@ -819,6 +820,19 @@ func TestLongPrompt(t *testing.T) {
 	}
 }
 
+// Marks inside a pass are allowed when every stage of the path says it takes them.
+func TestInnerFor(t *testing.T) {
+	cur, old := &node{info: wire.Info{Encs: wire.Encs}}, &node{info: wire.Info{Encs: wire.Encs &^ (1 << wire.EncInner)}}
+	for _, c := range []struct {
+		path []*node
+		want bool
+	}{{[]*node{cur}, true}, {[]*node{cur, cur, cur}, true}, {[]*node{old}, false}, {[]*node{cur, old, cur}, false}, {[]*node{&node{}, cur}, false}} {
+		if got := innerFor(c.path); got != c.want {
+			t.Errorf("path %v: %v, want %v", c.path, got, c.want)
+		}
+	}
+}
+
 // A pass carries the bridge's setting, or as many rows as fit the frame of every stage that hands hidden states on, in
 // the way that stage sends them: a path of one consumer hands on none. A stage built before the rows of a frame went
 // by its encoding reads FP4, but no more rows of it than fit raw.
@@ -1182,4 +1196,31 @@ func TestKeep(t *testing.T) {
 	}
 	first.stop()
 	await(t, "the session kept by a consumer that left to go", func() bool { return n.b.sessions.get(300) == nil })
+}
+
+// A mark inside a pass: the passes are not cut at it, every stage reports it, and a continue from it gives a fresh run's
+// tokens.
+func TestKeepInnerMark(t *testing.T) {
+	n := newNetwork(t)
+	n.startConsumer("a", 0, 8, keeps(1))
+	n.startConsumer("b", 8, 16, keeps(1))
+	n.startConsumer("c", 16, 24, keeps(1))
+	n.awaitComplete(true)
+	srv := n.server("s")
+	prompt := []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3}
+	s := runOut(t, srv, 100, 0, prompt, []int{5}, 3)
+	if hops := s.got[0].Hops; len(hops) != 15 || hops[6].Pos != 4 || hops[6].T != 2 {
+		t.Errorf("the prompt ran %d hops, want five passes of 2 through three stages", len(hops))
+	}
+	if rep, err := s.keep(); err != nil || rep.End != 12 || !slices.Equal(rep.Marks, []int{5}) {
+		t.Fatalf("kept: %+v, %v", rep, err)
+	}
+	other := []int32{8, 8, 8}
+	cont := runOut(t, srv, 100, 5, other, nil, 3)
+	fresh := runOut(t, srv, 101, 0, append(slices.Clone(prompt[:5]), other...), nil, 3)
+	if !slices.Equal(cont.ids(), fresh.ids()) {
+		t.Errorf("continued from the mark: %v, a fresh session: %v", cont.ids(), fresh.ids())
+	}
+	cont.free()
+	fresh.free()
 }

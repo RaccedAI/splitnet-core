@@ -310,7 +310,14 @@ func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
 	for _, ln := range b.lanes {
 		Tl, hs := i64(ln.T), ln.S.pleConv
 		padded := C.ggml_concat(ctx, C.ggml_reshape_3d(ctx, hs, hist, hcd, 1), C.ggml_transpose(ctx, C.ggml_reshape_3d(ctx, b.cols(normalized, ln, 1), hcd, Tl, 1)), 0)
-		b.expand(C.ggml_cpy(ctx, C.ggml_view_3d(ctx, padded, hist, hcd, 1, padded.nb[1], padded.nb[2], C.ggml_row_size(padded._type, Tl)), hs))
+		// past is the conv's history once it has taken rows of the lane's
+		past := func(rows int) tensor {
+			return C.ggml_view_3d(ctx, padded, hist, hcd, 1, padded.nb[1], padded.nb[2], C.ggml_row_size(padded._type, i64(rows)))
+		}
+		b.expand(C.ggml_cpy(ctx, past(ln.T), hs))
+		if ln.mk != nil { // a mark inside the pass: what a pass that ended there would leave the session
+			b.expand(C.ggml_cpy(ctx, past(ln.MarkAt), ln.mk.pleConv))
+		}
 		var conv tensor
 		for k, wk := range taps { // tap k reads (kern-1-k)*dil positions back
 			start := hist - i64((kern-1-k)*dil)
@@ -357,6 +364,13 @@ func (c *Chunk) sparse(n int) bool { return c.nQSA > 0 && n >= c.sparseFrom() }
 // A cache of n positions holds as many rows of pooled keys, so that a pass reads them where they are.
 func (c *Chunk) poolRows(n int) int { return max(64, (n/c.hp.kpool+64)/64*64) }
 
+// selRows bounds the cache rows a token of a pass that ends at n positions attends to in a sparse layer: the cells of
+// the blocks it picks and the rest of its own block, as llama.cpp's n_sel. The causal mask of a session that is dense
+// still keeps fewer: it holds less than sparseFrom positions, and less than the padded blocks would.
+func (c *Chunk) selRows(n int) int {
+	return c.hp.kpool*min(c.poolRows(n), c.hp.idxTop) + c.hp.kpool - 1
+}
+
 // idxRows is how many raw keys a cache of n positions holds: those of the positions a session passes while dense.
 func (c *Chunk) idxRows(n int) int { return min(n, c.sparseFrom()) }
 
@@ -380,6 +394,23 @@ func (c *Chunk) qsaPlan(pos, T int) (p keyPlan) {
 	return p
 }
 
+// markKeys says what the pass of T tokens of a session at pos does about its indexer keys for a mark after r of them
+// (0 < r < T), so that a rewind to it finds what a pass that ended there would have left. A lane that attends densely
+// stores each position's raw key anyway: nothing. A lane that turns sparse past the mark does not store them, so the
+// first raw of its keys go to their positions' rows. And where the session is sparse at the mark, the n keys its open
+// block holds there go to the mark's: they start at column col of the keys the pass pools from (sparseMask's in: those
+// the session held, then the pass's own).
+func (c *Chunk) markKeys(pos, T, r int) (raw, col, n int) {
+	p, m, kp := c.qsaPlan(pos, T), pos+r, c.hp.kpool
+	switch {
+	case p.n == 0:
+		return 0, 0, 0
+	case !c.sparse(m):
+		return r, 0, 0
+	}
+	return 0, (m/kp - p.first) * kp, m % kp
+}
+
 // qsaInputs are a sparse pass's inputs, shared by its sparse attention layers (llama.cpp's llm_graph_input_kpool for one
 // sequence whose cells are its positions).
 type qsaInputs struct {
@@ -388,6 +419,7 @@ type qsaInputs struct {
 	blockRows tensor // i64: the rows of the pooled keys the pass's blocks go to
 	slotRow   tensor // i64 [1], ring: the row of the open block the token's key goes to
 	poolMask  tensor // f16 [n, T]: 0 where a token sees a block, -inf elsewhere and on the padding
+	keep      tensor // f16 [kvLen]: zeros, the mask value of every cell a token keeps
 	cells     tensor // [kpool, n]: each block's positions, past the last cell for the padding
 	tail      tensor // [kpool-1, T]: each token's positions in its incomplete block, padded with one past the last
 	weights   tensor // the indexer heads' weights, all 1/sqrt(idxDim)
@@ -409,6 +441,7 @@ func (b *builder) newQSAInputs(ln *lane) *qsaInputs {
 	// the reference sums the heads' rectified scores scaled by 1/sqrt(idxDim), which is the lightning indexer with that
 	// weight on every head
 	q.weights = C.ggml_fill(ctx, C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(hp.idxHeads), T), C.float(1/math.Sqrt(float64(hp.idxDim))))
+	q.keep = C.ggml_fill(ctx, C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_F16, i64(ln.n)), 0)
 	return q
 }
 
@@ -467,10 +500,11 @@ func (b *builder) indexer(L *layer, cur tensor) (keys, queries tensor) {
 	return keys, queries
 }
 
-// pooledKeys is build_qsa_sel's pooling: of each block of rows ([idxDim, kpool, n], a block's raw keys side by side)
-// the mean, normed and rotated to the block's first position (pos).
+// pooledKeys is build_qsa_sel's pooling: of each block of rows (idxType [idxDim, kpool, n], a block's raw keys side by
+// side, as they are stored) the mean, normed and rotated to the block's first position (pos).
 func (b *builder) pooledKeys(L *layer, rows, pos tensor) tensor {
 	ctx, hp := b.ctx, &b.c.hp
+	rows = C.ggml_cast(ctx, rows, C.GGML_TYPE_F32)
 	d, n := rows.ne[0], rows.ne[2]
 	p := C.ggml_cont(ctx, C.ggml_view_2d(ctx, rows, d, n, rows.nb[2], 0))
 	for k := 1; k < hp.kpool; k++ {
@@ -484,7 +518,9 @@ func (b *builder) pooledKeys(L *layer, rows, pos tensor) tensor {
 // of it sees more than idxTop blocks, so it would keep them all, which is the causal mask. A sparse lane pools the
 // blocks its pass completes (pooledKeys), from the raw keys the session holds that are in no block yet and the pass's
 // own, and stores them with the pooled keys of the blocks before; then it scores the blocks each token sees with the
-// lightning indexer and keeps the cells of the idxTop best blocks plus the token's tail.
+// lightning indexer and keeps the cells of the idxTop best blocks plus the token's tail: all of them cells the token
+// sees (the pool mask hides the blocks that end past it), so the mask is made of them alone, as llama.cpp makes it,
+// and a sparse lane needs no causal mask, whose rows times cache rows the host would fill for every pass.
 //
 // A pass of one token (ring) does the same in a graph that the next token reruns: the key goes to its place in the
 // open block, and the open block as it then is, pooled, to the row of its own block. That is the block's key when the
@@ -506,13 +542,13 @@ func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) te
 		b.setRows(open, kl, q.slotRow)
 		blocks = C.ggml_view_3d(ctx, open, d, kp, 1, open.nb[1], C.size_t(kp)*open.nb[1], 0)
 	} else {
-		in := kl
+		in := C.ggml_cast(ctx, kl, idxType) // rounded as stored keys are: llama.cpp pools a pass's own keys from its cache too
 		if q.held > 0 {
 			from := open
 			if q.dense {
 				from = s.idx[i]
 			}
-			in = C.ggml_concat(ctx, C.ggml_view_2d(ctx, from, d, i64(q.held), from.nb[1], 0), kl, 1)
+			in = C.ggml_concat(ctx, C.ggml_view_2d(ctx, from, d, i64(q.held), from.nb[1], 0), in, 1)
 		}
 		if q.blocks > 0 {
 			blocks = C.ggml_view_3d(ctx, in, d, kp, i64(q.blocks), in.nb[1], C.size_t(kp)*in.nb[1], 0)
@@ -521,12 +557,21 @@ func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) te
 			rest := C.ggml_view_2d(ctx, in, d, i64(q.left), in.nb[1], C.size_t(q.blocks*hp.kpool)*in.nb[1])
 			b.expand(C.ggml_cpy(ctx, rest, C.ggml_view_2d(ctx, open, d, i64(q.left), open.nb[1], 0)))
 		}
+		if m := ln.mk; m != nil { // a mark inside the pass (markKeys)
+			switch raw, col, n := b.c.markKeys(ln.pos, ln.T, ln.MarkAt); {
+			case raw > 0:
+				b.setRows(s.idx[i], C.ggml_view_2d(ctx, kl, d, i64(raw), kl.nb[1], 0), C.ggml_view_1d(ctx, ln.rows, i64(raw), 0))
+			case n > 0:
+				at := C.ggml_view_2d(ctx, in, d, i64(n), in.nb[1], C.size_t(col)*in.nb[1])
+				b.expand(C.ggml_cpy(ctx, at, C.ggml_view_2d(ctx, m.open[i], d, i64(n), m.open[i].nb[1], 0)))
+			}
+		}
 	}
 	if blocks != nil {
 		b.setRows(pooled, b.pooledKeys(L, blocks, q.blockPos), q.blockRows)
 	}
-	k := C.ggml_view_3d(ctx, pooled, d, 1, i64(q.n), pooled.nb[1], pooled.nb[1], 0)
+	k := C.ggml_cast(ctx, C.ggml_view_3d(ctx, pooled, d, 1, i64(q.n), pooled.nb[1], pooled.nb[1], 0), C.GGML_TYPE_F32)
 	score := C.ggml_lightning_indexer(ctx, b.cols(queries, ln, 2), k, q.weights, q.poolMask) // [n, T]
 	top := C.ggml_top_k(ctx, score, C.int(min(q.n, hp.idxTop)))
-	return C.ggml_top_k_mask(ctx, ln.mask, top, score, q.cells, q.tail)
+	return C.ggml_top_k_mask(ctx, q.keep, top, score, q.cells, q.tail)
 }

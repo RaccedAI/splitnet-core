@@ -56,6 +56,9 @@ func (t *table) touch(e *entry) {
 func (t *table) drop(id uint64) {
 	if e := t.m[id]; e != nil {
 		delete(t.m, id)
+		for _, m := range e.marks {
+			m.Release()
+		}
 		e.s.Release()
 	}
 }
@@ -187,7 +190,7 @@ func (t *table) resume(id uint64, at int, eng Engine) error {
 			return err
 		}
 	}
-	e.marks = slices.DeleteFunc(e.marks, func(m Mark) bool { return m.Pos() > at })
+	e.dropMarks(func(m Mark) bool { return m.Pos() > at })
 	e.kept = false
 	t.touch(e)
 	return nil
@@ -196,9 +199,23 @@ func (t *table) resume(id uint64, at int, eng Engine) error {
 // mark adds a mark taken at the session's position: it replaces those at or past it, and the oldest goes beyond
 // wire.MaxMarks.
 func (e *entry) mark(m Mark) {
-	e.marks = slices.DeleteFunc(e.marks, func(x Mark) bool { return x.Pos() >= m.Pos() })
+	e.dropMarks(func(x Mark) bool { return x.Pos() >= m.Pos() })
 	e.marks = append(e.marks, m)
 	if n := len(e.marks); n > wire.MaxMarks {
+		for _, x := range e.marks[:n-wire.MaxMarks] {
+			x.Release()
+		}
 		e.marks = slices.Delete(e.marks, 0, n-wire.MaxMarks)
 	}
+}
+
+// dropMarks releases and forgets the marks for which del says so.
+func (e *entry) dropMarks(del func(Mark) bool) {
+	e.marks = slices.DeleteFunc(e.marks, func(m Mark) bool {
+		if del(m) {
+			m.Release()
+			return true
+		}
+		return false
+	})
 }

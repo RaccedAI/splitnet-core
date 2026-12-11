@@ -4,7 +4,6 @@ package ggml
 
 import (
 	"fmt"
-	"math"
 	"testing"
 
 	"splitmeshai/internal/gguf"
@@ -40,17 +39,6 @@ func TestEncodings(t *testing.T) {
 				cases = append(cases, refCase{Name: fmt.Sprintf("long[:%d]", k), Tokens: rc.Tokens[:k], Pass: rc.Pass})
 			}
 		}
-		logp := func(logits []float32) []float64 { // the log of each token's probability
-			top, sum := float64(logits[argmax(logits)]), 0.0
-			for _, v := range logits {
-				sum += math.Exp(float64(v) - top)
-			}
-			p := make([]float64, len(logits))
-			for i, v := range logits {
-				p[i] = float64(v) - top - math.Log(sum)
-			}
-			return p
-		}
 		want := make([][]float32, len(cases))
 		for i, c := range cases {
 			want[i] = run(t, parts, c.Tokens, c.Pass)
@@ -71,11 +59,8 @@ func TestEncodings(t *testing.T) {
 			same := 0
 			for i, c := range cases {
 				got := run(t, parts, c.Tokens, c.Pass)
-				p, q, d := logp(want[i]), logp(got), 0.0
-				for j := range p {
-					d += math.Exp(p[j]) * (p[j] - q[j])
-					worst = max(worst, math.Abs(float64(got[j]-want[i][j])))
-				}
+				d := moved(want[i], got)
+				worst = max(worst, maxDiff(got, want[i]))
 				if kl, klMax = kl+d/float64(len(cases)), max(klMax, d); argmax(got) == argmax(want[i]) {
 					same++
 				}

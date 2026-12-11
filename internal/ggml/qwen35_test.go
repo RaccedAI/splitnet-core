@@ -20,21 +20,30 @@ import (
 	"splitmeshai/internal/tok"
 )
 
-// Each model's testdata file holds llama.cpp's 32 largest last-position logits for three prompts, saved by
-// GGML_METAL_FUSION_DISABLE=1 llama-debug -m <model> -f <prompt> --save-logits -fa off -ctk f32 -ctv f32 -ngl 99 -b 512
-// -ub <pass> (Homebrew llama.cpp 0.9.0): 12 tokens in one pass (short), 19 one at a time (decode), 279 in passes of 128
-// (long). Each case runs here in passes of the same size: ggml-metal's batched matmuls round the weights to half and
-// its single-token ones do not, so logits depend on the pass size by up to 0.2.
+// Each model's testdata file holds llama.cpp's 32 largest last-position logits for three prompts, as testdata/refs.py
+// saves them: GGML_METAL_FUSION_DISABLE=1 llama-debug -m <model> -f <prompt> --no-escape --save-logits -fa on -ctk f16
+// -ctv f16 -ngl 99 -b 512 -ub <pass> (Homebrew llama.cpp 0.9.0), which is flash attention on a float16 cache, as the
+// engine attends: 12 tokens in one pass (short), 19 one at a time (decode), 279 in passes of 128 (long). Each case runs
+// here in passes of the same size: ggml-metal's batched matmuls round the weights to half and its single-token ones do
+// not, so logits depend on the pass size by up to 0.2. The references before these were llama.cpp's with -fa off -ctk
+// f32 -ctv f32 (refs.py --old), for the attention the engine had then, separate matmuls on a float32 cache: the next
+// token is the same in all twelve cases, and the logits moved by up to 0.003 on the 0.8B, 0.013 on the tiny models
+// and 0.17 on the 35B-A3B (its long prompt, where a routing choice is a near-tie). With a float16 cache llama.cpp
+// keeps the sparse attention's indexer keys in float16 too, as the engine does: no case here has a pick that turns on
+// it, TestIndexerKeys's cases do.
 //
 // The tests run, and the references were made, with Metal's op fusion off (TestMain): which ops ggml-metal fuses
 // depends on the graph's shape, which differs between llama.cpp's graph and this one, and between a whole model and
 // its chunks. That moves logits by up to 0.007 on the 0.8B, and on the 35B-A3B it flips a routing choice in the long
 // prompt, moving them by 0.16. Without fusion the chunks equal the whole model bit for bit, and llama.cpp matches to
-// 1e-5. On CUDA, the files ending in -cuda.json hold the same cases made on a Tesla V100 (sm_70, CUDA 12.4, ggml v0.29.0
-// and llama.cpp v0.9.0 built on it): CUDA's matmuls quantize the activations to 8 bits and its lightning indexer rounds
-// the keys to half, which moves logits by up to 0.34 from Metal's and changes the sparse-attention picks of the tiny
-// model's long prompt, while llama.cpp on the same GPU matches as closely as on Metal. Other GPUs, with other kernels,
-// may need references of their own; on a backend without its own, TestLlamaCpp only bounds the drift (0.2).
+// 1e-5. On CUDA, a file ending in -cuda.json holds the same cases made on that kind of GPU, with ggml v0.29.0 and
+// llama.cpp v0.9.0 built on it (refs.py --cuda), also with the fusion of ops off (GGML_CUDA_DISABLE_FUSION): CUDA's
+// matmuls quantize the activations to 8 bits and its lightning indexer rounds the keys to half, which moves logits
+// from Metal's by up to 0.15 on the 0.8B, 0.19 on the tiny models (their long prompt gets another next token) and
+// 0.57 on the 35B-A3B, while llama.cpp on the same GPU matches as closely as on Metal. The files here are an RTX PRO
+// 6000 Blackwell's. With the fusion on, the engine and llama.cpp part there in one case of twelve, the merged tiny
+// model's long prompt, by 0.21 and to another next token. Other GPUs, with other kernels, need references of their
+// own; on a backend without its own, TestLlamaCpp only bounds the drift (0.2).
 //
 // The files are bartowski's Qwen_Qwen3.5-0.8B-GGUF (Q4_K_M) and Qwen_Qwen3.5-35B-A3B-GGUF (Q2_K, small enough to run
 // next to llama.cpp on a 32 GB Mac), and the random tiny qwen4exp that testdata/tiny_qwen4exp.py writes (Qwen3.8-Flash-
@@ -51,11 +60,13 @@ var models = []struct{ name, path, refs, env string }{
 	{"tiny-qwen4exp-merged", "../../models/tiny-qwen4exp-merged/tiny-qwen4exp-merged.gguf", "testdata/llamacpp-tiny-qwen4exp-merged.json", ""},
 }
 
-// The references were made without ggml-metal's fusion of ops, so the tests turn it off; SPLITMESH_TEST_FUSION leaves
-// it on, for timing what a consumer runs.
+// The references were made without ggml-metal's and ggml-cuda's fusion of ops, so the tests turn it off;
+// SPLITMESH_TEST_FUSION leaves it on, for timing what a consumer runs.
 func TestMain(m *testing.M) {
-	if os.Getenv("GGML_METAL_FUSION_DISABLE") == "" && os.Getenv("SPLITMESH_TEST_FUSION") == "" {
-		os.Setenv("GGML_METAL_FUSION_DISABLE", "1") // read when the backend starts, in the first Load
+	for _, k := range []string{"GGML_METAL_FUSION_DISABLE", "GGML_CUDA_DISABLE_FUSION"} {
+		if os.Getenv(k) == "" && os.Getenv("SPLITMESH_TEST_FUSION") == "" {
+			os.Setenv(k, "1") // read when the backend starts, in the first Load
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -154,6 +165,25 @@ func run(t *testing.T, chunks []*Chunk, tokens []int32, pass int) []float32 {
 	return out
 }
 
+// session is a new session of c, released when the test ends.
+func session(t *testing.T, c *Chunk) *Session {
+	s, err := c.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Release)
+	return s
+}
+
+// mark takes a mark of s at its position.
+func mark(t *testing.T, s *Session) *Mark {
+	m, err := s.Mark()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
 func argmax(v []float32) int {
 	best := 0
 	for i, x := range v {
@@ -167,19 +197,53 @@ func argmax(v []float32) int {
 // TestLlamaCpp checks the whole model in one chunk against llama.cpp's logits for the same file.
 func TestLlamaCpp(t *testing.T) {
 	forModels(t, func(t *testing.T, path string, refs []refCase, tol float64) {
-		c := load(t, path, -1, -1)
-		for _, rc := range refs {
-			logits := run(t, []*Chunk{c}, rc.Tokens, rc.Pass)
-			worst := 0.0
-			for _, p := range rc.Top {
-				worst = max(worst, math.Abs(float64(logits[int(p[0])])-p[1]))
-			}
-			t.Logf("%s: %d tokens, argmax %d (llama.cpp %d), largest logit difference over its top 32: %.2g", rc.Name, len(rc.Tokens), argmax(logits), int(rc.Top[0][0]), worst)
-			if argmax(logits) != int(rc.Top[0][0]) || worst > tol {
-				t.Errorf("%s: argmax %d, want %d; logit difference %.3g, want <= %g on %s", rc.Name, argmax(logits), int(rc.Top[0][0]), worst, tol, Device())
-			}
-		}
+		against(t, load(t, path, -1, -1), refs, tol)
 	})
+}
+
+// against runs llama.cpp's cases through c, a whole model, and holds the logits to its.
+func against(t *testing.T, c *Chunk, refs []refCase, tol float64) {
+	for _, rc := range refs {
+		logits := run(t, []*Chunk{c}, rc.Tokens, rc.Pass)
+		worst := 0.0
+		for _, p := range rc.Top {
+			worst = max(worst, math.Abs(float64(logits[int(p[0])])-p[1]))
+		}
+		t.Logf("%s: %d tokens, argmax %d (llama.cpp %d), largest logit difference over its top 32: %.2g", rc.Name, len(rc.Tokens), argmax(logits), int(rc.Top[0][0]), worst)
+		if argmax(logits) != int(rc.Top[0][0]) || worst > tol {
+			t.Errorf("%s: argmax %d, want %d; logit difference %.3g, want <= %g on %s", rc.Name, argmax(logits), int(rc.Top[0][0]), worst, tol, Device())
+		}
+	}
+}
+
+// TestIndexerKeys checks the sparse attention where a token's pick turns on how the indexer's keys are stored, which
+// it does in none of TestLlamaCpp's cases: the tiny model with a budget of 256 positions instead of 8 (refs.py loads
+// it so in llama.cpp, with --override-kv), so that a token picks 64 blocks of up to 1000, many of them with close
+// scores, as Qwen3.8-Flash-Next's tokens pick 512. llama.cpp's float16 cache rounds every raw and every pooled key as it
+// stores it, and so does the engine (idxType): 4000 tokens in passes of 250 and 1500 one at a time match llama.cpp to
+// 1e-5, where keys kept in float32 gave logits 0.010 and 0.035 from its. It runs where the references are of the
+// backend's own kind.
+func TestIndexerKeys(t *testing.T) {
+	if err := initBackend(); err != nil {
+		t.Fatal(err)
+	}
+	path, refs := "../../models/tiny-qwen4exp/tiny-qwen4exp.gguf", "testdata/llamacpp-tiny-qwen4exp-wide.json"
+	if strings.HasPrefix(Device(), "CUDA") {
+		refs = strings.TrimSuffix(refs, ".json") + "-cuda.json"
+	} else if !strings.HasPrefix(Device(), "MTL") {
+		t.Skip("no llama.cpp references made on " + Device())
+	}
+	b, err := os.ReadFile(refs)
+	if _, e := os.Stat(path); e != nil || err != nil {
+		t.Skipf("needs %s and %s", path, refs)
+	}
+	var rcs []refCase
+	if err := json.Unmarshal(b, &rcs); err != nil {
+		t.Fatal(err)
+	}
+	c := load(t, path, -1, -1)
+	c.hp.idxTop = 256 / c.hp.kpool // before its first session: nothing of the chunk depends on the budget until then
+	against(t, c, rcs, 1e-3)
 }
 
 // TestSplit checks that three chunks give the logits of the whole model, bit for bit (with fusion off: see above), when
@@ -648,7 +712,7 @@ func TestMarkRewind(t *testing.T) {
 		}
 		s := session()
 		feed(s, toks[:m])
-		mk := s.Mark()
+		mk := mark(t, s)
 		if (c.nAttn < len(c.layers)) != (mk.Bytes() > 0) {
 			t.Fatalf("a mark of %d bytes, with %d of %d layers attention", mk.Bytes(), c.nAttn, len(c.layers))
 		}
@@ -665,7 +729,7 @@ func TestMarkRewind(t *testing.T) {
 		if want := feed(fresh, other); !slices.Equal(got, want) {
 			t.Error("other tokens after a rewind gave other logits than a fresh session")
 		}
-		later := s.Mark()
+		later := mark(t, s)
 		rewind(s, mk)
 		if s.Rewind(later) == nil {
 			t.Error("a rewind to a mark past the session's position was taken")
@@ -674,13 +738,21 @@ func TestMarkRewind(t *testing.T) {
 			t.Error("a rewind to another session's mark was taken")
 		}
 		t.Logf("a mark holds %d bytes", mk.Bytes())
+		// a mark is device memory of its session's until it is released
+		held, with := mk.Bytes(), s.Bytes()
+		mk.Release()
+		mk.Release()
+		if s.Bytes() != with-held || mk.Bytes() != 0 || s.Rewind(mk) == nil {
+			t.Errorf("a released mark of %d bytes: its session holds %d, held %d with it; or a rewind to it was taken", held, s.Bytes(), with)
+		}
 	})
 }
 
 // TestKeyPlan follows a session's indexer keys through passes of any length, marks and rewinds, moved as sparseMask
-// moves them by qsaPlan, each key a number of its own. Whenever the session is sparse, every complete block's pooled
-// key must be of that block's positions as they were last run, in order, and the open block must hold the keys of the
-// positions after them; while it is dense, its positions' rows must hold theirs. It needs no model.
+// moves them by qsaPlan, each key a number of its own, with marks after a pass and inside one, taken as markKeys says.
+// Whenever the session is sparse, every complete block's pooled key must be of that block's positions as they were
+// last run, in order, and the open block must hold the keys of the positions after them; while it is dense, its
+// positions' rows must hold theirs. It needs no model.
 func TestKeyPlan(t *testing.T) {
 	const kp, limit = 4, 300
 	c := &Chunk{nQSA: 1}
@@ -698,7 +770,7 @@ func TestKeyPlan(t *testing.T) {
 		keys   int
 	)
 	r := rand.New(rand.NewSource(1))
-	for step, sparse, rewinds := 0, 0, 0; step < 50000; step++ {
+	for step, sparse, rewinds, inner := 0, 0, 0, 0; step < 50000; step++ {
 		switch r.Intn(8) {
 		case 0:
 			marks = append(marks, s)
@@ -717,11 +789,12 @@ func TestKeyPlan(t *testing.T) {
 			s, marks = state{}, nil
 		}
 		p := c.qsaPlan(s.pos, T)
-		in := make([]int, T)
-		for i := range in {
+		own := make([]int, T)
+		for i := range own {
 			keys++
-			in[i], key[s.pos+i] = keys, keys
+			own[i], key[s.pos+i] = keys, keys
 		}
+		in := own
 		switch {
 		case p.n == 0:
 			copy(idx[s.pos:], in)
@@ -739,6 +812,16 @@ func TestKeyPlan(t *testing.T) {
 				pooled[p.first+j] = [kp]int(in[j*kp:])
 			}
 			copy(s.open[:p.left], in[p.blocks*kp:])
+		}
+		if T > 1 && r.Intn(3) == 0 { // a mark inside the pass
+			at := 1 + r.Intn(T-1)
+			mk := state{pos: s.pos + at}
+			if raw, col, n := c.markKeys(s.pos, T, at); raw > 0 {
+				copy(idx[s.pos:], own[:raw])
+			} else {
+				copy(mk.open[:n], in[col:col+n])
+			}
+			marks, inner = append(marks, mk), inner+1
 		}
 		s.pos += T
 		if !c.sparse(s.pos) {
@@ -759,8 +842,8 @@ func TestKeyPlan(t *testing.T) {
 				t.Fatalf("step %d: at %d after a pass of %d (%+v), block %d holds key %d for position %d, not %d", step, s.pos, T, p, q/kp, got, q, key[q])
 			}
 		}
-		if step == 49999 && (sparse < 10000 || rewinds < 1000) {
-			t.Errorf("%d sparse passes and %d rewinds: the walk checked little", sparse, rewinds)
+		if step == 49999 && (sparse < 10000 || rewinds < 1000 || inner < 1000) {
+			t.Errorf("%d sparse passes, %d rewinds and %d marks inside a pass: the walk checked little", sparse, rewinds, inner)
 		}
 	}
 }
@@ -851,16 +934,6 @@ func TestRewindInBlock(t *testing.T) {
 			t.Cleanup(s.Release)
 			return s
 		}
-		keys := func(s *Session) (out []float32) { // of every sparse layer, as far as the session's positions fill them
-			for i, L := range c.layers {
-				if L.qsa {
-					d, kp := c.hp.idxDim, c.hp.kpool
-					out = append(out, getOutput[float32](s.pooled[i])[:d*(s.pos/kp)]...)
-					out = append(out, getOutput[float32](s.open[i])[:d*(s.pos%kp)]...)
-				}
-			}
-			return out
-		}
 		for _, pass := range []int{7, 1} {
 			feed := func(s *Session, tb []int32) (out []float32) {
 				for i := 0; i < len(tb); i += pass {
@@ -876,17 +949,319 @@ func TestRewindInBlock(t *testing.T) {
 			for m := 101; m <= 103; m++ {
 				s, fresh, other := session(), session(), toks[200:230]
 				feed(s, toks[:m])
-				mk := s.Mark()
+				mk := mark(t, s)
 				feed(s, toks[m:m+30])
 				if err := s.Rewind(mk); err != nil {
 					t.Fatal(err)
 				}
 				got := feed(s, other)
 				feed(fresh, toks[:m])
-				if want := feed(fresh, other); !slices.Equal(got, want) || !slices.Equal(keys(s), keys(fresh)) {
+				if want := feed(fresh, other); !slices.Equal(got, want) || !slices.Equal(indexerKeys(c, s), indexerKeys(c, fresh)) {
 					t.Errorf("passes of %d, a rewind to %d: other logits or indexer keys than a fresh session's", pass, m)
 				}
 			}
+		}
+	})
+}
+
+// maxDiff is the largest difference between two results of one length.
+func maxDiff(a, b []float32) float64 {
+	worst := 0.0
+	for i := range a {
+		worst = max(worst, math.Abs(float64(a[i]-b[i])))
+	}
+	return worst
+}
+
+// drift is how far, in nats, the next token's distribution may move between two ways of running the same tokens on a
+// device that takes other kernels for them: other pass sizes, a delta rule in two parts, a quantized cache. A logit
+// is no measure there: on an RTX PRO 6000 Blackwell one moves by up to 2 between a pass of 3000 rows and passes of
+// 500, on tokens without a probability to speak of, while the distribution moves by 0.0001 nats (35B-A3B) to 0.035
+// (a random tiny model, whose next token is a near-tie and changes). TestEncodings holds FP4 to the same measure.
+const drift = 0.1
+
+// moved is how far the next token's distribution of got is from want's: their KL divergence, in nats.
+func moved(want, got []float32) float64 {
+	logp := func(logits []float32) []float64 { // the log of each token's probability
+		top, sum := float64(logits[argmax(logits)]), 0.0
+		for _, v := range logits {
+			sum += math.Exp(float64(v) - top)
+		}
+		p := make([]float64, len(logits))
+		for i, v := range logits {
+			p[i] = float64(v) - top - math.Log(sum)
+		}
+		return p
+	}
+	p, q, d := logp(want), logp(got), 0.0
+	for j := range p {
+		d += math.Exp(p[j]) * (p[j] - q[j])
+	}
+	return d
+}
+
+// indexerKeys are a session's indexer keys in every sparse layer, as far as its positions fill them: the pooled ones
+// of the complete blocks and the raw ones of the open block.
+func indexerKeys(c *Chunk, s *Session) (out []float32) {
+	for i, L := range c.layers {
+		if L.qsa {
+			d, kp := c.hp.idxDim, c.hp.kpool
+			out = append(out, halves(s.pooled[i])[:d*(s.pos/kp)]...)
+			out = append(out, halves(s.open[i])[:d*(s.pos%kp)]...)
+		}
+	}
+	return out
+}
+
+// halves are the values of a tensor of indexer keys, which are float16 (idxType).
+func halves(t tensor) []float32 {
+	h := getOutput[uint16](t)
+	out := make([]float32, len(h))
+	for i, x := range h {
+		e, m := int(x>>10&31), float64(x&1023)
+		if e > 0 {
+			m += 1024
+		} else {
+			e = 1 // zero and the subnormals
+		}
+		out[i] = float32(math.Ldexp(m, e-25))
+		if x>>15 != 0 {
+			out[i] = -out[i]
+		}
+	}
+	return out
+}
+
+// TestInnerMark takes a mark inside a pass (Step.MarkAt): while the session attends densely, where the pass turns it
+// sparse past the mark and before it, with keys held from the pass before and without, inside a block and at a block's
+// end. The pass gives the logits of the same pass without a mark, and the mark is the state of a session whose pass
+// ended there: the same tensors and n-gram tokens, and after a rewind the same logits and indexer keys for the tokens
+// that follow, all bit for bit.
+//
+// That holds where a pass of the rows up to the mark computes them as the longer pass does, which the test checks by
+// the rows' hidden states: ggml-metal does for these sizes, not for every one (five rows of nine differ in the fifth
+// digit, by the kernels that so many rows take), and on another device a size that does not is only logged. With
+// ggml-metal's fusion of ops on, and on another device, a graph that writes a mark may also round otherwise than one
+// that does not: other ops fuse, and the delta rule runs in two parts, for which ggml-cuda has two kernels (from 64
+// rows on, one that multiplies in BF16 with a correction term). The logits are then held to drift and a state to a
+// hundredth. On an RTX PRO 6000 Blackwell everything is still the same bit for bit but the logits of the two passes of
+// 150 rows, whose last 7 rows take the other kernel: they move by up to 0.016 nats (35B-A3B).
+func TestInnerMark(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		c := load(t, path, -1, -1)
+		toks, h := refs[len(refs)-1].Tokens, c.Hidden()
+		metal, bound := strings.HasPrefix(Device(), "MTL") && os.Getenv("SPLITMESH_TEST_FUSION") == "", 0.01
+		if metal {
+			bound = 0
+		}
+		same := func(got, want []float32) bool { // bit for bit on Metal, within drift elsewhere
+			if metal {
+				return maxDiff(got, want) == 0
+			}
+			return moved(want, got) <= drift
+		}
+		// start returns a session that has run the first tokens, in one pass
+		start := func(first int) *Session {
+			s, err := c.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.Release)
+			if first > 0 {
+				if _, err := c.Forward([]Step{{S: s, Tokens: toks[:first], T: first}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return s
+		}
+		pass := func(s *Session, tb []int32, head bool, markAt int) Result {
+			res, err := c.Forward([]Step{{S: s, Tokens: tb, T: len(tb), Head: head, MarkAt: markAt}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res[0]
+		}
+		other, exact := toks[200:230], 0
+		cases := []struct{ first, T, at int }{ // the tiny models attend sparsely from 12 positions, in blocks of 4
+			{0, 11, 10},   // dense throughout
+			{1, 10, 9},    // and after a pass before
+			{0, 16, 9},    // the pass turns the session sparse, past the mark
+			{4, 16, 9},    // and before the mark, with keys held from while it was dense
+			{0, 150, 143}, // as a prompt with its generation prompt, the mark inside a block
+			{1, 150, 143}, // the mark at a block's end
+			{18, 40, 39},  // sparse already, with the keys of an open block held
+			{16, 40, 36},  // and with none, the mark at a block's end
+			{100, 50, 43}, // as a later turn
+		}
+		for _, tc := range cases {
+			span, m := toks[tc.first:tc.first+tc.T], tc.first+tc.at
+			s := start(tc.first)
+			res := pass(s, span, true, tc.at)
+			mk := res.Mark
+			if mk == nil || mk.Pos() != m || s.Pos() != tc.first+tc.T {
+				t.Fatalf("%+v: a mark %v, the session at %d", tc, mk, s.Pos())
+			}
+			want := pass(start(tc.first), span, true, 0).Logits
+			if !same(res.Logits, want) {
+				t.Errorf("%+v: the pass with the mark and without differ by %.3g, %.3g nats (argmax %d and %d)", tc, maxDiff(res.Logits, want),
+					moved(want, res.Logits), argmax(res.Logits), argmax(want))
+			}
+			// the rows up to the mark, as the pass computed them and as a pass that ends at the mark does
+			rows := maxDiff(pass(start(tc.first), span, false, 0).Hidden[:tc.at*h], pass(start(tc.first), span[:tc.at], false, 0).Hidden)
+			if rows != 0 {
+				t.Logf("%+v: a pass of %d rows computes them otherwise than one of %d, by %.3g: nothing to hold the mark against", tc, tc.at, tc.T, rows)
+				continue
+			}
+			exact++
+			fresh := start(tc.first)
+			pass(fresh, span[:tc.at], true, 0)
+			// what a rewind would bring back: the state's tensors, of an open block the keys it holds at the mark, and
+			// while the session is dense there the raw keys of its positions, which are the session's to keep
+			state := func(st *state, s *Session) (out []float32) {
+				for i := range st.conv {
+					if st.conv[i] != nil {
+						out = append(append(out, getOutput[float32](st.conv[i])...), getOutput[float32](st.ssm[i])...)
+					}
+					switch d := c.hp.idxDim; {
+					case st.open[i] == nil:
+					case c.sparse(m):
+						out = append(out, halves(st.open[i])[:d*(m%c.hp.kpool)]...)
+					default:
+						out = append(out, halves(s.idx[i])[:d*m]...)
+					}
+				}
+				if st.pleConv != nil {
+					out = append(out, getOutput[float32](st.pleConv)...)
+				}
+				return out
+			}
+			if d := maxDiff(state(&mk.state, s), state(&fresh.state, fresh)); !(d <= bound) || !slices.Equal(mk.pleTail, fresh.pleTail) {
+				t.Errorf("%+v: the mark is %.3g from the state of a session whose pass ended there; n-gram tokens %v and %v", tc, d, mk.pleTail, fresh.pleTail)
+			}
+			if err := s.Rewind(mk); err != nil {
+				t.Fatal(err)
+			}
+			got, want := pass(s, other, true, 0).Logits, pass(fresh, other, true, 0).Logits
+			if dk := maxDiff(indexerKeys(c, s), indexerKeys(c, fresh)); !same(got, want) || !(dk <= bound) {
+				t.Errorf("%+v: after a rewind to the mark: logits %.3g and indexer keys %.3g from a session whose pass ended there", tc, maxDiff(got, want), dk)
+			}
+			mk.Release()
+		}
+		if metal && exact < len(cases) {
+			t.Errorf("%d of %d marks were held against a session whose pass ended there: pick sizes that ggml-metal computes alike", exact, len(cases))
+		}
+	})
+}
+
+// TestMarkInParts takes the mark of a step that runs in parts (Options.MaxRows, as a chunk with paged experts runs
+// every long step): the part that reaches the mark takes it, inside the part or at its end. A rewind to it gives the
+// logits of a session whose step ended there, bit for bit where that step's parts are the same passes (the mark at a
+// part's end), and within drift where its last part is shorter and the device is not Metal.
+func TestMarkInParts(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		c, err := Load(path, Options{Layer0: -1, Layer1: -1, MaxPos: 4096, MaxRows: 16})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		toks := refs[len(refs)-1].Tokens
+		step := func(s *Session, tb []int32, markAt int) Result {
+			res, err := c.Forward([]Step{{S: s, Tokens: tb, T: len(tb), Head: true, MarkAt: markAt}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res[0]
+		}
+		metal := strings.HasPrefix(Device(), "MTL") && os.Getenv("SPLITMESH_TEST_FUSION") == ""
+		for _, at := range []int{32, 30, 40} { // at the second part's end, inside it, and at the step's end
+			s, fresh := session(t, c), session(t, c)
+			mk := step(s, toks[:40], at).Mark
+			if mk == nil || mk.Pos() != at || s.Pos() != 40 {
+				t.Fatalf("a mark after %d of 40 rows: %v, the session at %d", at, mk, s.Pos())
+			}
+			if err := s.Rewind(mk); err != nil {
+				t.Fatal(err)
+			}
+			step(fresh, toks[:at], 0)
+			got, want := step(s, toks[200:230], 0).Logits, step(fresh, toks[200:230], 0).Logits
+			if d := maxDiff(got, want); (metal || at%16 == 0) && d != 0 || !(moved(want, got) <= drift) {
+				t.Errorf("after a rewind to the mark at %d: logits %.3g, %.3g nats from a session whose step ended there", at, d, moved(want, got))
+			}
+		}
+	})
+}
+
+// TestLargePass runs a prompt of 3000 tokens in one pass and in passes of 500. On Metal, whose kernels are the same for
+// both, the logits agree to a thousandth and the next token is the same; elsewhere the next token's distribution
+// stays within drift. A session that picks its rows in every attention layer has no causal mask then, which is rows
+// times cache rows that the host would fill.
+func TestLargePass(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		c := load(t, path, -1, -1)
+		var toks []int32
+		for len(toks) < 3000 {
+			toks = append(toks, refs[len(refs)-1].Tokens...)
+		}
+		toks = toks[:3000]
+		start := time.Now()
+		one := run(t, []*Chunk{c}, toks, len(toks))
+		took := time.Since(start)
+		if ln := c.prev.lanes[0]; (ln.mask == nil) != (c.nQSA > 0 && c.nQSA == c.nAttn) {
+			t.Errorf("a lane with a causal mask: %v, in a chunk with %d sparse of %d attention layers", ln.mask != nil, c.nQSA, c.nAttn)
+		}
+		parts := run(t, []*Chunk{c}, toks, 500)
+		d, nats := maxDiff(one, parts), moved(parts, one)
+		t.Logf("%d tokens in one pass (%v) and in passes of 500: logits differ by %.3g, %.3g nats", len(toks), took.Round(time.Millisecond), d, nats)
+		if metal := strings.HasPrefix(Device(), "MTL"); !(nats <= drift) || metal && (d > 1e-3 || argmax(one) != argmax(parts)) {
+			t.Errorf("one pass and passes of 500 differ by %.3g, %.3g nats (argmax %d and %d)", d, nats, argmax(one), argmax(parts))
+		}
+	})
+}
+
+// TestKVType runs the long prompt on an 8-bit cache (Options.KV): a position takes less memory, the next token's
+// distribution is within drift of the float16 cache's (a logit moves by 0.03 to 0.07 on the small models and 0.6 on
+// the 35B-A3B, whose long prompt has a routing choice that is a near-tie; on an RTX PRO 6000 Blackwell by up to 1.2,
+// and the distribution by 0.005 nats at most) with, on Metal, the same next token (on CUDA the random tiny model's
+// near-ties fall either way), and a cache that grows on the way gives the logits of one grown beforehand, bit for
+// bit: the rows it held are copied whole.
+func TestKVType(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		toks := refs[len(refs)-1].Tokens
+		f16 := load(t, path, -1, -1)
+		want, per := run(t, []*Chunk{f16}, toks, 128), f16.KVBytesPerPos()
+		f16.Close() // so the model takes the device once
+		c, err := Load(path, Options{Layer0: -1, Layer1: -1, MaxPos: 4096, KV: "q8_0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		got := run(t, []*Chunk{c}, toks, 128)
+		d := maxDiff(got, want)
+		nats := moved(want, got)
+		t.Logf("a position's caches take %d bytes, %d in float16; the logits differ by %.3g, %.3g nats", c.KVBytesPerPos(), per, d, nats)
+		if c.KVBytesPerPos() >= per || !(nats <= drift) || strings.HasPrefix(Device(), "MTL") && argmax(got) != argmax(want) {
+			t.Errorf("%d bytes a position (float16: %d), logits %.3g and %.3g nats from float16's (argmax %d and %d)", c.KVBytesPerPos(), per, d, nats,
+				argmax(got), argmax(want))
+		}
+		s, err := c.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Release()
+		if err := s.growKV(512); err != nil {
+			t.Fatal(err)
+		}
+		var grown []float32
+		for i := 0; i < len(toks); i += 128 {
+			part := toks[i:min(i+128, len(toks))]
+			res, err := c.Forward([]Step{{S: s, Tokens: part, T: len(part), Head: true}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			grown = res[0].Logits
+		}
+		if !slices.Equal(got, grown) {
+			t.Errorf("a cache that grew on the way and one grown before differ by %.3g", maxDiff(got, grown))
 		}
 	})
 }

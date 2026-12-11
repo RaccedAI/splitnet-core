@@ -55,9 +55,10 @@ last stage, the head, is the first. One frame is under way per session at any ti
 | Between | Hidden states | Hidden states |
 | Head (it has the last layer) | Hidden states | After a pass that is not the prompt's last: `Progress` to the bridge and `next` to the first stage. Else it samples: `Token` to the bridge, and the token to the first stage |
 
-- **Passes.** The first stage cuts the tokens it holds into passes of at most `Assign.Pass`, and ends one at every
-  position in `Assign.Marks`. The pass that takes the last token it holds is flagged last. On `next` it runs the next
-  one.
+- **Passes.** The first stage cuts the tokens it holds into passes of at most `Assign.Pass`. A pass holds one of
+  `Assign.Marks` at most: it ends at the first of two. Without `Assign.Inner`, a first stage that is not the whole path
+  ends a pass at every mark, as every first stage did before stages marked inside a pass. The pass that takes the last
+  token it holds is flagged last. On `next` it runs the next one.
 - **Positions.** A stage counts the rows it has run, and every frame says the position of its first row; the head's
   `next` and its token say the position after the pass. A frame behind the stage's position is a copy of one it has
   had, and is dropped. A frame ahead of it fails the session.
@@ -94,12 +95,12 @@ What stages hand each other, in the same bytes over a link and through the bridg
 | 26 | u16 | Run |
 | 28 | | The payload, then the hop records |
 
-A frame is at most 8 MiB and has at most 4096 rows (65536 of token ids); of hidden states no more rows than fit a
-frame in its encoding, with 4096 bytes left for the header and the hop records: an FP4 row has one length, and a raw or
-a deflated one counts as raw. A consumer from before the count went by encoding takes no more rows than fit raw,
-whatever the encoding: bit 7 of the `Encs` in its `Info` is not set, and the bridge keeps a session's passes to what
-the stage that reads them takes. A frame that does not parse (another version, kind, encoding or flag, a length that
-does not add up) is dropped without a `Fail`, and its session stalls.
+A frame is at most 8 MiB and has at most 4096 rows (65536 of token ids); of hidden states no more rows than fit a frame
+in its encoding, with 4096 bytes left for the header and the hop records: an FP4 row has one length, and a raw or a
+deflated one counts as raw. A consumer from before the count went by encoding takes no more rows than fit raw, whatever
+the encoding: bit 7 of the `Encs` in its `Info` is not set, and the bridge keeps a session's passes to what the stage
+that reads them takes. Bit 6 says that a consumer marks at a row inside a pass. A frame that does not parse (another
+version, kind, encoding or flag, a length that does not add up) is dropped without a `Fail`, and its session stalls.
 
 | Kind | Payload | |
 |---|---|---|
@@ -176,8 +177,9 @@ one at once, a changed one every 2 s.
 
 ## Kept sessions
 
-- **Marks.** After a pass that ends at one of `Assign.Marks`, a stage copies the session's state to host memory. It
-  holds a session's last two marks.
+- **Marks.** A stage whose pass reaches one of `Assign.Marks`, at its end or at a row inside it, keeps a copy of the
+  session's state as it is at that position, in device memory. It holds a session's last two marks, which count toward
+  `-max-kv-bytes` with the session.
 - **Keep.** On `Keep` a stage stops at once and takes no more frames. A pass under way still runs to its end: its
   result goes nowhere, but it counts in the answer, `Kept{Pos, Marks}`: where the state is, and where its marks are.
   So the stages of a session that was stopped in the middle of a step can be at different positions.
@@ -221,7 +223,7 @@ the way in for one. What a browser lacks sets it apart:
 | Sessions it is a stage of | `-max-sessions` | 8 |
 | Sessions it keeps | `-keep-sessions` | 8 |
 | Positions of a session | `-max-pos` | 65536, and the model's context at most |
-| GPU memory of all sessions | `-max-kv-bytes` | 4 GiB. Kept sessions go first; then the pass is refused |
+| GPU memory of all sessions | `-max-kv-bytes` | 4 GiB, marks included. Kept sessions go first; then the pass is refused |
 | Single-token steps of different sessions in one engine pass | `-batch` | 8 |
 | How long such a pass waits for the steps of the sessions it is the whole path of | `-batch-wait` | 500µs |
 | An engine pass | | 5 min, then the process exits: the device hangs |

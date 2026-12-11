@@ -37,9 +37,10 @@ type lane struct {
 	Step
 	t0, pos int
 	n       int    // cache rows attended over (kvLen)
-	mask    tensor // [n, T]: causal, the padding hidden
+	mask    tensor // f16 [n, T]: causal, the padding hidden; nil when every attention layer of the lane picks its rows (qsa)
 	rows    tensor // i64 [T]: the cache rows the lane's keys go to, its positions
 	qsa     *qsaInputs
+	mk      *Mark // the mark the graph writes, of the session after MarkAt of the lane's rows (nil: none inside the pass)
 }
 
 func (b *builder) input(t tensor) tensor {
@@ -62,10 +63,12 @@ func (b *builder) build() {
 		b.pos = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(4*T)))
 		for _, ln := range b.lanes {
 			ln.n = c.kvLen(ln.S, ln.T)
-			ln.mask = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(ln.n), i64(ln.T)))
 			ln.rows = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I64, i64(ln.T)))
 			if c.sparse(ln.pos + ln.T) {
 				ln.qsa = b.newQSAInputs(ln)
+			}
+			if ln.qsa == nil || c.nQSA < c.nAttn {
+				ln.mask = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F16, i64(ln.n), i64(ln.T)))
 			}
 		}
 	}
@@ -133,16 +136,20 @@ func (b *builder) setInputs() {
 			}
 		}
 		n := ln.n
-		mask := make([]float32, n*ln.T) // causal: token t sees positions up to pos+t
 		rows := make([]int64, ln.T)
-		for t := 0; t < ln.T; t++ {
-			for j := ln.pos + t + 1; j < n; j++ {
-				mask[t*n+j] = float32(math.Inf(-1))
-			}
+		for t := range rows {
 			rows[t] = int64(ln.pos + t)
 		}
-		setInput(ln.mask, mask)
 		setInput(ln.rows, rows)
+		if ln.mask != nil {
+			mask := make([]uint16, n*ln.T) // causal: token t sees positions up to pos+t
+			for t := 0; t < ln.T; t++ {
+				for j := ln.pos + t + 1; j < n; j++ {
+					mask[t*n+j] = 0xfc00 // f16 -inf
+				}
+			}
+			setInput(ln.mask, mask)
+		}
 		if ln.qsa != nil {
 			ln.qsa.set(b.c, ln.pos, ln.T, n)
 		}
