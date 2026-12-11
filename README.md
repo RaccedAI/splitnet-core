@@ -379,7 +379,10 @@ The engine's tests compare its logits with llama.cpp's flash attention (`-fa on 
 (`internal/ggml/testdata`), on Metal and, with references of their own, on CUDA. `uv run --with tokenizers python3
 internal/ggml/testdata/refs.py OUT_DIR` remakes the references (`--old`, `--cuda` and `--only` choose what); CUDA's are
 an RTX PRO 6000 Blackwell's, and another kind of GPU needs them remade on it. The tests and the references run with
-ggml's fusion of ops off, on both backends. Model tests skip when their file is missing.
+ggml's fusion of ops off, on both backends. Model tests skip when their file is missing. One set of cases
+(`--only tiny-wide`) loads the tiny qwen4exp model with a wider budget of positions, so that a token chooses among many
+blocks with close scores: there a pick turns on how the indexer's keys are rounded, which the other cases never show.
+It has Metal references only so far.
 
 ### Layout
 
@@ -697,9 +700,20 @@ held against llama.cpp there too, on the first 4,300 tokens of a 16k document, i
 time. Against llama.cpp with flash attention on float32 caches its logits are the same to 5e-6 both ways, as the earlier
 build's were against llama.cpp with the attention of its day. Against llama.cpp with float16 caches, the references'
 setting, they are the same to 5e-6 under 2,052 positions and 0.3 to 0.5 apart at 4,300, with the same next token:
-llama.cpp keeps the indexer's keys in the type of its cache, the engine keeps them float32, and a pick among a thousand
+llama.cpp keeps the indexer's keys in the type of its cache, the engine kept them float32, and a pick among a thousand
 blocks can then fall otherwise. llama.cpp is 0.39 from itself there between passes of 1,024 and of one, and the engine
 0.60.
+
+The indexer's keys are float16 since, the raw and the pooled ones: rounded when they are stored, as llama.cpp's cache
+rounds them, and pooled and scored as stored. No card has run that build, so every number above is of float32 keys.
+What is measured is the M1 Pro's: the tiny test model with a budget of 256 positions in place of its 8, so that a token
+picks 64 blocks of up to a thousand, gives the logits of llama.cpp's float16 cache to 5e-6 over 4,000 tokens in passes
+of 250 and over 1,500 one at a time, where float32 keys left it 0.010 and 0.035 from them (`TestIndexerKeys`).
+Twenty-one more such prompts of 400 to 4,000 tokens, at budgets of 64 and 256, match it to 5e-6 too, where float32
+keys left eighteen of them 0.00005 to 0.014 off; the next token is the same in every one, with either keys. With its
+own budget of 8 the tiny model never showed the difference, at 3,000 tokens either. By the count of the table a
+session's caches take 27.6 KB a position now, and 16.1 with the 8-bit cache, whose indexer keys are float16 too: 19 MB
+less for a session of 16k.
 
 A ring takes a mark inside a pass only when every stage says it can (the 0.8B as two consumers on the M1 Pro, a prompt
 of 4,137 tokens): with a consumer of the earlier build first or second, the first stage still ends a pass at the mark

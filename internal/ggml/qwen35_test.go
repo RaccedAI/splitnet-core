@@ -38,12 +38,12 @@ import (
 // prompt, moving them by 0.16. Without fusion the chunks equal the whole model bit for bit, and llama.cpp matches to
 // 1e-5. On CUDA, a file ending in -cuda.json holds the same cases made on that kind of GPU, with ggml v0.29.0 and
 // llama.cpp v0.9.0 built on it (refs.py --cuda), also with the fusion of ops off (GGML_CUDA_DISABLE_FUSION): CUDA's
-// matmuls quantize the activations to 8 bits and its lightning indexer rounds the keys to half, which moves logits
-// from Metal's by up to 0.15 on the 0.8B, 0.19 on the tiny models (their long prompt gets another next token) and
-// 0.57 on the 35B-A3B, while llama.cpp on the same GPU matches as closely as on Metal. The files here are an RTX PRO
-// 6000 Blackwell's. With the fusion on, the engine and llama.cpp part there in one case of twelve, the merged tiny
-// model's long prompt, by 0.21 and to another next token. Other GPUs, with other kernels, need references of their
-// own; on a backend without its own, TestLlamaCpp only bounds the drift (0.2).
+// matmuls quantize the activations to 8 bits and its lightning indexer multiplies in float where Metal's rounds the
+// queries to half, which moves logits from Metal's by up to 0.15 on the 0.8B, 0.19 on the tiny models (their long
+// prompt gets another next token) and 0.57 on the 35B-A3B, while llama.cpp on the same GPU matches as closely as on
+// Metal. The files here are an RTX PRO 6000 Blackwell's. With the fusion on, the engine and llama.cpp part there in
+// one case of twelve, the merged tiny model's long prompt, by 0.21 and to another next token. Other GPUs, with other
+// kernels, need references of their own; on a backend without its own, TestLlamaCpp only bounds the drift (0.2).
 //
 // The files are bartowski's Qwen_Qwen3.5-0.8B-GGUF (Q4_K_M) and Qwen_Qwen3.5-35B-A3B-GGUF (Q2_K, small enough to run
 // next to llama.cpp on a 32 GB Mac), and the random tiny qwen4exp that testdata/tiny_qwen4exp.py writes (Qwen3.8-Flash-
