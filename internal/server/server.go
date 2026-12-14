@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -78,7 +79,13 @@ func New(cfg Config) (*Server, error) {
 	if cfg.AdminToken == "" {
 		cfg.AdminToken = auth.AdminTokenFile
 	}
-	tk, err := tok.Load(cfg.ModelDir)
+	// Qwen4's repo keeps the tokenizer and template files for HF in tokenizer-compat/, and pull keeps a repo's folders
+	tokDir := cfg.ModelDir
+	has := func(dir string) bool { _, err := os.Stat(filepath.Join(dir, "tokenizer.json")); return err == nil }
+	if compat := filepath.Join(tokDir, "tokenizer-compat"); !has(tokDir) && has(compat) {
+		tokDir = compat
+	}
+	tk, err := tok.Load(tokDir)
 	if err != nil {
 		return nil, fmt.Errorf("tokenizer: %w", err)
 	}
@@ -86,7 +93,7 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	tmpl, err := chat.LoadTemplate(cfg.ModelDir)
+	tmpl, err := chat.LoadTemplate(tokDir)
 	if err != nil {
 		return nil, err
 	}

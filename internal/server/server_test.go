@@ -151,3 +151,61 @@ func TestRun(t *testing.T) {
 		t.Error("the token socket is still open after Run")
 	}
 }
+
+// A Qwen4 model dir as pull makes it: the tokenizer and the template come from its tokenizer-compat/, a request's
+// effort alone turns the thinking on or off, the prompt is Qwen4's, and the answer after its tight think block is
+// split as ever. The jinja's conflicting settings are a 400.
+func TestQwen4(t *testing.T) {
+	const dir = "../../models/Qwen4-35B-A3B-Q2_K"
+	if _, err := os.Stat(filepath.Join(dir, "tokenizer-compat", "tokenizer.json")); err != nil {
+		t.Skip("no Qwen4 model dir at " + dir)
+	}
+	tmp := t.TempDir()
+	s, err := New(Config{ModelDir: dir, ModelID: "m", BridgeAddr: "bridge.test:7100", KeyFile: filepath.Join(tmp, "key"),
+		AdminToken: filepath.Join(tmp, "admin_token"), MaxBody: 64 << 10, MaxPromptTokens: 2048, MaxTokensLimit: 64,
+		DefaultMaxTokens: 32, MaxConcurrent: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.tmpl.Qwen4 || s.nlayers != 40 || len(s.ids.eos) != 2 {
+		t.Fatalf("template %+v, %d layers, end tokens %v", s.tmpl, s.nlayers, s.ids.eos)
+	}
+	for _, c := range []struct {
+		name               string
+		kwargs             map[string]any
+		script             string
+		effort, tail       string // in the prompt
+		content, reasoning string
+	}{
+		{"the server's default", nil, "Hello.<|im_end|>", "off", "<think></think>", "Hello.", ""},
+		{"an effort", map[string]any{"reasoning_effort": "low"}, "Plan it.</think>Done.<|im_end|>", "low", "<think>", "Done.", "Plan it."},
+		{"no reasoning after all", map[string]any{"enable_thinking": true}, "</think>Done.<|im_end|>", "high", "<think>", "Done.", ""},
+		{"effort off", map[string]any{"reasoning_effort": "off"}, "Hello.<|im_end|>", "off", "<think></think>", "Hello.", ""},
+	} {
+		fb := newFake(t)
+		if fb.script, err = s.tk.Encode(c.script); err != nil {
+			t.Fatal(err)
+		}
+		s.bridge = &bridgeClient{dial: fb.dial}
+		ts := httptest.NewServer(s.Handler())
+		code, r, _, _ := postChat(t, ts.URL, chatBody("Hi", map[string]any{"chat_template_kwargs": c.kwargs}))
+		ts.Close()
+		runs, _, _ := fb.recorded()
+		if code != http.StatusOK || len(r.Choices) != 1 || len(runs) != 1 {
+			t.Fatalf("%s: HTTP %d: %+v after %d sessions", c.name, code, r, len(runs))
+		}
+		want := "<|im_start|>system\nReasoning effort is set to " + c.effort + ".<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n" + c.tail
+		if got := s.tk.Decode(runs[0].Tokens); got != want {
+			t.Errorf("%s: prompt %q, want %q", c.name, got, want)
+		}
+		if m := r.Choices[0].Message; m.Content != c.content || m.Reasoning != c.reasoning {
+			t.Errorf("%s: content %q, reasoning %q; want %q, %q", c.name, m.Content, m.Reasoning, c.content, c.reasoning)
+		}
+	}
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	conflict := map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false, "reasoning_effort": "high"}}
+	if code, r, _, _ := postChat(t, ts.URL, chatBody("Hi", conflict)); code != http.StatusBadRequest || r.Error == nil || !strings.Contains(r.Error.Message, "conflicting") {
+		t.Errorf("thinking off with an effort: HTTP %d %+v", code, r.Error)
+	}
+}

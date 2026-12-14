@@ -1,0 +1,14 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+Hi<|im_end|>
+<|im_start|>assistant
+<think></think><think>
+Plan a greeting.
+</think>
+
+Hello!<|im_end|>
+<|im_start|>user
+Bye<|im_end|>
+<|im_start|>assistant
+<think></think>

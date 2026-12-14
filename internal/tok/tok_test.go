@@ -466,3 +466,41 @@ func TestLegacyMerges(t *testing.T) {
 		}
 	}
 }
+
+// With ignore_merges (Qwen4) a piece that is a vocab entry is that token even where the merges lead elsewhere, and a
+// piece that is none is merged as ever.
+func TestIgnoreMerges(t *testing.T) {
+	enc, _ := byteTables()
+	vocab := map[string]int32{}
+	for i, r := range enc {
+		vocab[string(r)] = int32(i)
+	}
+	vocab["he"], vocab["ll"], vocab["hell"], vocab["Ġhello"] = 256, 257, 258, 259 // no merge makes 258 or 259
+	load := func(ignore bool) *Tokenizer {
+		dir := t.TempDir()
+		b, err := json.Marshal(map[string]any{"model": map[string]any{"type": "BPE", "vocab": vocab, "ignore_merges": ignore,
+			"merges": [][2]string{{"h", "e"}, {"l", "l"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "tokenizer.json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tk, err := Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	for _, c := range []struct {
+		ignore bool
+		want   []int32
+	}{
+		{false, []int32{256, 257, ' ', 256, 257, 'o', ' ', 256, 257, 'o', 's'}},
+		{true, []int32{258, 259, ' ', 256, 257, 'o', 's'}},
+	} {
+		if got, err := load(c.ignore).EncodeText("hell hello hellos"); err != nil || !reflect.DeepEqual(got, c.want) {
+			t.Errorf("ignore_merges %v: got %v, %v; want %v", c.ignore, got, err, c.want)
+		}
+	}
+}

@@ -22,8 +22,9 @@ import (
 
 // Each model's testdata file holds llama.cpp's 32 largest last-position logits for three prompts, as testdata/refs.py
 // saves them: GGML_METAL_FUSION_DISABLE=1 llama-debug -m <model> -f <prompt> --no-escape --save-logits -fa on -ctk f16
-// -ctv f16 -ngl 99 -b 512 -ub <pass> (Homebrew llama.cpp 0.9.0), which is flash attention on a float16 cache, as the
-// engine attends: 12 tokens in one pass (short), 19 one at a time (decode), 279 in passes of 128 (long). Each case runs
+// -ctv f16 -ngl 99 -b 512 -ub <pass> (Homebrew llama.cpp 1.1.1 on ggml 1.2.0), which is flash attention on a float16
+// cache, as the engine attends: 12 tokens in one pass (short), 19 one at a time (decode), 279 in passes of 128 (long),
+// and for Qwen4-35B-A3B 2400 in passes of 128 (sparse: its attention turns sparse at 2052 positions). Each case runs
 // here in passes of the same size: ggml-metal's batched matmuls round the weights to half and its single-token ones do
 // not, so logits depend on the pass size by up to 0.2. The references before these were llama.cpp's with -fa off -ctk
 // f32 -ctv f32 (refs.py --old), for the attention the engine had then, separate matmuls on a float32 cache: the next
@@ -36,31 +37,38 @@ import (
 // depends on the graph's shape, which differs between llama.cpp's graph and this one, and between a whole model and
 // its chunks. That moves logits by up to 0.007 on the 0.8B, and on the 35B-A3B it flips a routing choice in the long
 // prompt, moving them by 0.16. Without fusion the chunks equal the whole model bit for bit, and llama.cpp matches to
-// 1e-5. On CUDA, a file ending in -cuda.json holds the same cases made on that kind of GPU, with ggml v0.29.0 and
-// llama.cpp v0.9.0 built on it (refs.py --cuda), also with the fusion of ops off (GGML_CUDA_DISABLE_FUSION): CUDA's
-// matmuls quantize the activations to 8 bits and its lightning indexer multiplies in float where Metal's rounds the
-// queries to half, which moves logits from Metal's by up to 0.15 on the 0.8B, 0.19 on the tiny models (their long
-// prompt gets another next token) and 0.57 on the 35B-A3B, while llama.cpp on the same GPU matches as closely as on
-// Metal. The files here are an RTX PRO 6000 Blackwell's. With the fusion on, the engine and llama.cpp part there in
-// one case of twelve, the merged tiny model's long prompt, by 0.21 and to another next token. Other GPUs, with other
-// kernels, need references of their own; on a backend without its own, TestLlamaCpp only bounds the drift (0.2). The
-// tiny models' files are also their host's: ggml-cuda has no flash attention for heads of 32 values and leaves theirs
-// to the CPU, and on a second host of that card llama.cpp's logits for them came out 0.0003 to 0.0005 from these (the
-// engine's with them), the 0.8B's the same to the last digit.
+// 1e-5. On CUDA, a file ending in -cuda.json holds the same cases made on that kind of GPU, with ggml v1.2.0 and
+// llama.cpp v1.1.1 (which carries that ggml) built on it (refs.py --cuda), also with the fusion of ops off
+// (GGML_CUDA_DISABLE_FUSION): CUDA's matmuls quantize the activations to 8 bits and its lightning indexer multiplies in
+// float where Metal's rounds the queries to half, which moves logits from Metal's by up to 0.15 on the 0.8B, 0.19 on
+// the tiny model (its long prompt gets another next token; 0.011 on the merged one), 0.42 on the 35B-A3B and 1.2 on
+// Qwen4-35B-A3B, while llama.cpp on the same GPU matches as closely as on Metal (5e-6 in every case). The files here
+// are an RTX PRO 6000 Blackwell's, made on 2026-12-14. The ones before them were that card's with ggml v0.29.0 and
+// llama.cpp v0.9.0, whose PLE conv was another graph: the new ones are up to 0.17 from those on the 0.8B, 0.56 on the
+// 35B-A3B and 0.19 on the tiny model (its long prompt, with another next token), so references are a ggml and llama.cpp
+// version's as much as a GPU's. With the fusion on, the engine and llama.cpp parted on v0.29.0 in one case of twelve,
+// the merged tiny model's long prompt, by 0.21 and to another next token; that was not run again on v1.2.0. Other GPUs,
+// with other kernels, need references of their own; on a backend without its own, TestLlamaCpp only bounds the drift
+// (0.2). The tiny models' files are also their host's: ggml-cuda has no flash attention for heads of 32 values and
+// leaves theirs to the CPU, and on v0.29.0 two hosts of that card gave logits 0.0003 to 0.0005 apart for them (the
+// engine's with each), the 0.8B's the same to the last digit.
 //
 // The files are bartowski's Qwen_Qwen3.5-0.8B-GGUF (Q4_K_M) and Qwen_Qwen3.5-35B-A3B-GGUF (Q2_K, small enough to run
 // next to llama.cpp on a 32 GB Mac), and the random tiny qwen4exp that testdata/tiny_qwen4exp.py writes (Qwen3.8-Flash-
 // Next's architecture at hidden size 128, its attention sparse from position 11 on, so in all three prompts), also as
 // the split files llama-gguf-split --split --split-max-tensors 60 makes of it, and with the same weights in llama.cpp's
 // merged layouts. The merged file has references of its own: its F32 hyper-connection weights (BF16 in the other)
-// round differently enough to flip a near-tie in the long prompt, in llama.cpp as here. A missing file skips its model,
-// and the 35B runs only with SPLITMESH_TEST_35B=1.
+// round differently enough to flip a near-tie in the long prompt, in llama.cpp as here. Qwen4 is ggml-org's
+// Qwen4-35B-A3B-GGUF (Q2_K: three files, the first without tensors, the n-gram table in IQ4_NL), in the merged layout.
+// A missing file skips its model, the 35B runs only with SPLITMESH_TEST_35B=1, and Qwen4 only with
+// SPLITMESH_TEST_QWEN4=1.
 var models = []struct{ name, path, refs, env string }{
 	{"0.8B", "../../models/Qwen3.5-0.8B-Q4_K_M/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf", "testdata/llamacpp.json", ""},
 	{"35B-A3B", "../../models/Qwen3.5-35B-A3B-Q2_K/Qwen_Qwen3.5-35B-A3B-Q2_K.gguf", "testdata/llamacpp-35b-a3b.json", "SPLITMESH_TEST_35B"},
 	{"tiny-qwen4exp", "../../models/tiny-qwen4exp/tiny-qwen4exp.gguf", "testdata/llamacpp-tiny-qwen4exp.json", ""},
 	{"tiny-qwen4exp-split", "../../models/tiny-qwen4exp-split/tiny-qwen4exp-00002-of-00004.gguf", "testdata/llamacpp-tiny-qwen4exp.json", ""},
 	{"tiny-qwen4exp-merged", "../../models/tiny-qwen4exp-merged/tiny-qwen4exp-merged.gguf", "testdata/llamacpp-tiny-qwen4exp-merged.json", ""},
+	{"Qwen4", "../../models/Qwen4-35B-A3B-Q2_K/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf", "testdata/llamacpp-qwen4-35b-a3b.json", "SPLITMESH_TEST_QWEN4"},
 }
 
 // The references were made without ggml-metal's and ggml-cuda's fusion of ops, so the tests turn it off;
@@ -1008,11 +1016,16 @@ func moved(want, got []float32) float64 {
 }
 
 // indexerKeys are a session's indexer keys in every sparse layer, as far as its positions fill them: the pooled ones
-// of the complete blocks and the raw ones of the open block.
+// of the complete blocks and the raw ones of the open block, or while the session still attends densely (a real
+// model's does for its first 2052 positions) the raw key of every position.
 func indexerKeys(c *Chunk, s *Session) (out []float32) {
 	for i, L := range c.layers {
-		if L.qsa {
-			d, kp := c.hp.idxDim, c.hp.kpool
+		d, kp := c.hp.idxDim, c.hp.kpool
+		switch {
+		case !L.qsa:
+		case !c.sparse(s.pos):
+			out = append(out, halves(s.idx[i])[:d*s.pos]...)
+		default:
 			out = append(out, halves(s.pooled[i])[:d*(s.pos/kp)]...)
 			out = append(out, halves(s.open[i])[:d*(s.pos%kp)]...)
 		}

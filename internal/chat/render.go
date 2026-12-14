@@ -18,7 +18,8 @@ type Options struct {
 	// Thinking is enable_thinking: the generation prompt opens a think block instead of closing an empty one.
 	Thinking bool
 	// Effort is reasoning_effort: "" (xhigh), "xhigh", "medium" or "low". Only templates with Effort use it, and only
-	// with Thinking on; otherwise it is ignored, as the jinja ignores it.
+	// with Thinking on; otherwise it is ignored, as the jinja ignores it. Qwen4's are "" (high), "xhigh", "high" and
+	// "low" with Thinking on and "" or "off" with it off, and any other pairing is an error, as in its jinja.
 	Effort string
 }
 
@@ -27,6 +28,9 @@ type Options struct {
 func (t Template) Render(msgs []Message, o Options) (Prompt, error) {
 	if len(msgs) == 0 {
 		return nil, errors.New("chat: no messages")
+	}
+	if t.Qwen4 {
+		return t.renderQwen4(msgs, o)
 	}
 	effort, err := t.effortSentence(o)
 	if err != nil {
@@ -66,22 +70,79 @@ func (t Template) Render(msgs []Message, o Options) (Prompt, error) {
 			return nil, fmt.Errorf("chat: unexpected message role %q", m.Role)
 		}
 	}
-	return append(p, Generation(o.Thinking)...), nil
+	return append(p, t.Generation(o.Thinking)...), nil
 }
 
 // Generation is the generation prompt that ends every prompt Render renders: the assistant turn opens with a think
 // block, or with an empty one when thinking is off. It starts with a control token, so a prompt's ids end in its own:
 // where they start is where the conversation before the new turn ends, which the next request, with this turn in its
 // history, shares.
-func Generation(thinking bool) Prompt {
+func (t Template) Generation(thinking bool) Prompt {
 	var p Prompt
 	p.lit("<|im_start|>assistant\n")
-	if thinking {
+	switch {
+	case t.Qwen4 && thinking: // no newline: the model may close the block at once
+		p.lit("<think>")
+	case t.Qwen4:
+		p.lit("<think></think>")
+	case thinking:
 		p.lit("<think>\n")
-	} else {
+	default:
 		p.lit("<think>\n\n</think>\n\n")
 	}
 	return p
+}
+
+// renderQwen4 renders Qwen4's format, as the model's encoding_qwen4.py builds it and its chat_template.jinja spells
+// it: a system turn that names the effort, then a turn for every message where it stands (a system or developer
+// message anywhere), each assistant turn with one tight think block. A system's or a user's text goes in as it was
+// sent, an assistant's reasoning and content trimmed, and every text is encoded by itself (Prompt.data), as that
+// encoder does. Every assistant turn keeps its reasoning: preserve_thinking, the default.
+func (t Template) renderQwen4(msgs []Message, o Options) (Prompt, error) {
+	effort, err := qwen4Effort(o)
+	if err != nil {
+		return nil, err
+	}
+	var p Prompt
+	p.lit("<|im_start|>system\n")
+	p.data("Reasoning effort is set to " + effort + ".")
+	p.lit("<|im_end|>\n")
+	for _, m := range msgs {
+		switch m.Role {
+		case "system", "developer":
+			p.lit("<|im_start|>system\n")
+			p.data(m.Content)
+			p.lit("<|im_end|>\n")
+		case "user":
+			p.lit("<|im_start|>user\n")
+			p.data(m.Content)
+			p.lit("<|im_end|>\n")
+		case "assistant":
+			p.lit("<|im_start|>assistant\n<think>")
+			p.data(trim(m.Reasoning))
+			p.lit("</think>")
+			p.data(trim(m.Content))
+			p.lit("<|im_end|>\n")
+		default:
+			return nil, fmt.Errorf("chat: unexpected message role %q", m.Role)
+		}
+	}
+	return append(p, t.Generation(o.Thinking)...), nil
+}
+
+// qwen4Effort is the effort a Qwen4 prompt names, by the encoder's table of enable_thinking and reasoning_effort.
+func qwen4Effort(o Options) (string, error) {
+	switch e := o.Effort; {
+	case !o.Thinking && (e == "" || e == "off"):
+		return "off", nil
+	case o.Thinking && e == "":
+		return "high", nil
+	case o.Thinking && (e == "xhigh" || e == "high" || e == "low"):
+		return e, nil
+	case e == "off" || e == "xhigh" || e == "high" || e == "low":
+		return "", fmt.Errorf("chat: conflicting thinking settings: enable_thinking %v with reasoning effort %q", o.Thinking, e)
+	}
+	return "", fmt.Errorf("chat: unsupported reasoning effort %q (xhigh, high, low, off)", o.Effort)
 }
 
 // effortSentence is the template's reasoning_instructions.

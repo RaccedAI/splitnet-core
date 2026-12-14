@@ -4,8 +4,12 @@ package tok
 const smallPiece = 16
 
 // bpe appends the ids of one pretokenized piece. Symbols start as the piece's bytes; the pair with the lowest merge
-// rank (leftmost on ties) is merged until none is left, as HF's merge loop does.
+// rank (leftmost on ties) is merged until none is left, as HF's merge loop does. With ignore_merges a piece that is a
+// vocab entry is that token, whatever the merges would make of it, as in HF and llama.cpp.
 func (t *Tokenizer) bpe(piece string, out []int32) []int32 {
+	if id, ok := t.whole[piece]; ok {
+		return append(out, id)
+	}
 	n := len(piece)
 	if n <= smallPiece {
 		return t.bpeSmall(piece, out)

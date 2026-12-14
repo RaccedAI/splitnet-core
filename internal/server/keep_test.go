@@ -68,7 +68,7 @@ func promptOf(t *testing.T, s *Server, msgs []chat.Message) ([]int32, int) {
 		t.Fatal(err)
 	}
 	ids, err := p.Tokens(s.tk)
-	gen, gerr := chat.Generation(false).Tokens(s.tk)
+	gen, gerr := s.tmpl.Generation(false).Tokens(s.tk)
 	if err != nil || gerr != nil {
 		t.Fatal(err, gerr)
 	}

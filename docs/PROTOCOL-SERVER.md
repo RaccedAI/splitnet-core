@@ -48,9 +48,9 @@ its author writes the whole prompt.
 
 | Field | |
 |---|---|
-| `messages` | Required. `role` is `system` (the first message only), `user` (at least one) or `assistant`. `content` is a string or an array of `{"type": "text", "text"}` parts, and is never read as control tokens. An assistant message may have `reasoning_content` |
+| `messages` | Required. `role` is `system` (the first message only), `user` (at least one) or `assistant`; with a Qwen4 model, `system` or `developer` anywhere, and no `user` is needed. `content` is a string or an array of `{"type": "text", "text"}` parts, and is never read as control tokens. An assistant message may have `reasoning_content` |
 | `chat_template_kwargs.enable_thinking` | Think before answering. Default: `server -thinking` |
-| `chat_template_kwargs.reasoning_effort` | `xhigh` (the default), `medium` or `low`, with thinking on. Only Qwen3.8's template reads it |
+| `chat_template_kwargs.reasoning_effort` | Qwen3.8: `xhigh` (the default), `medium` or `low`, with thinking on. Qwen4: `xhigh`, `high` (the default) or `low` with thinking on, `off` with it off; alone it decides the thinking (`off` or not), and against `enable_thinking` it is a 400. Qwen3.5's template does not read it |
 | `trace` | With `stream`: a trace per token |
 | `tools`, `web_search_options` | Not supported: 400 `unsupported` |
 

@@ -12,8 +12,8 @@ under you. What a network computes can be run again and checked, and the open pr
 how to keep it fast across the internet) are worked on in the open.
 
 The Go code has no third-party modules. The GPU work goes through [ggml](https://github.com/ggml-org/ggml)
-by cgo: Metal on macOS, CUDA on Linux. Models are GGUF files of the Qwen3.5 and Qwen3.8 families, dense or mixtures of
-experts. It serves an OpenAI-compatible API and a web UI.
+by cgo: Metal on macOS, CUDA on Linux. Models are GGUF files of the Qwen3.5, Qwen3.8 and Qwen4 families, dense or
+mixtures of experts. It serves an OpenAI-compatible API and a web UI.
 
 What was left out of this implementation, what is planned and what has not been verified is in
 [docs/LEFT-OUT.md](docs/LEFT-OUT.md). What each component speaks is in [docs/PROTOCOL-SERVER.md](docs/PROTOCOL-SERVER.md)
@@ -35,6 +35,15 @@ A model dir is one `.gguf` file (or the shards of a split one) next to the confi
 of the model's original repository, which the server reads. `pull owner/repo [file...]` downloads a public Hugging
 Face repo, or only the files of those names or patterns (`'*Q4_K_M*.gguf'`), since a GGUF repo holds every
 quantization. It checks each file against the size and hash the Hub lists, and a rerun resumes a cut-off download.
+
+Qwen4's repository keeps the tokenizer and chat template files in `tokenizer-compat/`. `pull` keeps a repo's folders,
+and the server reads them from there when the model dir has no `tokenizer.json` of its own:
+
+```sh
+M=models/Qwen4-35B-A3B-Q2_K
+bin/pull -out $M ggml-org/Qwen4-35B-A3B-GGUF 'Qwen4-35B-A3B-Q2_K-*.gguf'
+bin/pull -out $M Qwen/Qwen4-35B-A3B config.json generation_config.json tokenizer-compat/tokenizer.json tokenizer-compat/chat_template.jinja
+```
 
 `run.sh` builds everything and starts a bridge, three consumers that share this machine's GPU, and the server with
 the web UI on <http://localhost:8080/>. `FED=1 ./run.sh ...` starts two bridges that peer, with every second consumer
@@ -131,11 +140,11 @@ and says where it is and which marks it holds. A later request whose prompt shar
 continues it from the furthest mark in the shared part, or from its end when every stage stopped at the same
 position. The bridge assigns the same consumers again, each puts its mark back, and only the rest of the prompt runs.
 With the Qwen3.5 template, which renders earlier answers without their thinking, a turn continues from the mark
-before the previous answer: that answer, the new message and the generation prompt run. With the Qwen3.8 template,
-which keeps the thinking when the client sends `reasoning_content` back (the web UI does), a turn continues from the
-end when the answer encodes to the tokens that were sampled, and only the new message runs. A stage holds a session's
-last two marks: a regenerated answer runs only the generation prompt, and an edit of the last message continues from
-the turn before. A consumer keeps up to `-keep-sessions 8` sessions, and a live session that needs GPU memory takes
+before the previous answer: that answer, the new message and the generation prompt run. With the Qwen3.8 and Qwen4
+templates, which keep the thinking when the client sends `reasoning_content` back (the web UI does), a turn continues
+from the end when the answer encodes to the tokens that were sampled, and only the new message runs. A stage holds a
+session's last two marks: a regenerated answer runs only the generation prompt, and an edit of the last message
+continues from the turn before. A consumer keeps up to `-keep-sessions 8` sessions, and a live session that needs GPU memory takes
 it from the least recently used kept one. The bridge frees a kept session after `-session-idle`, when a consumer of
 its path leaves or drops its state, and when its server goes. Sessions through a peer bridge's consumers are kept the
 same way. A continue that fails for any reason frees the session, and a new one runs the whole prompt. A continued
@@ -271,7 +280,8 @@ Each file's header says how to use it.
 
 Chat requests take `messages`, `temperature`, `top_p`, `top_k`, `seed`, `max_tokens`, `stop` and `stream`;
 `chat_template_kwargs: {"enable_thinking": true}` switches thinking on, and the `<think>` block comes back as
-`reasoning_content`. Tool calling is not supported: `tools` in a request is a 400. An answer's `usage` has
+`reasoning_content`. A Qwen4 model takes `"reasoning_effort"` there too (`xhigh`, `high`, `low`, or `off` for no
+thinking). Tool calling is not supported: `tools` in a request is a 400. An answer's `usage` has
 `prompt_tokens_details.cached_tokens`: the prompt's tokens that a kept session already held, which did not run.
 
 A trace chunk describes one token's trip round the ring (Qwen3.5-0.8B, three consumers on one M1 Pro):
@@ -372,14 +382,16 @@ go test ./...                          # no GPU needed: the network runs with a 
 go test -race ./...
 go test -tags ggml ./internal/ggml     # the engine, on this machine's GPU; needs the models in models/
 SPLITMESH_TEST_35B=1 go test -tags ggml -run /35B ./internal/ggml
+SPLITMESH_TEST_QWEN4=1 go test -tags ggml -run /Qwen4 ./internal/ggml
 cd web && npm test
 ```
 
 The engine's tests compare its logits with llama.cpp's flash attention (`-fa on -ctk f16 -ctv f16`) on the same files
 (`internal/ggml/testdata`), on Metal and, with references of their own, on CUDA. `uv run --with tokenizers python3
 internal/ggml/testdata/refs.py OUT_DIR` remakes the references (`--old`, `--cuda` and `--only` choose what); CUDA's are
-an RTX PRO 6000 Blackwell's, and another kind of GPU needs them remade on it. The tests and the references run with
-ggml's fusion of ops off, on both backends. Model tests skip when their file is missing. One set of cases
+an RTX PRO 6000 Blackwell's, and another kind of GPU needs them remade on it. They are also their llama.cpp's and
+ggml's (Metal's: Homebrew's 1.1.1 on 1.2.0): after an upgrade of either, remake them, or the long prompts no longer
+match. The tests and the references run with ggml's fusion of ops off, on both backends. Model tests skip when their file is missing. One set of cases
 (`--only tiny-wide`) loads the tiny qwen4exp model with a wider budget of positions, so that a token chooses among many
 blocks with close scores: there a pick turns on how the indexer's keys are rounded, which the other cases never show.
 Its CUDA references are not kept here but made on the box that runs the test: ggml-cuda leaves the tiny models'

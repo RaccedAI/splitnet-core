@@ -39,6 +39,8 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	p.thinking = s.cfg.Thinking
 	if req.Kwargs.EnableThinking != nil {
 		p.thinking = *req.Kwargs.EnableThinking
+	} else if e := req.Kwargs.ReasoningEffort; s.tmpl.Qwen4 && e != "" { // Qwen4's effort says it alone: off or not
+		p.thinking = e != "off"
 	}
 	prompt, err := s.tmpl.Render(msgs, chat.Options{Thinking: p.thinking, Effort: req.Kwargs.ReasoningEffort})
 	if err != nil {
@@ -50,7 +52,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, e)
 		return
 	}
-	if gen, err := chat.Generation(p.thinking).Tokens(s.tk); err == nil {
+	if gen, err := s.tmpl.Generation(p.thinking).Tokens(s.tk); err == nil {
 		p.mark = len(ids) - len(gen)
 	}
 	t0 := time.Now()

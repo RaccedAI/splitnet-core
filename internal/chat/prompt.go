@@ -12,9 +12,11 @@ import (
 var controlTokens = [...]string{"<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"}
 
 // Segment is one piece of a prompt: plain text, or (Control) the spelling of one control token, encoded by its id.
+// Own text is encoded by itself, not as one string with the text around it.
 type Segment struct {
 	Text    string
 	Control bool
+	Own     bool
 }
 
 // Prompt is a rendered prompt.
@@ -31,7 +33,9 @@ func (p Prompt) String() string {
 
 // Tokens encodes the prompt. Each run of adjacent text segments is encoded as one string with tk.EncodeText, so BPE
 // sees the same pieces as for the whole rendered string while no text can become a control token; each control
-// segment becomes its token's id.
+// segment becomes its token's id. An Own segment is a run of its own, as Qwen4's encoder tokenizes a message's text
+// apart from the role header before it: the line break of "user\n" and the first of "\nHi" are two tokens there, and
+// one in one string.
 func (p Prompt) Tokens(tk *tok.Tokenizer) ([]int32, error) {
 	var ids []int32
 	var run strings.Builder
@@ -48,12 +52,19 @@ func (p Prompt) Tokens(tk *tok.Tokenizer) ([]int32, error) {
 		return nil
 	}
 	for _, s := range p {
-		if !s.Control {
+		if !s.Control && !s.Own {
 			run.WriteString(s.Text)
 			continue
 		}
 		if err := flush(); err != nil {
 			return nil, err
+		}
+		if s.Own {
+			run.WriteString(s.Text)
+			if err := flush(); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		id, ok := tk.Special(s.Text)
 		if !ok {
@@ -85,6 +96,13 @@ func (p *Prompt) lit(s string) {
 func (p *Prompt) text(s string) {
 	if s != "" {
 		*p = append(*p, Segment{Text: s})
+	}
+}
+
+// data appends message text as it is, to be encoded by itself.
+func (p *Prompt) data(s string) {
+	if s != "" {
+		*p = append(*p, Segment{Text: s, Own: true})
 	}
 }
 

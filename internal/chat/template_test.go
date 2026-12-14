@@ -7,7 +7,7 @@ import (
 )
 
 func TestLoadTemplate(t *testing.T) {
-	for i, dir := range []string{"../../models/Qwen3.5-0.8B-Q4_K_M", "../../models/Qwen3.8-27B-MLX-4bit"} {
+	for i, dir := range []string{"../../models/Qwen3.5-0.8B-Q4_K_M", "../../models/Qwen3.8-27B-MLX-4bit", qwen4Dir} {
 		t.Run(templates[i].name, func(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(dir, "chat_template.jinja")); err != nil {
 				t.Skip("no chat template at " + dir)

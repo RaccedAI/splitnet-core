@@ -114,6 +114,7 @@ The smaller shortcuts are marked `ponytail:` in the code, each with its ceiling 
 | A consumer dying under a real session | Tested with stand-in engines on a real bridge, and the server's replay with a stand-in bridge. Not with a real model |
 | Per-layer slot counts on a real model's speed | The allocator reproduces the research repo's stored result for Flash-Next, and the engine gives the same logits with unequal slots (Metal and V100). Whether prompts get faster or slower end to end was not measured |
 | Qwen3.8-Flash-Next (`qwen4exp`) end to end | The engine's tests pass on the tiny `qwen4exp` models in three layouts. The 120 GB Q4_K_M ran on 2026-11-21 as four consumers of 12 layers on rented V100s in four countries, through the bridge in Paris: coherent greedy answers, 91.8 ms per token (10.9 tok/s) once all four links punched, 23 ms of it compute. Its logits were not compared with llama.cpp's in this implementation |
+| Qwen4-35B-A3B (`qwen4exp`) beyond one Mac | ggml-org's Q2_K on an M1 Pro (Metal, ggml 1.2.0) on 2026-12-14. The engine's logits are llama.cpp 1.1.1's to 5e-6 on four prompts, one of 2400 tokens, which crosses into the sparse attention; for that the PLE's conv had to be built as that llama.cpp builds it. The engine's other tests pass on the model (chunks against the whole, paged and steered experts, marks and rewinds, FP4, a quantized cache), `TestHostRouting` and the 2400-token case of `TestPaged` aside (both below). The tokenizer gives Hugging Face's ids on 1956 texts, and a prompt the ids the model's README prints for its one example; the chat format is the model's own template's, as jinja2 renders it, in ten cases. As two consumers of 20 layers with the server on that Mac: coherent greedy answers with the thinking off and on at 24 tok/s, and two second turns that continued from the end of their kept sessions. Nothing ran on CUDA or across machines. No other file was loaded: another quantization, an n-gram table in another type than IQ4_NL, a conversion with a fused `attn_qkv`, which `bind` would refuse by the missing tensor's name. No long chat, no prompt near the million positions of its context, and no run beside the model's own Python encoder (`tiktoken`), whose ids were only read from its README. Images, video and audio are not taken, as for every model here, and its MTP file is not used |
 | CUDA beyond one Tesla V100 | Tesla V100 and V100S, one card per host (Flash-Next on four hosts). No other GPU, no multi-GPU host (`GPUS=n` in `run.sh` is untested here) |
 | The last change to `TestHostRouting` | It now holds one copy of the model at a time, so it fits a 32 GB Mac. That arrangement ran on Metal; on the V100 the same checks ran in their earlier arrangement |
 | `vast.sh` on vast.ai | Two runs with `HF`, in which every instance pulled the whole model from Hugging Face: 2026-11-21 on four instances, 2026-11-27 on two (scenario `C`, where one instance's ssh never answered and a hand-rented replacement was deployed with its `deploy()`): the calls of vast's API, the CUDA build, the check that the consumer is on the GPU and the consumers' requests. The pull of a chunk through a bridge ran only in a container without a GPU. With `HF` an instance now pulls its layer range alone (`pull -layers`), and that script has not run since |
@@ -134,4 +135,17 @@ The smaller shortcuts are marked `ponytail:` in the code, each with its ceiling 
 
 On CUDA the host-side pick and the device's own top-k disagree where two experts' scores are closer than the
 rounding of their softmax: on the 35B-A3B in 2 of 10000 picks. The outputs then differ like those of two pass sizes
-do there (logits up to 0.5 apart, the same best token). `TestHostRouting` documents and bounds it.
+do there (logits up to 0.5 apart, the same best token). `TestHostRouting` documents and bounds it. On Metal with
+ggml 1.2.0 the two disagree as well (2026-12-14, an M1 Pro): in 2 of the 35B-A3B's 6086 loads, with logits 0.06
+apart, and in 11 of Qwen4-35B-A3B's 25771, with logits 0.43 apart after 2400 tokens, the same best token each time.
+The test still asks Metal for the same experts and logits within 1e-3, so there it fails on both models.
+
+Once Qwen4-35B-A3B's attention is sparse (past 2052 positions), its logits depend on which passes ask for them
+(2026-12-14, Metal). 2400 tokens in passes of 8 end in the same logits, bit for bit, with the head on every pass, on
+every 64th or on the last alone, and in others, 0.38 apart with the same best token, with the head on every 4th or
+every 16th. It was so before the PLE's conv changed (0.027 apart then), and each way is the same from run to run. A
+pass with the head differs from one without only after its last layer's attention, so no state should turn on it:
+the cause is not found. The tiny models show nothing of it, with a budget of 256 positions either, and Flash-Next was
+not tried. `TestPaged` meets it, because a paged chunk runs a pass in parts and asks only the last for the head: on
+that model its 2400-token case fails in passes of 128 (0.38 as one chunk, 0.0002 as two) and passed in passes of
+512.

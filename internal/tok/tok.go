@@ -38,6 +38,7 @@ type Tokenizer struct {
 	specials []string         // added tokens, longest first (all start with '<')
 	marks    bool             // the pretokenizer counts combining marks as letters, as the model's regex does
 	nfc      bool             // text is put in NFC first, the normalizer of tokenizer.json
+	whole    map[string]int32 // ignore_merges (Qwen4): a piece that is a vocab entry is that token; nil: the merges decide
 }
 
 // maxTokenID bounds the ids a tokenizer.json may use (the vocab tables are sized by the largest one).
@@ -62,6 +63,7 @@ func Load(dir string) (*Tokenizer, error) {
 			Type   string           `json:"type"`
 			Vocab  map[string]int32 `json:"vocab"`
 			Merges []mergePair      `json:"merges"`
+			Whole  bool             `json:"ignore_merges"`
 		} `json:"model"`
 	}
 	if err := json.Unmarshal(b, &tj); err != nil {
@@ -95,8 +97,14 @@ func Load(dir string) (*Tokenizer, error) {
 		return nil, fmt.Errorf("tokenizer.json: empty vocab")
 	}
 	t.pieces = make([][]byte, maxID+1)
+	if tj.Model.Whole {
+		t.whole = make(map[string]int32, len(tj.Model.Vocab))
+	}
 	for s, id := range tj.Model.Vocab {
 		t.pieces[id] = toBytes(s, dec)
+		if t.whole != nil {
+			t.whole[string(t.pieces[id])] = id
+		}
 	}
 	for i := 0; i < 256; i++ {
 		id, ok := tj.Model.Vocab[string(enc[i])]

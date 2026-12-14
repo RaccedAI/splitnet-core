@@ -2,11 +2,11 @@
 
 package ggml
 
-// qwen4exp (Qwen3.8-Flash-Next), following llama.cpp's src/models/qwen4exp.cpp (v0.9.0): the Qwen3.5 mixers and
-// experts, with hyper-connections in place of the layer norms (hc residual streams per token, each block reading a
-// gated mix of them and writing back with a weight per stream), a PLE n-gram embedding at one layer, and sparse
-// attention (QSA) on the full-attention layers: a token attends to the best blocks of its context, as an indexer
-// scores them, plus its own incomplete block.
+// qwen4exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B), following llama.cpp's src/models/qwen4exp.cpp (v0.9.0, the PLE's
+// conv as in v1.1.1): the Qwen3.5 mixers and experts, with hyper-connections in place of the layer norms (hc residual
+// streams per token, each block reading a gated mix of them and writing back with a weight per stream), a PLE n-gram
+// embedding at one layer, and sparse attention (QSA) on the full-attention layers: a token attends to the best blocks
+// of its context, as an indexer scores them, plus its own incomplete block.
 
 /*
 #include <string.h>
@@ -280,7 +280,10 @@ func (b *builder) hcCombine(res, out, inject tensor) tensor {
 }
 
 // ple is build_ple: the n-gram embedding, gated per stream against the residual, plus a depthwise causal conv over it
-// (dilated by the n-gram size), whose input history each lane's session keeps.
+// (dilated by the n-gram size), whose input history each lane's session keeps. The conv is an im2col and a matmul, as
+// llama.cpp v1.1.1 builds it. In v0.9.0 it was a sum of shifted copies, which is the same but for its rounding:
+// enough to move a pick of experts or of blocks in a long prompt (Qwen4-35B-A3B's logits by 0.6 after 279 tokens).
+// llama.cpp's versions after v1.1.1 use a direct depthwise conv where the backend has one.
 func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
 	ctx, hp, T := b.ctx, &b.c.hp, i64(b.T)
 	D, hc := i64(hp.embd), i64(hp.hc)
@@ -298,14 +301,8 @@ func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
 
 	kern, dil := hp.pleConvK, hp.pleNgram
 	hist := i64((kern - 1) * dil)
-	taps := make([]tensor, kern)
-	for k := range taps {
-		wk := C.ggml_reshape_1d(ctx, C.ggml_cont(ctx, C.ggml_view_2d(ctx, w.conv, 1, hcd, w.conv.nb[1], C.size_t(k)*w.conv.nb[0])), hcd)
-		if wk._type != C.GGML_TYPE_F32 {
-			wk = C.ggml_cast(ctx, wk, C.GGML_TYPE_F32)
-		}
-		taps[k] = wk
-	}
+	w3 := C.ggml_reshape_3d(ctx, w.conv, i64(kern), 1, hcd)            // a [kern, 1] kernel per channel
+	kshape := C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(kern), 1) // im2col reads its shape only
 	var convs []tensor
 	for _, ln := range b.lanes {
 		Tl, hs := i64(ln.T), ln.S.pleConv
@@ -318,18 +315,10 @@ func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
 		if ln.mk != nil { // a mark inside the pass: what a pass that ended there would leave the session
 			b.expand(C.ggml_cpy(ctx, past(ln.MarkAt), ln.mk.pleConv))
 		}
-		var conv tensor
-		for k, wk := range taps { // tap k reads (kern-1-k)*dil positions back
-			start := hist - i64((kern-1-k)*dil)
-			shifted := C.ggml_cont(ctx, C.ggml_transpose(ctx, C.ggml_view_3d(ctx, padded, Tl, hcd, 1, padded.nb[1], padded.nb[2], C.ggml_row_size(padded._type, start))))
-			term := C.ggml_mul(ctx, shifted, wk)
-			if conv == nil {
-				conv = term
-			} else {
-				conv = C.ggml_add(ctx, conv, term)
-			}
-		}
-		convs = append(convs, conv)
+		// each row's kern inputs, dil apart, side by side, times the channel's kernel
+		im := C.ggml_im2col(ctx, kshape, C.ggml_reshape_3d(ctx, padded, hist+Tl, 1, hcd), 1, 0, 0, 0, C.int(dil), 0, false, C.GGML_TYPE_F32)
+		y := C.ggml_mul_mat(ctx, w3, C.ggml_reshape_4d(ctx, im, i64(kern), Tl, hcd, 1)) // [1, Tl, hcd]
+		convs = append(convs, C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, y, 2, 1, 0, 3)), hcd, Tl, 1))
 	}
 	conv := C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_silu(ctx, b.cat(convs, 1))), D, hc, T)
 	return C.ggml_add(ctx, res, C.ggml_add(ctx, gated, conv))
