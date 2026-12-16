@@ -35,4 +35,16 @@ type Options struct {
 	// KV is the type of a session's key and value caches: "" for float16, llama.cpp's default too. "q8_0", 8 bits a
 	// value, is for measurements: on CUDA only float16 caches get the kernel that reads a token's picked rows alone.
 	KV string
+
+	// Window is how many rows a pass may leave pending (Step.Window), 2 to MaxWindow: the token a head sampled and
+	// its drafts of the tokens after it, of which a later pass keeps as many as were right (Session.Rollback). 0, the
+	// default, keeps none pending, and the chunk builds the graphs of one that never heard of windows.
+	Window int
+	// MTP names the model's MTP head, the GGUF file its repo publishes as mtp-*.gguf: the token embedding, the output
+	// layer and one more block, which guesses the token after next from the last block's output and the next token.
+	// A chunk with the output layer and a Window drafts with it (Chunk.Draft). "" loads none.
+	MTP string
 }
+
+// MaxWindow is the most rows a window holds: ggml keeps the experts' matmul on its kernel for single rows up to it.
+const MaxWindow = 8

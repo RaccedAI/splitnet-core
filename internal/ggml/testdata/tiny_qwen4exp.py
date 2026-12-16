@@ -7,15 +7,22 @@
 # looks at it. A third path gets the same weights in llama.cpp's merged layouts (attn_qkv_gate, ssm_beta_alpha,
 # hc_*_down_inject), stored as F32 since the merged parts' types differ.
 #
-#   python3 -m venv /tmp/v && /tmp/v/bin/pip install gguf numpy
-#   /tmp/v/bin/python tiny_qwen4exp.py ../../../models/Qwen3.5-0.8B-Q4_K_M/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf \
-#       ../../../models/tiny-qwen4exp/tiny-qwen4exp.gguf [../../../models/tiny-qwen4exp-merged/tiny-qwen4exp-merged.gguf]
+# With --mtp it writes, instead of those files, the model's MTP head next to each as mtp-<name>: the file that
+# convert_hf_to_gguf.py --mtp makes, as the model repos publish it (block_count one more, nextn_predict_layers 1, the
+# token embedding, the output layer, one full-attention block after the trunk and its nextn.* tensors, no PLE), with
+# the mixers' projections apart next to the first path (Qwen3.8-Flash-Next's) and merged next to the third (Qwen4's).
+# Its tensors are drawn after the trunk's, so the trunk's files come out the same with and without it.
+#
+#   uv run --with gguf --with numpy python3 tiny_qwen4exp.py ../../../models/Qwen3.5-0.8B-Q4_K_M/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf \
+#       ../../../models/tiny-qwen4exp/tiny-qwen4exp.gguf [../../../models/tiny-qwen4exp-merged/tiny-qwen4exp-merged.gguf] [--mtp]
+import os
 import sys
 
 import gguf
 import numpy as np
 
-src, out, merged_out = sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None
+args = [a for a in sys.argv[1:] if a != "--mtp"]
+src, out, merged_out = args[0], args[1], args[2] if len(args) > 2 else None
 rng = np.random.default_rng(42)
 A = "qwen4exp"
 L, D, H, KV, HD, NROT = 8, 128, 4, 2, 32, 16  # layers, hidden (4 PLE heads of 32, Q5_0's block), heads, kv heads, head size, rotary dims
@@ -35,7 +42,7 @@ reader = gguf.GGUFReader(src)
 VOCAB = len(reader.fields["tokenizer.ggml.tokens"].contents())
 
 
-def t(name, ne, kind="w", dtype=np.float32):
+def t(name, ne, kind="w", dtype=np.float32, into=tensors):
     """Adds tensor name of ggml shape ne: a matrix scaled by its fan-in, a norm gain near 1, or small values."""
     shape = tuple(reversed(ne))
     if kind == "norm":
@@ -49,7 +56,7 @@ def t(name, ne, kind="w", dtype=np.float32):
     a = a.astype(np.float32)
     if dtype == BF16:  # rounded now, so the merged copy's F32 holds the same values
         a = gguf.quants.dequantize(gguf.quants.quantize(a, BF16), BF16)
-    tensors[name] = (a, dtype)
+    into[name] = (a, dtype)
 
 
 hcd = HC * D
@@ -104,11 +111,46 @@ for il in range(L):
     t(p + "ffn_up_shexp.weight", [D, FS])
     t(p + "ffn_down_shexp.weight", [FS, D])
 
+# the MTP head: the trunk's embedding and output layer, a full-attention block at index L and what feeds and reads it
+mtp = {k: tensors[k] for k in ("output.weight", "token_embd.weight")}
+p = f"blk.{L}."
+for m in ("attn", "ffn"):
+    t(p + f"hc_{m}_norm.weight", [hcd], "norm", into=mtp)
+    t(p + f"hc_{m}_down.weight", [hcd, LR], into=mtp)
+    t(p + f"hc_{m}_inject.weight", [hcd, HC], "small", BF16, into=mtp)
+    t(p + f"hc_{m}_up.weight", [LR, hcd], into=mtp)
+t(p + "attn_q.weight", [D, HD * H * 2], into=mtp)
+t(p + "attn_k.weight", [D, HD * KV], into=mtp)
+t(p + "attn_v.weight", [D, HD * KV], into=mtp)
+t(p + "attn_output.weight", [HD * H, D], into=mtp)
+t(p + "attn_q_norm.weight", [HD], "norm", into=mtp)
+t(p + "attn_k_norm.weight", [HD], "norm", into=mtp)
+t(p + "indexer.q_proj.weight", [D, IH * ID], dtype=BF16, into=mtp)
+t(p + "indexer.k_proj.weight", [D, ID], dtype=BF16, into=mtp)
+t(p + "indexer.q_norm.weight", [ID], "norm", into=mtp)
+t(p + "indexer.k_norm.weight", [ID], "norm", into=mtp)
+t(p + "ffn_gate_inp.weight", [D, E], into=mtp)
+t(p + "ffn_gate_exps.weight", [D, FE, E], dtype=np.float16, into=mtp)
+t(p + "ffn_up_exps.weight", [D, FE, E], dtype=np.float16, into=mtp)
+t(p + "ffn_down_exps.weight", [FE, D, E], dtype=np.float16, into=mtp)
+t(p + "ffn_gate_inp_shexp.weight", [D], into=mtp)
+t(p + "ffn_gate_shexp.weight", [D, FS], into=mtp)
+t(p + "ffn_up_shexp.weight", [D, FS], into=mtp)
+t(p + "ffn_down_shexp.weight", [FS, D], into=mtp)
+t(p + "nextn.eh_proj.weight", [2 * D, D], into=mtp)
+t(p + "nextn.enorm.weight", [D], "norm", into=mtp)
+t(p + "nextn.hnorm.weight", [hcd], "norm", into=mtp)
+t(p + "nextn.hc_head_norm.weight", [hcd], "norm", into=mtp)
+t(p + "nextn.hc_head_down.weight", [hcd, LR], dtype=BF16, into=mtp)
+t(p + "nextn.hc_head_up.weight", [LR, hcd], dtype=BF16, into=mtp)
 
-def write(path, merged):
+
+def write(path, merged, head=False):
+    """Writes the model, or with head its MTP head alone."""
+    n = L + 1 if head else L
     w = gguf.GGUFWriter(path, A)
-    w.add_name("tiny random qwen4exp")
-    for k, v in [("block_count", L), ("context_length", 262144), ("embedding_length", D), ("attention.head_count", H),
+    w.add_name("tiny random qwen4exp" + (" MTP" if head else ""))
+    for k, v in [("block_count", n), ("context_length", 262144), ("embedding_length", D), ("attention.head_count", H),
                  ("attention.head_count_kv", KV), ("expert_count", E), ("expert_used_count", EU), ("attention.key_length", HD),
                  ("attention.value_length", HD), ("expert_feed_forward_length", FE), ("expert_shared_feed_forward_length", FS),
                  ("ssm.conv_kernel", CONVK), ("ssm.state_size", SK), ("ssm.group_count", HK), ("ssm.time_step_rank", HV),
@@ -117,19 +159,23 @@ def write(path, merged):
                  ("attention.indexer.key_length", ID), ("attention.indexer.top_k", TOPK), ("ple.ngram_size", NG),
                  ("ple.heads_per_ngram", HPN), ("ple.conv_kernel", PCK), ("ple.eos_token_id", 248044),
                  ("ple.image_token_id", 248056), ("embedding_length_per_layer_input", PHD)]:
-        w.add_key_value(f"{A}.{k}", v, U32)
+        if not head or not (k.startswith("ple.") or k == "embedding_length_per_layer_input"):  # the head reads no PLE
+            w.add_key_value(f"{A}.{k}", v, U32)
+    if head:
+        w.add_key_value(f"{A}.nextn_predict_layers", 1, U32)
     w.add_key_value(f"{A}.rope.freq_base", 1e7, gguf.GGUFValueType.FLOAT32)
     w.add_key_value(f"{A}.attention.layer_norm_rms_epsilon", 1e-6, gguf.GGUFValueType.FLOAT32)
     for k, v, ty in [("rope.dimension_sections", [3, 3, 2, 0], I32),
-                     ("attention.compress_ratios", [KPOOL if (i + 1) % 4 == 0 else 0 for i in range(L)], I32),
+                     ("attention.compress_ratios", [KPOOL if (i + 1) % 4 == 0 else 0 for i in range(L)] + [KPOOL] * (n - L), I32),
                      ("ple.layers", [1], I32),
                      ("ple.layer_multipliers", [23703573157769, 20109073645365, 8052911324071], U64),
                      ("ple.head_offsets", OFFS, U64), ("ple.head_vocab_sizes", SIZES, U64)]:
-        w.add_key_value(f"{A}.{k}", v, gguf.GGUFValueType.ARRAY, ty)
+        if not head or not k.startswith("ple."):
+            w.add_key_value(f"{A}.{k}", v, gguf.GGUFValueType.ARRAY, ty)
     for k, f in reader.fields.items():
         if k.startswith("tokenizer."):
             w.add_key_value(k, f.contents(), f.types[0], f.types[1] if len(f.types) > 1 else None)
-    ts = dict(tensors)
+    ts = dict(mtp if head else tensors)
     if merged:  # [first part's rows | second part's rows], as llama.cpp's create_merged reads them
         for name in list(ts):
             for a, b, m in [("attn_qkv", "attn_gate", "attn_qkv_gate"), ("ssm_beta", "ssm_alpha", "ssm_beta_alpha"),
@@ -149,6 +195,8 @@ def write(path, merged):
     w.close()
 
 
-write(out, False)
-if merged_out:
-    write(merged_out, True)
+for path, merged in [(out, False), (merged_out, True)]:
+    if path and "--mtp" in sys.argv:
+        write(os.path.join(os.path.dirname(path), "mtp-" + os.path.basename(path)), merged, True)
+    elif path:
+        write(path, merged)

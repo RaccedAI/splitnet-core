@@ -17,7 +17,9 @@ var errTooLarge = errors.New("session too large for this consumer's memory budge
 // pass is one forward a stage asks the worker for: T tokens of a session at pos, as ids on the chunk with the
 // embedding and as T*Hidden floats elsewhere. head asks the chunk with the output layer for the last row's candidates
 // (topK > 0) or logits; pos 0 starts the session afresh. mark is the row after which the pass takes a mark of the
-// session (0: none).
+// session (0: none). window leaves the rows pending (Request.Window), rows asks the head for every row's candidates,
+// and ids are the rows' tokens where the engine drafts and x is all the pass brings. A pass at a position before the
+// session's own rolls the session back to it first, which the engine takes among the rows its last pass left pending.
 type pass struct {
 	session  uint64
 	pos, T   int
@@ -27,6 +29,9 @@ type pass struct {
 	topK     int
 	maxToken int32
 	mark     int
+	window   bool
+	rows     bool
+	ids      []int32
 }
 
 // job is one call queued for the worker: a pass, (free) the release of pass.session, or (call) something else to do
@@ -243,7 +248,7 @@ func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
 		return nil, fmt.Errorf("unknown session %x at pos %d", p.session, p.pos)
 	case e.kept:
 		return nil, fmt.Errorf("session %x is kept, not running", p.session)
-	case e.s.Pos() != p.pos:
+	case e.s.Pos() != p.pos && eng.Rollback(e.s, p.pos) != nil: // not behind rows it left pending either
 		return nil, fmt.Errorf("session %x: expected pos %d, got %d", p.session, e.s.Pos(), p.pos)
 	}
 	// A live session says exactly what pos+T costs it (its cache grows in steps); a new one is counted by its
@@ -275,9 +280,10 @@ func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
 	} else {
 		tab.touch(e)
 	}
-	r := &Request{Session: e.s, Tokens: p.tokens, X: p.x, T: p.T, Head: p.head, MaxToken: p.maxToken, MarkAt: p.mark}
+	r := &Request{Session: e.s, Tokens: p.tokens, X: p.x, T: p.T, Head: p.head, MaxToken: p.maxToken, MarkAt: p.mark,
+		Window: p.window, IDs: p.ids}
 	if p.head {
-		r.TopK = p.topK // candidates only come from the head
+		r.TopK, r.Rows = p.topK, p.rows // candidates only come from the head
 	}
 	return r, nil
 }

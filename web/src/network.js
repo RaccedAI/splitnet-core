@@ -61,10 +61,11 @@ export function applyEvent(state, ev, now = Date.now()) {
 
 /**
  * activePath maps each chunk index of the latest trace step to the consumer that served it: the consumers the
- * session in flight is assigned to.
+ * session in flight is assigned to. A step without hops is a token that came with the one before it (a draft that was
+ * right), so the latest step that has some says it.
  */
 export function activePath(steps) {
-  return new Map((steps.at(-1)?.hops ?? []).map(h => [h.chunk, h.consumer]))
+  return new Map((steps.findLast(s => s.hops?.length)?.hops ?? []).map(h => [h.chunk, h.consumer]))
 }
 
 /**

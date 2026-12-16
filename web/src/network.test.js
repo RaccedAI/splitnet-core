@@ -75,6 +75,7 @@ test('activePath: chunk index -> consumer of the latest step', () => {
     { hops: [{ chunk: 0, consumer: 'a' }, { chunk: 1, consumer: 'b' }] }, // a restarted session on a 2-chunk path
   ]
   assert.deepEqual([...activePath(steps)], [[0, 'a'], [1, 'b']])
+  assert.deepEqual([...activePath([...steps, { hops: [] }, {}])], [[0, 'a'], [1, 'b']], 'tokens that came with the one before')
   assert.equal(activePath([]).size, 0)
 })
 

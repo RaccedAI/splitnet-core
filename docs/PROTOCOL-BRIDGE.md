@@ -95,7 +95,8 @@ can be continued from: `Marks`, the marked positions that every stage holds, and
 stopped at (0 when they differ). A position counts the tokens the stages have run. The token the head reported last
 has not run, so after `stop` or `length` `End` is one less than the prompt and the sampled tokens together. A session
 that was kept while it still generated may have run past the tokens its server read, and its `End` is then of no use.
-Every consumer of the path must keep sessions (`Info.Keep`).
+Every consumer of the path must keep sessions (`Info.Keep`). The bridge tells the stages where the tokens its head
+reported end (`Keep.Pos`), which is where a stage that ran a window last stops.
 
 To continue, `Run` again with the same `Session`, `At` one of those positions and `Tokens` the ones from position `At`
 on. It runs on the same consumers, and `Next` counts from 0 again. `RunArgs.Marks` asks every stage to mark its state
@@ -149,7 +150,8 @@ vocabulary or `ConfigHash`.
 layer 0), `HasHead` (it has the last layer), `MaxSessions`, `ServesFiles`, `Seed` (files only: no sessions), `Arch`,
 `Context`, `Experts`, `ExpertsUsed`, `Encs` (the encodings of hidden states it reads besides raw, a bit each, bit 7 when
 it reads as many rows as a frame holds in its encoding, where an older consumer stops at what fits raw, and bit 6 when
-it marks its state at a row inside a pass) and `Keep` (the sessions it keeps). `ID`, `Key`, `Addr` and `Host` are the
+it marks its state at a row inside a pass), `Keep` (the sessions it keeps) and `Window` (the rows of a pass it keeps
+pending, 0 from a consumer that keeps none: `-draft 0`, no MTP head beside its model, or built before windows). `ID`, `Key`, `Addr` and `Host` are the
 bridge's to fill in, from the connection.
 
 **Messages.**
@@ -164,7 +166,7 @@ bridge's to fill in, from the connection.
 | Consumer | `Progress{Session, Pos}` | The head: a pass of the prompt went through |
 | Consumer | `Token{Session, Step, ID, Why, Hops}` | The head: a sampled token. `Why` on the last one: `stop` or `length` |
 | Consumer | `Fail{Session, Err}` | It cannot go on with the session, or dropped the state it kept |
-| Bridge | `Keep{Session}` | Stop the run and keep the state. Answered with `Kept` |
+| Bridge | `Keep{Session, Pos}` | Stop the run and keep the state, at `Pos` when it is not 0 and the stage's last pass was a window that reaches back there: the position the session's reported tokens end at. Answered with `Kept` |
 | Consumer | `Kept{Session, Pos, Marks, Err}` | Where its state is and which marks it holds; or why it keeps nothing (`Err`) |
 | Bridge | `End{Session}` | The session is over: release its state |
 | Consumer | `Links{RTT}` | The round trips of its direct links that are up, by peer. It replaces the report before |
@@ -181,10 +183,13 @@ bridge's to fill in, from the connection.
    on, as that stage sends them and as the next one counts them, which is as raw rows unless its `Encs` has bit 7; a
    path of one stage hands on none), `Enc` (how it sends hidden states: `-hidden`, or raw when `Succ` does not read
    that), `Sampling` (the head's), `Inner` (every stage says bit 6 of `Encs`: the first stage then ends no pass at a
-   mark), and `At`, `Marks` and `Run` (see Keep). It also sends a `Link` to both ends of
-   every edge that can have one.
+   mark), `Window` (the least `Info.Window` of the path's stages, 0 when one keeps no rows pending: a head sends
+   guesses with its tokens only on a path with one), and `At`, `Marks` and `Run` (see Keep). It also sends a `Link` to
+   both ends of every edge that can have one.
 2. When every stage has answered `Assigned`, the first one gets the prompt: a `Relay` without `From`, holding a frame
-   of token ids at position `At`. So no frame reaches a stage before its `Assign`.
+   of token ids at position `At`. So no frame reaches a stage before its `Assign`. On a path of several stages with a
+   `Window`, the head gets the same frame, before the first stage does: its guesses read the tokens of the rows it
+   runs.
 3. The stages run the session among themselves ([PROTOCOL-CONSUMER.md](PROTOCOL-CONSUMER.md)). The bridge passes on
    the frames they give it, and takes the head's `Progress` and `Token` for the server's `Next`.
 4. The bridge ends it with `End` to every stage: freed, lost or failed. Or it sends `Keep`, waits up to 10 s for every

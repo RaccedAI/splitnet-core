@@ -112,3 +112,38 @@ func TestTruncated(t *testing.T) {
 		}
 	}
 }
+
+// A model's MTP head lies beside it as mtp-*.gguf: Find takes the model's file all the same, FindMTP the head's, of
+// which there may be one, and the head reads as the model's layers with one block more that no chunk takes.
+func TestFindMTP(t *testing.T) {
+	head := filepath.Join(filepath.Dir(tiny), "mtp-tiny-qwen4exp.gguf")
+	if _, err := os.Stat(head); err != nil {
+		t.Skip("needs " + head)
+	}
+	if p, err := Find(filepath.Dir(tiny)); err != nil || p != tiny {
+		t.Errorf("the model beside its head: %q, %v", p, err)
+	}
+	for _, from := range []string{tiny, filepath.Dir(tiny)} {
+		if p, err := FindMTP(from); err != nil || p != head {
+			t.Errorf("the head beside %s: %q, %v", from, p, err)
+		}
+	}
+	f, err := Open(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.NLayers != 8 || f.MTP != 1 || f.PLE != -1 || Keep("blk.8.attn_q.weight", 0, 8, f.NLayers, f.Tied, f.PLE) {
+		t.Errorf("the head reads as %d layers and %d MTP blocks with the PLE at %d, or a chunk takes its block", f.NLayers, f.MTP, f.PLE)
+	}
+	dir := t.TempDir()
+	if p, err := FindMTP(dir); p != "" || err != nil {
+		t.Errorf("a directory without a head: %q, %v", p, err)
+	}
+	for _, name := range []string{"mtp-a-Q4_0.gguf", "mtp-a-Q8_0.gguf"} {
+		os.WriteFile(filepath.Join(dir, name), nil, 0o644)
+	}
+	if p, err := FindMTP(dir); err == nil {
+		t.Errorf("two heads, and it took %q", p)
+	}
+}

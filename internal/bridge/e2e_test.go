@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +75,48 @@ func (e *echoEngine) Steer(s wire.Steer) error {
 type echoSession struct {
 	mu       sync.Mutex
 	pos, run int
+	runs     []int // after a pass that left its rows pending: its running value before the pass and after each row
+}
+
+// Rollback takes a position among the rows the session's last pass left pending, or the one before them.
+func (e *echoEngine) Rollback(s cons.Session, pos int) error {
+	es := s.(*echoSession)
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	switch back := es.pos - pos; {
+	case back == 0:
+	case back < 0 || back >= len(es.runs):
+		return errors.New("echo: no such position among the rows pending")
+	default:
+		es.runs = es.runs[:len(es.runs)-back]
+		es.pos, es.run = pos, es.runs[len(es.runs)-1]
+	}
+	return nil
+}
+
+// echoDrafter is an echo engine that drafts: its guesses of the tokens after a position are the tokens truth holds
+// there, which a test knows from a run without guesses, or others where wrong says so.
+type echoDrafter struct {
+	*echoEngine
+	truth []int32
+	wrong func(pos int) bool
+	asked atomic.Int32
+}
+
+func (d *echoDrafter) Draft(s cons.Session, pos int, token int32, n int) ([]int32, error) {
+	if err := d.Rollback(s, pos); err != nil {
+		return nil, err
+	}
+	d.asked.Add(1)
+	var out []int32
+	for p := pos + 1; p <= pos+n && p < len(d.truth); p++ {
+		g := d.truth[p]
+		if d.wrong != nil && d.wrong(p) {
+			g = (g + 1) % e2eVocab
+		}
+		out = append(out, g)
+	}
+	return out, nil
 }
 
 type echoMark struct {
@@ -118,6 +161,8 @@ func (e *echoEngine) Forward(batch []*cons.Request) error {
 		s.mu.Lock()
 		start := s.pos
 		s.pos += r.T
+		runs := make([]int, 1, r.T+1)
+		runs[0] = s.run
 		if r.MarkAt > 0 && !e.memory {
 			r.Mark = &echoMark{s: s, pos: start + r.MarkAt}
 		}
@@ -132,6 +177,12 @@ func (e *echoEngine) Forward(batch []*cons.Request) error {
 			}
 			row = func(i int) float32 { return folded[i] }
 		}
+		for i := range r.T {
+			runs = append(runs, int(row(i)))
+		}
+		if s.runs = nil; r.Window {
+			s.runs = runs
+		}
 		s.mu.Unlock()
 		if !e.inf.HasHead {
 			r.Hidden = make([]float32, r.T*e.inf.Hidden)
@@ -145,25 +196,30 @@ func (e *echoEngine) Forward(batch []*cons.Request) error {
 		if !r.Head {
 			continue
 		}
-		v := row(r.T - 1)
-		logits := make([]float32, e2eVocab)
-		for i := range logits {
-			logits[i] = -float32(math.Abs(float64(float32(i) - v)))
+		first := r.T - 1 // the rows it answers for: the last, or every one
+		if r.Rows {
+			first = 0
 		}
-		if r.TopK == 0 {
-			r.Logits = logits
-			continue
-		}
-		var ids []int32
-		for i := range logits {
-			if r.MaxToken == 0 || int32(i) < r.MaxToken {
-				ids = append(ids, int32(i))
+		for at := first; at < r.T; at++ {
+			v := row(at)
+			logits := make([]float32, e2eVocab)
+			for i := range logits {
+				logits[i] = -float32(math.Abs(float64(float32(i) - v)))
 			}
-		}
-		sort.SliceStable(ids, func(a, b int) bool { return logits[ids[a]] > logits[ids[b]] })
-		r.TopIDs = ids[:min(r.TopK, len(ids))]
-		for _, id := range r.TopIDs {
-			r.TopLogits = append(r.TopLogits, logits[id])
+			if r.TopK == 0 {
+				r.Logits = append(r.Logits, logits...)
+				continue
+			}
+			var ids []int32
+			for i := range logits {
+				if r.MaxToken == 0 || int32(i) < r.MaxToken {
+					ids = append(ids, int32(i))
+				}
+			}
+			sort.SliceStable(ids, func(a, b int) bool { return logits[ids[a]] > logits[ids[b]] })
+			for _, id := range ids[:min(r.TopK, len(ids))] {
+				r.TopIDs, r.TopLogits = append(r.TopIDs, id), append(r.TopLogits, logits[id])
+			}
 		}
 	}
 	return nil
@@ -298,9 +354,21 @@ func wide(hidden int) consumerOpt {
 func plain(s *setup) { s.cfg.Engine = struct{ cons.Engine }{s.eng} }
 
 // dense has the consumer say the model has no routed experts.
-func dense(s *setup)                   { s.cfg.Info.Experts, s.cfg.Info.ExpertsUsed = 0, 0 }
-func maxSessions(n int) consumerOpt    { return func(s *setup) { s.cfg.MaxSessions = n } }
-func keeps(n int) consumerOpt          { return func(s *setup) { s.cfg.KeepSessions, s.eng.memory = n, true } }
+func dense(s *setup)                { s.cfg.Info.Experts, s.cfg.Info.ExpertsUsed = 0, 0 }
+func maxSessions(n int) consumerOpt { return func(s *setup) { s.cfg.MaxSessions = n } }
+func keeps(n int) consumerOpt       { return func(s *setup) { s.cfg.KeepSessions, s.eng.memory = n, true } }
+
+// windows has the consumer keep passes of up to rows rows pending.
+func windows(rows int) consumerOpt { return func(s *setup) { s.cfg.Window = rows } }
+
+// drafts has the consumer, a head, guess n tokens after each it samples, as d does (the consumer's own engine drafts
+// for it).
+func drafts(n int, d *echoDrafter) consumerOpt {
+	return func(s *setup) {
+		d.echoEngine = s.eng
+		s.cfg.Engine, s.cfg.Window, s.cfg.Draft = d, n+1, n
+	}
+}
 func slow(d time.Duration) consumerOpt { return func(s *setup) { s.eng.delay = d } }
 
 func echoInfo(name string, l0, l1 int) wire.Info {
@@ -1223,4 +1291,81 @@ func TestKeepInnerMark(t *testing.T) {
 	}
 	cont.free()
 	fresh.free()
+}
+
+// TestWindows runs a ring of three whose stages all keep rows pending and whose head drafts: each token it samples
+// goes round with its guesses of the next ones as one pass, and the session gives the tokens of a ring that sends one
+// token a trip, whether the guesses are right or wrong, in fewer trips when some are right. Every stage folds every
+// row it runs into what it hands on, so a row that ran a wrong guess would show in every token after it. Kept, the
+// session's stages are all where its tokens end, and it continues from there as a fresh one fed all of them does. A
+// stage that keeps no rows pending turns the guessing off for the path.
+func TestWindows(t *testing.T) {
+	prompt := []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3}
+	const maxNew = 26
+	ring := func(d *echoDrafter, middle ...consumerOpt) (*network, *rpc.Client) {
+		n := newNetwork(t, func(c *Config) { c.Pass = 4 })
+		n.startConsumer("a", 0, 8, keeps(2), windows(4))
+		n.startConsumer("b", 8, 16, append([]consumerOpt{keeps(2)}, middle...)...)
+		if d == nil {
+			n.startConsumer("c", 16, 24, keeps(2), windows(4))
+		} else {
+			n.startConsumer("c", 16, 24, keeps(2), drafts(3, d))
+		}
+		n.awaitComplete(true)
+		return n, n.server("s")
+	}
+	_, srv := ring(nil, windows(4)) // every stage takes windows, and no head sends one
+	plain := runOut(t, srv, 1, 0, prompt, nil, maxNew)
+	want := plain.ids()
+	truth := append(slices.Clone(prompt), want...)
+	end := len(prompt) + maxNew - 1
+	if rep, err := plain.keep(); err != nil || rep.End != end {
+		t.Fatalf("kept without guesses: %+v, %v", rep, err)
+	}
+	rest := []int32{want[maxNew-1], 7, 7, 2}
+	then := runOut(t, srv, 1, end, rest, nil, 3).ids()
+	trips := func(s *session) (n int) { // passes of the first stage after the prompt's
+		for _, tk := range s.got[1:] {
+			for _, h := range tk.Hops {
+				if h.Index == 0 {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	if n := trips(plain); n != maxNew-1 {
+		t.Fatalf("%d trips for %d tokens without guesses", n, maxNew-1)
+	}
+	for _, c := range []struct {
+		name  string
+		wrong func(pos int) bool
+		trips int
+	}{
+		{"every guess right", nil, 7},
+		{"every guess wrong", func(int) bool { return true }, maxNew - 1},
+		{"some wrong", func(pos int) bool { return pos%3 == 0 }, 0},
+		{"others wrong", func(pos int) bool { return pos%5 == 2 || pos%7 == 1 }, 0},
+	} {
+		d := &echoDrafter{truth: truth, wrong: c.wrong}
+		_, srv := ring(d, windows(4))
+		s := runOut(t, srv, 1, 0, prompt, nil, maxNew)
+		if !slices.Equal(s.ids(), want) {
+			t.Errorf("%s: tokens %v, without guesses %v", c.name, s.ids(), want)
+		}
+		if n := trips(s); c.trips > 0 && n != c.trips || n >= maxNew || d.asked.Load() == 0 {
+			t.Errorf("%s: %d trips after the prompt's, %d calls for guesses", c.name, n, d.asked.Load())
+		}
+		if rep, err := s.keep(); err != nil || rep.End != end {
+			t.Fatalf("%s: kept: %+v, %v; its tokens end at %d", c.name, rep, err, end)
+		}
+		if cont := runOut(t, srv, 1, end, rest, nil, 3).ids(); !slices.Equal(cont, then) {
+			t.Errorf("%s: continued from its end: %v, without guesses: %v", c.name, cont, then)
+		}
+	}
+	d := &echoDrafter{truth: truth}
+	_, srv = ring(d) // the middle stage keeps no rows pending
+	if s := runOut(t, srv, 1, 0, prompt, nil, maxNew); !slices.Equal(s.ids(), want) || trips(s) != maxNew-1 || d.asked.Load() != 0 {
+		t.Errorf("with a stage that keeps no rows pending: %d trips and %d calls for guesses; tokens %v, want %v", trips(s), d.asked.Load(), s.ids(), want)
+	}
 }

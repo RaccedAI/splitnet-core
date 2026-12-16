@@ -70,6 +70,7 @@ func readQwen4exp(r *reader, hp *hparams) {
 		for il := range hp.qsa {
 			hp.qsa[il] = il < len(ratios) && ratios[il] > 0
 		}
+		hp.mtpQSA = len(ratios) > hp.nLayer && ratios[hp.nLayer] > 0
 	}
 	layers := r.ints("ple.layers", true)
 	if len(layers) == 0 || r.err != nil {
@@ -206,10 +207,13 @@ func (b *builder) buildHC(x tensor) tensor {
 	for i := range c.layers {
 		res = b.layerHC(i, res, i == len(c.layers)-1)
 	}
+	if b.catchUp { // the MTP head's block, over every row
+		b.mtpRows(res)
+	}
 	if !b.head {
 		return C.ggml_reshape_2d(ctx, res, D*hc, i64(T))
 	}
-	mixed, _ := b.hcMix(res, &c.hcHead, false) // the final mixer is the output norm
+	mixed, _ := b.hcMix(b.headRows(res, 2), &c.hcHead, false) // the final mixer is the output norm
 	return C.ggml_mul_mat(ctx, c.output, mixed)
 }
 
@@ -306,14 +310,21 @@ func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
 	var convs []tensor
 	for _, ln := range b.lanes {
 		Tl, hs := i64(ln.T), ln.S.pleConv
-		padded := C.ggml_concat(ctx, C.ggml_reshape_3d(ctx, hs, hist, hcd, 1), C.ggml_transpose(ctx, C.ggml_reshape_3d(ctx, b.cols(normalized, ln, 1), hcd, Tl, 1)), 0)
-		// past is the conv's history once it has taken rows of the lane's
-		past := func(rows int) tensor {
-			return C.ggml_view_3d(ctx, padded, hist, hcd, 1, padded.nb[1], padded.nb[2], C.ggml_row_size(padded._type, i64(rows)))
+		var padded tensor                  // the conv's input: its history, then the lane's rows, [hist+Tl, hcd, 1]
+		var past func(rows int, to tensor) // writes a state the conv's history once it has taken rows of the lane's
+		if b.c.window == 0 {
+			padded = C.ggml_concat(ctx, C.ggml_reshape_3d(ctx, hs, hist, hcd, 1), C.ggml_transpose(ctx, C.ggml_reshape_3d(ctx, b.cols(normalized, ln, 1), hcd, Tl, 1)), 0)
+			past = func(rows int, to tensor) {
+				b.expand(C.ggml_cpy(ctx, C.ggml_view_3d(ctx, padded, hist, hcd, 1, padded.nb[1], padded.nb[2], C.ggml_row_size(padded._type, i64(rows))), to))
+			}
+		} else { // columns, read behind the pending rows the session keeps, as the delta net's conv history is
+			cols := C.ggml_concat(ctx, C.ggml_get_rows(ctx, hs, ln.repColsP), b.cols(normalized, ln, 1), 1) // [hcd, hist+Tl]
+			padded = C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, cols)), hist+Tl, hcd, 1)
+			past = func(rows int, to tensor) { b.storeCols(cols, rows, hist, to, ln.Window && to == hs) }
 		}
-		b.expand(C.ggml_cpy(ctx, past(ln.T), hs))
+		past(ln.T, hs)
 		if ln.mk != nil { // a mark inside the pass: what a pass that ended there would leave the session
-			b.expand(C.ggml_cpy(ctx, past(ln.MarkAt), ln.mk.pleConv))
+			past(ln.MarkAt, ln.mk.pleConv)
 		}
 		// each row's kern inputs, dil apart, side by side, times the channel's kernel
 		im := C.ggml_im2col(ctx, kshape, C.ggml_reshape_3d(ctx, padded, hist+Tl, 1, hcd), 1, 0, 0, 0, C.int(dil), 0, false, C.GGML_TYPE_F32)
@@ -331,7 +342,7 @@ func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
 // reads no key of the context but the pooled ones its tokens score. keyPlan says which of this a pass does.
 type keyPlan struct {
 	n      int  // the pooled keys its tokens score, padded (poolRows); 0: the lane attends densely, and the rest is unset
-	ring   bool // one token of a session that is sparse already: the pass's graph serves the next token too (sparseMask)
+	ring   bool // one token of a session that is sparse already: the pass's graph serves the next token too (sparseMask); in a chunk with a window, as many rows as a window holds or a few more (sparseMaskW)
 	dense  bool // the session was dense so far: the raw keys it holds are its positions' rows of idx, else the open block's
 	held   int  // raw keys it holds that are in no pooled block yet; the pass's own follow them
 	blocks int  // blocks the pass pools from those, into rows first, first+1, ... of the pooled keys
@@ -373,6 +384,11 @@ func (c *Chunk) qsaPlan(pos, T int) (p keyPlan) {
 	switch {
 	case !c.sparse(pos):
 		p.dense, p.held, p.first = true, pos, 0
+	case c.window > 0 && T <= c.ringRows()-kp+1:
+		// every block one of the rows may complete, whatever the session's position: a graph for T rows serves the next
+		// T, as a single token's does without a window
+		p.ring, p.blocks = true, (T+kp-1)/kp
+		return p
 	case T == 1:
 		p.ring, p.blocks = true, 1
 		return p
@@ -406,12 +422,17 @@ type qsaInputs struct {
 	keyPlan          // as the graph was built for: of a graph that is rerun only n, ring, dense, held, blocks and left hold
 	blockPos  tensor // where each pooled block's key is rotated to: its first position, in each M-RoPE section
 	blockRows tensor // i64: the rows of the pooled keys the pass's blocks go to
-	slotRow   tensor // i64 [1], ring: the row of the open block the token's key goes to
+	slotRow   tensor // i64 [1], ring: the row of the open block the token's key goes to; with a window, [T]: each row's place among the last positions' keys
 	poolMask  tensor // f16 [n, T]: 0 where a token sees a block, -inf elsewhere and on the padding
 	keep      tensor // f16 [kvLen]: zeros, the mask value of every cell a token keeps
 	cells     tensor // [kpool, n]: each block's positions, past the last cell for the padding
 	tail      tensor // [kpool-1, T]: each token's positions in its incomplete block, padded with one past the last
 	weights   tensor // the indexer heads' weights, all 1/sqrt(idxDim)
+
+	// with a window, where raw keys are kept by position (state.open): the places of the keys of the blocks a ring pass
+	// may complete (i32), of the keys another pass holds from before (i32) and of its own last ones (i64), and of the
+	// keys of a mark's open block (i64)
+	blockSlots, heldSlots, tailSlots, markSlots tensor
 }
 
 func (b *builder) newQSAInputs(ln *lane) *qsaInputs {
@@ -424,6 +445,18 @@ func (b *builder) newQSAInputs(ln *lane) *qsaInputs {
 	if q.ring {
 		q.slotRow = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I64, 1))
 	}
+	if w := b.c.window > 0; w && q.ring {
+		q.slotRow = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I64, T))
+		q.blockSlots = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(hp.kpool*q.blocks)))
+	} else if w {
+		if q.held > 0 && !q.dense {
+			q.heldSlots = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(q.held)))
+		}
+		q.tailSlots = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I64, i64(min(q.held+ln.T, b.c.ringRows()))))
+		if _, _, n := b.c.markKeys(ln.pos, ln.T, ln.MarkAt); ln.mk != nil && n > 0 {
+			q.markSlots = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I64, i64(n)))
+		}
+	}
 	q.poolMask = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F16, i64(q.n), T))
 	q.cells = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, i64(hp.kpool), i64(q.n)))
 	q.tail = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, i64(hp.kpool-1), T))
@@ -434,14 +467,16 @@ func (b *builder) newQSAInputs(ln *lane) *qsaInputs {
 	return q
 }
 
-// set fills the inputs of T tokens from position pos0, as llama.cpp's set_input_kpool does for one sequence: block j
-// holds positions [kpool*j, kpool*j+kpool); a token at p sees the blocks that end at or before p, and its tail is p
-// and the positions before it in its own block, (p+1)%kpool of them. Cells at or past n, the mask's length, are
-// skipped by top_k_mask: they pad the padded blocks and tails. The blocks the pass pools go to their rows, each
-// rotated to its first position; where they go is all that a rerun graph's plan says anew.
-func (q *qsaInputs) set(c *Chunk, pos0, T, n int) {
+// set fills the inputs of the lane's T tokens from its position pos0, as llama.cpp's set_input_kpool does for one
+// sequence: block j holds positions [kpool*j, kpool*j+kpool); a token at p sees the blocks that end at or before p, and
+// its tail is p and the positions before it in its own block, (p+1)%kpool of them. Cells at or past n, the mask's
+// length, are skipped by top_k_mask: they pad the padded blocks and tails. The blocks the pass pools go to their rows,
+// each rotated to its first position; where they go is all that a rerun graph's plan says anew.
+func (q *qsaInputs) set(c *Chunk, ln *lane, n int) {
+	pos0, T := ln.pos, ln.T
 	kp, nb, npool, sentinel := c.hp.kpool, (pos0+T)/c.hp.kpool, q.n, int32(n)
-	if p := c.qsaPlan(pos0, T); q.blocks > 0 {
+	p := c.qsaPlan(pos0, T)
+	if q.blocks > 0 {
 		bpos, rows := make([]int32, 4*q.blocks), make([]int64, q.blocks)
 		for i := range bpos {
 			bpos[i] = int32(kp * (p.first + i%q.blocks))
@@ -451,8 +486,37 @@ func (q *qsaInputs) set(c *Chunk, pos0, T, n int) {
 		}
 		setInput(q.blockPos, bpos)
 		setInput(q.blockRows, rows)
-		if q.ring {
-			setInput(q.slotRow, []int64{int64(p.slot)})
+	}
+	R := c.ringRows()
+	place := func(first, n int) []int64 { // where the raw keys of n positions from first are kept, with a window
+		out := make([]int64, n)
+		for i := range out {
+			out[i] = int64((first + i) % R)
+		}
+		return out
+	}
+	place32 := func(first, n int) []int32 {
+		out := make([]int32, n)
+		for i, v := range place(first, n) {
+			out[i] = int32(v)
+		}
+		return out
+	}
+	switch {
+	case q.ring && q.blockSlots != nil:
+		setInput(q.slotRow, place(pos0, T))
+		setInput(q.blockSlots, place32(kp*p.first, kp*q.blocks))
+	case q.ring:
+		setInput(q.slotRow, []int64{int64(p.slot)})
+	case q.tailSlots != nil:
+		if q.heldSlots != nil {
+			setInput(q.heldSlots, place32(pos0-q.held, q.held))
+		}
+		tail := int(q.tailSlots.ne[0])
+		setInput(q.tailSlots, place(pos0+T-tail, tail))
+		if q.markSlots != nil {
+			m := pos0 + ln.MarkAt
+			setInput(q.markSlots, place(m-m%kp, m%kp))
 		}
 	}
 	cells := make([]int32, kp*npool)
@@ -525,7 +589,10 @@ func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) te
 		b.setRows(s.idx[i], kl, ln.rows)
 		return ln.mask
 	}
-	open, pooled := s.open[i], s.pooled[i]
+	if b.c.window > 0 {
+		return b.pick(i, ln, b.sparseBlocksW(i, L, ln, kl), L, queries)
+	}
+	open := s.open[i]
 	var blocks tensor // [d, kpool, q.blocks]
 	if q.ring {
 		b.setRows(open, kl, q.slotRow)
@@ -556,6 +623,14 @@ func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) te
 			}
 		}
 	}
+	return b.pick(i, ln, blocks, L, queries)
+}
+
+// pick stores the pooled keys of the blocks a lane's pass completes ([idxDim, kpool, blocks] raw keys, nil for none)
+// and returns the lane's mask: for each of its tokens the cells of the blocks that score best, and its tail.
+func (b *builder) pick(i int, ln *lane, blocks tensor, L *layer, queries tensor) tensor {
+	ctx, hp, q, pooled := b.ctx, &b.c.hp, ln.qsa, ln.S.pooled[i]
+	d := i64(hp.idxDim)
 	if blocks != nil {
 		b.setRows(pooled, b.pooledKeys(L, blocks, q.blockPos), q.blockRows)
 	}
@@ -566,4 +641,60 @@ func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) te
 	score := C.ggml_lightning_indexer(ctx, b.cols(queries, ln, 2), k, q.weights, q.poolMask) // [n, T]
 	top := C.ggml_top_k(ctx, score, C.int(min(q.n, hp.idxTop)))
 	return C.ggml_top_k_mask(ctx, q.keep, top, score, q.cells, q.tail)
+}
+
+// sparseBlocksW is a sparse lane's bookkeeping of raw indexer keys in a chunk with a window, where a session keeps
+// those of its last positions each at its position's place (state.open, ringRows of them) and not the open block's
+// alone: a row that a rollback drops is then written over like its rows of the caches, and the keys of the block it
+// was in are still there. It returns the raw keys of the blocks the lane's pass completes, for pick.
+//
+// A pass of up to a window's rows (ring) writes its keys to their places and pools, from their places, every block
+// that one of its rows may complete: (T+kpool-1)/kpool of them from the block of its first row, whatever the
+// position, so its graph serves the next such pass. A block among them that is not complete gets the key of nothing,
+// in a row no token sees until the pass that completes it has written it again, as without a window.
+//
+// Any other pass pools as without a window, from the keys it holds from before (its positions' rows while the session
+// was dense, else read from their places) and its own, and leaves the last of them at their places. A window that
+// turns its session sparse also stores its raw keys by position, where a pass after a rollback into the dense
+// positions looks for them.
+func (b *builder) sparseBlocksW(i int, L *layer, ln *lane, kl tensor) (blocks tensor) {
+	ctx, hp, s, q := b.ctx, &b.c.hp, ln.S, ln.qsa
+	d, kp, ring := i64(hp.idxDim), i64(hp.kpool), s.open[i]
+	f32 := func(t tensor) tensor { return C.ggml_cast(ctx, t, C.GGML_TYPE_F32) }
+	if q.ring {
+		held := C.ggml_set_rows(ctx, ring, C.ggml_reshape_2d(ctx, kl, d, i64(ln.T)), q.slotRow) // the keys, with the lane's among them
+		b.expand(held)
+		if ln.mk != nil { // a mark inside the pass: the keys of its open block are among these
+			b.expand(C.ggml_cpy(ctx, held, ln.mk.open[i]))
+		}
+		return C.ggml_reshape_3d(ctx, C.ggml_get_rows(ctx, held, q.blockSlots), d, kp, i64(q.blocks))
+	}
+	in := C.ggml_cast(ctx, kl, idxType) // rounded as stored keys are: llama.cpp pools a pass's own keys from its cache too
+	switch {
+	case q.dense && q.held > 0:
+		in = C.ggml_concat(ctx, C.ggml_view_2d(ctx, s.idx[i], d, i64(q.held), s.idx[i].nb[1], 0), in, 1)
+	case q.held > 0:
+		in = C.ggml_concat(ctx, C.ggml_cast(ctx, C.ggml_get_rows(ctx, ring, q.heldSlots), idxType), in, 1)
+	}
+	if q.blocks > 0 {
+		blocks = C.ggml_view_3d(ctx, in, d, kp, i64(q.blocks), in.nb[1], C.size_t(kp)*in.nb[1], 0)
+		b.expand(blocks) // the keys held from before are read before the pass's own take places
+	}
+	raw, col, n := b.c.markKeys(ln.pos, ln.T, ln.MarkAt)
+	if ln.mk == nil {
+		raw, n = 0, 0
+	}
+	if ln.Window && q.dense { // a rollback may leave the session dense again
+		raw = min(ln.T, b.c.sparseFrom()-ln.pos)
+	}
+	if raw > 0 {
+		b.setRows(s.idx[i], C.ggml_view_2d(ctx, kl, d, i64(raw), kl.nb[1], 0), C.ggml_view_1d(ctx, ln.rows, i64(raw), 0))
+	}
+	if n > 0 {
+		at := C.ggml_view_2d(ctx, in, d, i64(n), in.nb[1], C.size_t(col)*in.nb[1])
+		b.expand(C.ggml_set_rows(ctx, ln.mk.open[i], f32(at), q.markSlots))
+	}
+	tail := q.tailSlots.ne[0]
+	b.expand(C.ggml_set_rows(ctx, ring, f32(C.ggml_view_2d(ctx, in, d, tail, in.nb[1], C.size_t(in.ne[1]-tail)*in.nb[1])), q.tailSlots))
+	return blocks
 }

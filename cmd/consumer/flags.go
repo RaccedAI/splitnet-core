@@ -5,7 +5,25 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"splitmeshai/internal/gguf"
 )
+
+// defaultDraft is -draft when the command line does not set it: 3 guesses on a consumer that loads its weights, where
+// the model's MTP head is beside the model (mtp-*.gguf) or -mtp names one; else none. A model without a head cannot
+// draft, and a window would only change how its passes are built.
+func defaultDraft(model, mtp string, seed bool) int {
+	if seed {
+		return 0
+	}
+	if mtp != "" {
+		return 3
+	}
+	if head, err := gguf.FindMTP(model); err == nil && head != "" {
+		return 3
+	}
+	return 0
+}
 
 // parseLayers reads "a:b"; "" gives -1, -1: a chunk file's own range, else every layer.
 func parseLayers(s string) (int, int, error) {

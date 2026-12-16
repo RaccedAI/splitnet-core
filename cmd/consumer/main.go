@@ -61,10 +61,22 @@ func main() {
 	bias := flag.Float64("expert-bias", 0, "-gpu-weights: added to the router's score (log probability) of the experts that are on the GPU, "+
 		"e.g. 0.5, so that tokens pick fewer experts that must be loaded; 100 loads none. A token's output then depends on which experts "+
 		"were there (default 0: the router's own picks)")
+	draft := flag.Int("draft", 0, "tokens to guess after each sampled one, 0 to 7 (default 3 where the model's MTP head, an mtp-*.gguf "+
+		"file, is beside the model or -mtp names one, else 0: none; -draft 0 turns drafting off). The consumer with the output layer "+
+		"makes the guesses, with the model's MTP head, and sends them on with the token; every consumer then runs them in one pass, of "+
+		"which the session keeps the tokens that were right. So every consumer of a session's path needs the flag: it has them keep a pass "+
+		"of up to that many rows and one more pending. Guesses are made for a session only while its head runs no other")
+	flag.StringVar(&o.MTP, "mtp", "", "-draft, on the consumer with the output layer: the model's MTP head, a GGUF file (default: the one "+
+		"mtp-*.gguf file beside the model, as the model's repo names it)")
 	flag.BoolVar(&o.Watch, "expert-stats", false, "count every router pick for the web UI's MoE screen also when every routed expert is on "+
 		"the GPU: each layer's picks are then read back from it, which costs about as much per token as -gpu-weights' own stops do (with "+
 		"-gpu-weights the picks are counted anyway)")
 	flag.Parse()
+	draftSet := false
+	flag.Visit(func(f *flag.Flag) { draftSet = draftSet || f.Name == "draft" })
+	if !draftSet {
+		*draft = defaultDraft(*model, o.MTP, *seedOnly)
+	}
 	var err error
 	if o.Layer0, o.Layer1, err = parseLayers(*layers); err != nil {
 		log.Fatal(err)
@@ -83,6 +95,14 @@ func main() {
 		log.Fatal("-batch-wait takes 0 to 10ms: every pass of several sessions may wait that long")
 	case *seedOnly && !*serveFiles:
 		log.Fatal("-seed-only serves the chunk's files, so it takes no -serve-files=false")
+	case *draft < 0 || *draft >= ggml.MaxWindow, *draft == 0 && o.MTP != "", *draft > 0 && *seedOnly:
+		log.Fatalf("-draft takes 0 to %d, on a consumer that loads its weights; -mtp goes with it", ggml.MaxWindow-1)
+	}
+	if *draft > 0 {
+		o.Window = *draft + 1 // the token and its guesses
+		if !draftSet {
+			log.Printf("-draft %d by default: the model's MTP head is beside it (-draft 0 turns drafting off)", *draft)
+		}
 	}
 	// For measurements (splitnet-moe-research reads the first two files): every router pick, a line per pass with what
 	// its routers loaded, a line per pass with its sessions and whether its graph was built, a cap on a pass's tokens,
@@ -107,10 +127,14 @@ func main() {
 	if l.maxRows > 0 { // a pass holds no more sessions than the experts on the GPU allow
 		*batch = min(*batch, l.maxRows)
 	}
+	if *draft > 0 && l.window < *draft+1 { // nor more rows
+		log.Printf("a pass holds %d rows with these experts on the GPU: -draft %d comes to windows of %d rows", l.maxRows, *draft, l.window)
+	}
 	host, _ := os.Hostname()
 	l.info.Host = auth.SanitizeName(host)
 	cfg := consumer.Config{Engine: l.eng, Info: l.info, Files: l.files, MaxSessions: *maxSessions, KeepSessions: *keepSessions, SessionIdle: sessionIdle,
 		MaxPos: l.maxPos, MaxKVBytes: maxKV, Pass: ownPass, MaxBatch: *batch, BatchWait: *batchWait, PassTimeout: passTimeout,
+		Window: l.window, Draft: min(*draft, max(l.window-1, 0)),
 		OnHang: func(d time.Duration) {
 			log.Fatalf("an engine pass has run for %v: the device hangs; exiting, to be restarted", d)
 		}}

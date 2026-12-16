@@ -71,7 +71,9 @@ func (r Range) Valid(n int) bool { return 0 <= r.Layer0 && r.Layer0 < r.Layer1 &
 // bit EncInner that it marks its state at a row inside a pass. Keep is how many sessions it keeps for a continue after
 // their run (wire.Keep): 0 from one that keeps none, or that is older than kept sessions. A bridge older than them
 // does not know the field either, so it never passes it on to its peers: Keep > 0 also says that every bridge between
-// the consumer and the one that reads it forwards Keep.
+// the consumer and the one that reads it forwards Keep. Window is how many rows of a pass it keeps pending, so that
+// the pass after it may go on from any of them: 0 from one that keeps none, started without -draft or built before
+// windows, and from behind a bridge that old.
 type Info struct {
 	ID          string `json:"id"`
 	Key         string `json:"key,omitempty"`
@@ -94,6 +96,7 @@ type Info struct {
 	ExpertsUsed int    `json:"experts_used,omitempty"`
 	Encs        uint8  `json:"encs,omitempty"`
 	Keep        int    `json:"keep,omitempty"`
+	Window      int    `json:"window,omitempty"`
 }
 
 // FileInfo describes one file a consumer serves.

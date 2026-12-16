@@ -53,7 +53,7 @@ last stage, the head, is the first. One frame is under way per session at any ti
 |---|---|---|
 | First (it has layer 0) | Token ids: the prompt from the bridge, then each sampled token from the head | The hidden states of one pass |
 | Between | Hidden states | Hidden states |
-| Head (it has the last layer) | Hidden states | After a pass that is not the prompt's last: `Progress` to the bridge and `next` to the first stage. Else it samples: `Token` to the bridge, and the token to the first stage |
+| Head (it has the last layer) | Hidden states | After a pass that is not the prompt's last: `Progress` to the bridge and `next` to the first stage. Else it samples: `Token` to the bridge, and the token to the first stage, with its guesses of the next ones when it drafts |
 
 - **Passes.** The first stage cuts the tokens it holds into passes of at most `Assign.Pass`. A pass holds one of
   `Assign.Marks` at most: it ends at the first of two. Without `Assign.Inner`, a first stage that is not the whole path
@@ -61,11 +61,26 @@ last stage, the head, is the first. One frame is under way per session at any ti
   token it holds is flagged last. On `next` it runs the next one.
 - **Positions.** A stage counts the rows it has run, and every frame says the position of its first row; the head's
   `next` and its token say the position after the pass. A frame behind the stage's position is a copy of one it has
-  had, and is dropped. A frame ahead of it fails the session.
+  had, and is dropped, unless it starts inside a window (below). A frame ahead of it fails the session.
+- **Windows.** With `Assign.Window` above 0, a pass of 2 to that many rows that holds no mark is a window: its rows
+  are pending. The frame after it may start at any position past the window's first row. One that starts before the
+  window's end says that only the rows before it count: the stage goes on from there, as if the rows from there on had
+  never run, and writes over their rows of its caches. One that starts where the window did is a copy of the window's
+  frame, and is dropped. A consumer keeps rows pending with `-draft` (by default where the model's MTP head is beside
+  the model), and says how many in `Info.Window`; `Assign.Window` is the least on the path, so one stage without it means no windows.
+- **Drafts.** A head whose consumer has the model's MTP head (`-draft` with an `mtp-*.gguf` beside the model) sends
+  each token with up to `-draft` guesses of the tokens after it, as one frame of token ids, no longer than
+  `Assign.Window` or `Assign.Pass`: the stages run it as a window. When it comes round, the head samples for every
+  row in turn and reports each token, as long as the row after it ran the token just sampled; the next frame starts
+  behind the last row that did. The sampling of a step is as ever, so the tokens are those of a head that sends one a
+  pass, as far as a pass of several rows computes what passes of one do. A head makes no guesses while its consumer
+  is a stage of another session, nor in the last tokens of a budget, which a window would overrun. The engine's
+  guesses read the tokens of every row the head has run: its own, and the prompt's, which the bridge sends it.
 - **Runs.** Every frame carries its `Assign.Run`. A stage drops the frames of another run: late ones, from before a
   continue.
 - **Senders.** A stage takes frames from its `Pred` only. The first stage also takes token ids that come with no
-  `From`: the prompt, from the session's home bridge.
+  `From`: the prompt, from the session's home bridge. So does a head on a path with a `Window`, which runs nothing
+  for them.
 - **Sampling.** The head picks among the `TopK` best logits below `MaxToken`: the best one when `Temp` is 0 or less,
   else by a softmax with `Temp`, cut to the `TopP` mass and drawn from a PCG generator seeded with `Seed` and the
   token's step. So step k depends on `Seed` and k alone, and a head that starts at `Step0` continues another's
@@ -104,7 +119,7 @@ version, kind, encoding or flag, a length that does not add up) is dropped witho
 
 | Kind | Payload | |
 |---|---|---|
-| Tokens | T ids, i32 each | For the first stage |
+| Tokens | T ids, i32 each | For the first stage: the prompt, a sampled token, or one with the head's guesses after it. From the bridge to a head that drafts: the prompt, to read |
 | Hidden | T rows of `Info.Hidden` floats, encoded | From a stage to the next |
 | Next | None | From the head to the first stage: the pass went through |
 | Warm | None | No meaning. Sent every 100 ms along an edge that is relayed, so that the TCP connections on the way keep their windows open. The receiver drops it |
@@ -182,7 +197,9 @@ one at once, a changed one every 2 s.
   `-max-kv-bytes` with the session.
 - **Keep.** On `Keep` a stage stops at once and takes no more frames. A pass under way still runs to its end: its
   result goes nowhere, but it counts in the answer, `Kept{Pos, Marks}`: where the state is, and where its marks are.
-  So the stages of a session that was stopped in the middle of a step can be at different positions.
+  So the stages of a session that was stopped in the middle of a step can be at different positions. A stage whose
+  last pass was a window keeps its state at `Keep.Pos`, where the bridge counts the session's tokens to end, when that
+  lies among the window's rows or right before them: the head kept some of those rows, and may not have said so yet.
 - **Continue.** An `Assign` with `At` for a session the consumer keeps: the stage puts its mark at `At` back, or stays
   as it is when its state is at `At`, drops the marks past `At`, and only then answers `Assigned`. A stage whose state
   is gone, or is neither at `At` nor marked there, answers with `Err` and releases what it has.
@@ -226,4 +243,5 @@ the way in for one. What a browser lacks sets it apart:
 | GPU memory of all sessions | `-max-kv-bytes` | 4 GiB, marks included. Kept sessions go first; then the pass is refused |
 | Single-token steps of different sessions in one engine pass | `-batch` | 8 |
 | How long such a pass waits for the steps of the sessions it is the whole path of | `-batch-wait` | 500µs |
+| Rows of a pass it keeps pending, and guesses a head sends with a token | `-draft` | 3 where the model's `mtp-*.gguf` is beside it, else 0: none. With `-draft n`, n+1 rows and n guesses, 7 at most |
 | An engine pass | | 5 min, then the process exits: the device hangs |

@@ -153,11 +153,16 @@ func (t *table) clear() {
 }
 
 // keep keeps a session's state for a continue after its run, and reports where it is and the positions of its marks.
-// The least recently used kept session beyond the limit is evicted.
-func (t *table) keep(id uint64) (pos int, marks []int, err error) {
+// The least recently used kept session beyond the limit is evicted. at, when it is not 0, is where the session's
+// tokens end by its bridge's count: a state whose last pass left rows pending goes back there, as far as they reach,
+// and one that cannot stays where it is, and says so.
+func (t *table) keep(id uint64, at int, eng Engine) (pos int, marks []int, err error) {
 	e := t.m[id]
 	if e == nil {
 		return 0, nil, errors.New("the session has no state here")
+	}
+	if at > 0 && at != e.s.Pos() {
+		eng.Rollback(e.s, at)
 	}
 	e.kept = true
 	t.touch(e)

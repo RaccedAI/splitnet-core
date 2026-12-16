@@ -18,6 +18,11 @@ type Session interface {
 // or Err when it rejected this request. MarkAt > 0 asks for a mark of the session's state after that many of its T
 // rows (T for the end of the pass; fewer only when the request is alone in its batch): the engine sets Mark to it, or
 // leaves it nil when it rejected the request or could not take the mark. The consumer owns a Mark it is handed.
+//
+// Window leaves the request's rows pending: the session's next pass may go on from any of them (Engine.Rollback). It
+// comes alone in its batch, with 2 to Config.Window rows and no mark. Rows, with Head, asks for what the last row
+// gets for every row, one row's after the other's. IDs, for an engine that drafts (Drafter) on a chunk without the
+// embedding, are the rows' token ids.
 type Request struct {
 	Session  Session
 	Tokens   []int32
@@ -27,6 +32,9 @@ type Request struct {
 	TopK     int
 	MaxToken int32
 	MarkAt   int
+	Window   bool
+	Rows     bool
+	IDs      []int32
 
 	Mark           Mark
 	Hidden, Logits []float32
@@ -56,6 +64,18 @@ type Engine interface {
 	// Rewind puts a mark of the session back: the session is at the mark's position again, with the state it had
 	// there, and runs on from it. It refuses a mark past the session's position.
 	Rewind(Session, Mark) error
+	// Rollback has the session go on from pos, a position among the rows its last pass left pending (Request.Window)
+	// or the one before them: the rows from pos on are dropped. An engine refuses any other position but the
+	// session's own, and so every one when it keeps no rows pending.
+	Rollback(s Session, pos int) error
+}
+
+// Drafter is what an Engine whose chunk has the model's MTP head offers besides: guesses of a session's next tokens,
+// which cost a fraction of a pass. The consumer calls it from the goroutine that calls Forward, between two passes.
+type Drafter interface {
+	// Draft rolls the session back to pos (Engine.Rollback) and guesses the n tokens that follow token there, where
+	// token is what the session's next pass runs first. It returns as many as it has, in order.
+	Draft(s Session, pos int, token int32, n int) ([]int32, error)
 }
 
 // Router is what an Engine whose chunk has routed experts offers besides: a report of them, and a way to steer their

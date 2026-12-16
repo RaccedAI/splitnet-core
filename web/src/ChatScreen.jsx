@@ -95,8 +95,8 @@ function NetMini({ model, steps }) {
 // Speed is the generation speed of the answer in flight, or of the last one: the figure and its course per token.
 function Speed({ steps, timing, busy }) {
   const series = useMemo(() => rates(steps), [steps])
-  const decode = steps.filter(s => s.pos > 0 && s.step_ns > 0)
-  const value = busy ? series.at(-1) : decode.length ? (decode.length * 1e9) / sum(decode, s => s.step_ns) : null
+  const decode = steps.filter(s => s.pos > 0), ns = sum(decode, s => Math.max(s.step_ns ?? 0, 0)) // a token from a draft has no time of its own
+  const value = busy ? series.at(-1) : ns > 0 ? (decode.length * 1e9) / ns : null
   const first = timing?.first ? `first after ${((timing.first - timing.t0) / 1000).toFixed(1)} s` : null
   return (
     <section className="box">

@@ -43,7 +43,16 @@ and the server reads them from there when the model dir has no `tokenizer.json` 
 M=models/Qwen4-35B-A3B-Q2_K
 bin/pull -out $M ggml-org/Qwen4-35B-A3B-GGUF 'Qwen4-35B-A3B-Q2_K-*.gguf'
 bin/pull -out $M Qwen/Qwen4-35B-A3B config.json generation_config.json tokenizer-compat/tokenizer.json tokenizer-compat/chat_template.jinja
+bin/pull -out $M ggml-org/Qwen4-35B-A3B-GGUF mtp-Qwen4-35B-A3B-Q4_0.gguf   # its MTP head, for drafting
+./run.sh $M 2
 ```
+
+With the MTP head beside the model the consumers draft by default (`-draft 3`): they send each sampled token round
+with three guesses of the tokens after it, which the model's MTP head makes, and keep those that were right (How it
+works, Drafts): an answer takes fewer trips. `-draft 0` turns it off, and a model without a head runs as before. On Metal
+it was the undrafted text in every chat tried. On CUDA a pass of several rows rounds otherwise than a pass of one, and
+over half of Flash-Next's answers come out as another text, which the answers' checks do not tell from the undrafted
+one (Measured, Drafts).
 
 `run.sh` builds everything and starts a bridge, three consumers that share this machine's GPU, and the server with
 the web UI on <http://localhost:8080/>. `FED=1 ./run.sh ...` starts two bridges that peer, with every second consumer
@@ -151,6 +160,40 @@ same way. A continue that fails for any reason frees the session, and a new one 
 session runs its prompt in other passes than a new one would, so its logits differ in rounding, as a replay's already
 do: a seeded request can come out differently with and without a kept session.
 
+**Drafts.** Qwen3.8-Flash-Next and Qwen4-35B-A3B come with an MTP head: one more block after the model's layers,
+which reads the last block's output at a position and the token that follows, and guesses the token after that one.
+Their repos publish it as a file of its own, `mtp-*.gguf` (1 to 8 GB), which goes beside the model's files. The
+consumer with the output layer loads it when it is there (`-draft 3`, the default then), and then sends each token it samples to the
+first stage together with the head's guesses of the next three, as one frame. The stages run those four rows as one
+pass, a window. When it comes round, the head samples for every row in turn, as long as the row after it ran the
+token it just sampled, reports those tokens, and starts its next frame behind the last row that was right. So one
+trip round the ring gives up to four tokens, for a pass of four rows. A token is drawn as ever, from the seed and its
+step alone, so the answer is the one that a token a trip gives, as far as a pass of four rows computes what passes of
+one do. On Metal it did, to the text, in the chats tried (the 0.8B's rows of a window are 0.001 nats from its single
+tokens there). On CUDA a row's logits depend more on how many rows its pass has, with or without a window, as they do
+when several sessions share a pass, and Flash-Next's greedy answer is another text in over half of the requests
+(Measured, Drafts).
+
+A stage keeps a window's rows pending: the next frame says by where it starts how many of them count, and the stage
+goes on from there, with nothing copied and nothing run again. The delta net's state stays the one before the window,
+and the next pass first replays the rows that count from their inputs, which the stage kept (ggml's
+`ggml_gated_delta_net_ext`, as llama.cpp's `rs_replay` does it). A conv history holds the window's columns behind its
+own, and the next pass reads from behind those that count. The raw keys of the sparse attention's indexer lie each at
+its position's place, for the last positions, and a dropped row's keys and values in the caches are written over. So
+every stage of a session's path needs `-draft`, which a consumer takes by default where the model's MTP head is beside
+the model: each says in its `Info` how many rows it keeps pending, and a path with a stage that keeps none (`-draft 0`,
+no head beside its model), or a bridge or a consumer built before this, sends one token a trip as before. A consumer
+that keeps no rows builds the graphs it always did.
+
+The head's block has caches of its own, which every pass of the head's consumer fills for its rows, a prompt's too:
+one more block's work there, and the experts of every row of a pass in its last layer, where a prompt pass ran one
+row's. It reads the tokens of the rows it runs, so the bridge sends a head that is not the first stage the prompt as
+well. The head makes no guesses while its consumer is a stage of another session: a window is a pass of its own,
+where single tokens of several sessions share one. Its block still runs then, for its caches: with 4 and 8 clients
+that is 4 to 5% of what they get together (Flash-Next on an RTX PRO 6000). The file's size comes on top of the weights
+in GPU memory (1.1 GB for Qwen4-35B-A3B's head in Q4_0, 2.2 GB for Flash-Next's), and one more attention layer's cache
+in every session.
+
 **Mixtures of experts.** `-gpu-weights 8GiB` keeps only as many of each layer's routed experts on the GPU as fit, and
 loads the others from the mapped file when a token picks them. `-slot-profile layers.csv` gives the layers that load
 more a larger share (the file comes from the routing recordings of splitnet-moe-research). `-expert-bias 0.5` makes
@@ -166,7 +209,8 @@ expert on the GPU counts only with `-expert-stats`, and cannot be steered: its r
 ### Build
 
 `./build.sh` builds `bin/{bridge,consumer,server,split,pull}` and the web UI (when npm is installed). The consumer
-needs ggml where pkg-config finds it: `brew install pkg-config ggml` on macOS; on Linux, pkg-config and ggml v0.29.0
+needs ggml 1.1.0 or newer where pkg-config finds it (it uses ggml's delta rule that replays rows):
+`brew install pkg-config ggml` on macOS; on Linux, pkg-config and ggml v1.2.0
 built with `cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70` (70: V100) and installed to `/usr/local`, then
 `ldconfig`. With `-DGGML_CUDA_GRAPHS=ON` as well, a decode step of one session takes 2 to 3% less and a prompt pass 1
 to 4% more, with the same output (Flash-Next on an RTX PRO 6000; not measured on a V100). Without ggml everything still
@@ -354,6 +398,8 @@ tests.
 | `consumer` | `-slot-profile` | the same number per layer | a `layers.csv` of expert loads by layer and slot count |
 | `consumer` | `-expert-bias` | 0 | added to the router's score of the experts on the GPU; `100` loads none. The start value: `POST /v1/moe/steer` changes it |
 | `consumer` | `-expert-stats` | false | count the routers' picks for `GET /v1/moe` with every expert on the GPU too; each layer's picks are then read back from it, at about the cost of `-gpu-weights`' own stops |
+| `consumer` | `-draft` | 3 where the model's `mtp-*.gguf` is beside it (or `-mtp` names one), else 0 | tokens the head guesses after each one it samples, 0 to 7, with the model's MTP head; `0` turns drafting off. Every consumer of a session's path needs it: it has them keep a pass of up to that many rows and one more pending |
+| `consumer` | `-mtp` | the one `mtp-*.gguf` beside the model | `-draft`, on the consumer with the output layer: the MTP head's file |
 | `consumer` | `-serve-files`, `-seed-only` | true, false | let pull clients fetch this chunk; do only that |
 | `bridge` | `-listen` | `:7100` | TCP for everything that dials in, UDP for STUN |
 | `bridge` | `-ws` | none | a second address, for pages in a browser: WebSocket over plain HTTP, as an `app` or a `consumer` |
@@ -397,6 +443,16 @@ blocks with close scores: there a pick turns on how the indexer's keys are round
 Its CUDA references are not kept here but made on the box that runs the test: ggml-cuda leaves the tiny models'
 attention to the CPU, so their logits are their host's (0.0003 to 0.0005 between two hosts of one card), and that is
 enough to move a pick in these cases.
+
+The MTP head's tests replay what llama.cpp's `llama-speculative-simple` logs when the head is its draft
+(`--spec-type draft-mtp`; `refs.py --only tiny-mtp,tiny-merged-mtp,qwen4-mtp` remakes those references): of every
+round the likeliest tokens of each guess with their probabilities, how many guesses the model kept, and the token it
+picked, all of which the engine must give too. `testdata/tiny_qwen4exp.py --mtp` writes the tiny models' heads, in
+both layouts the two models' repos use. A CUDA device has references of its own here too (`--cuda`), and among them
+Flash-Next's own head on four prompts (`--only flash-mtp`, and `SPLITMESH_TEST_FLASH=1` for the test, on a card that
+holds the model), made on an RTX PRO 6000 Blackwell. llama.cpp drops one newline from the end of a prompt it reads
+from a file, so `refs.py` writes one more after a prompt that ends in one: without it a chat prompt, which ends in
+two, ran with one in llama.cpp and with two in the engine, in as many tokens.
 
 ### Layout
 
@@ -749,3 +805,96 @@ A ring takes a mark inside a pass only when every stage says it can (the 0.8B as
 of 4,137 tokens): with a consumer of the earlier build first or second, the first stage still ends a pass at the mark
 and the prompt takes 6 passes; with two of this build it takes 5. The second turn continued from the kept session each
 way, 4,130 tokens cached. One host, one morning, one run of each setting.
+
+**Drafts.** Qwen4-35B-A3B (ggml-org's Q2_K, with its MTP head in Q4_0) on the M1 Pro on 2026-12-15, with ggml 1.2.0:
+six greedy chats with the thinking off, one at a time, the last of them a second turn of the first, as one consumer of
+all 40 layers and as two of 20, each without drafts and with `-draft 3`. Seconds for the whole
+request and tokens a second; of the consumer's own counts, those of the one consumer:
+
+| | tokens | one consumer | with `-draft 3` | two consumers | with `-draft 3` | guesses right | tokens a window |
+|---|---|---|---|---|---|---|---|
+| A Python function | 96 | 4.26 s, 22.5 | 2.91 s, 33.0 | 4.57 s, 21.0 | 2.79 s, 34.5 | 68 of 78 | 3.52 |
+| Why the sky is blue, in three sentences | 96, 83 in two | 4.20 s, 22.9 | 4.03 s, 23.9 | 3.98 s, 20.8 | 3.83 s, 21.7 | 54 of 120 | 2.35 |
+| A JSON object | 37 | 1.83 s, 20.2 | 1.40 s, 26.4 | 2.03 s, 18.2 | 1.50 s, 24.7 | 25 of 33 | 3.27 |
+| A sentence put in the past tense | 16 | 0.99 s, 16.1 | 0.78 s, 20.6 | 1.06 s, 15.1 | 0.81 s, 19.8 | 11 of 12 | 3.75 |
+| The first ten primes | 35 | 1.66 s, 21.1 | 1.12 s, 31.3 | 1.77 s, 19.8 | 1.17 s, 29.9 | 25 of 27 | 3.78 |
+| The second turn: the function, iterative | 96 | 3.83 s, 25.1 | 2.19 s, 43.8 | 3.99 s, 24.1 | 2.46 s, 39.1 | 71 of 72 | 3.96 |
+
+The one consumer gives the same text with drafts as without in all six. The two give it in four: under the default
+`-hidden fp4` the other two part near their end (the sky's last word is "violet" for "purple"), and with `-hidden raw`
+all six are the same again, and the one consumer's. A row of a pass of four differs from a pass of one in its last
+digits, and FP4's levels make more of that than the layers themselves do. Every second turn continued from the end of
+its kept session, 136 of its 154 prompt tokens cached, drafted or not. With three clients at once on the one drafting
+consumer, whose head guesses only while one session is alive, all six answers were the undrafted text too, and a
+window's three guesses took 9.5 ms. A window of four rows costs this GPU what a
+little over two single tokens do, so prose, where under half the guesses are right, gains 4%, and code, where nine in
+ten are, takes 23 ms a token where it took 40. The head's file takes 1.08 GB beside the model's 16.33 GB of weights.
+One morning, one run of each setting.
+
+**Drafts on CUDA.** Qwen3.8-Flash-Next (bartowski's Q4_K_M, its MTP head in Q4_0) on a rented RTX PRO 6000 Blackwell
+on 2026-12-15, with ggml 1.2.0 built there and the bake-off's requests and settings (greedy, thinking off,
+`-hidden raw`, one client, 8 rounds of 19 requests): the build before this one (`34f7c0f`), this one without the
+flag, and with one, three and seven guesses; then the model's two halves as two consumers on that one card, without
+guesses and with three. Tokens a second after an answer's first token, the median of a kind's answers:
+
+| | before | no flag | `-draft 1` | `-draft 3` | `-draft 7` | two consumers | with `-draft 3` |
+|---|---|---|---|---|---|---|---|
+| All answers | 139.6 | 139.5 | 194.8 | 213.4 | 195.6 | 131.1 | 200.7 |
+| A story | 139.7 | 139.6 | 182.4 | 175.7 | 144.0 | 131.3 | 165.8 |
+| A chat's four turns | 139.6 | 139.5 | 191.1 | 200.0 | 178.1 | 131.2 | 188.8 |
+| A summary of the news | 139.4 | 139.3 | 193.7 | 199.4 | 181.7 | 129.8 | 191.0 |
+| A translation | 139.5 | 139.5 | 196.8 | 222.4 | 190.3 | 131.4 | 206.5 |
+| A word problem | 139.7 | 139.6 | 209.7 | 273.3 | 308.0 | 131.3 | 258.8 |
+| SQL | 139.1 | 138.8 | 204.0 | 266.9 | 319.8 | 130.4 | 251.7 |
+| A Python function | 139.7 | 139.7 | 210.6 | 286.4 | 403.6 | 131.2 | 269.8 |
+| JSON | 139.6 | 139.4 | 210.3 | 291.3 | 415.7 | 131.0 | 274.8 |
+| After a prompt of 16k tokens | 128.1 | 128.0 | 174.4 | 183.5 | 168.6 | 120.3 | 173.0 |
+| Over whole requests, all kinds | 115.6 | 115.4 | 148.5 | 157.5 | 147.5 | 93.2 | 121.1 |
+| Guesses right | | | 12,144 of 15,010 | 19,631 of 33,325 | 19,109 of 56,374 | | 17,437 of 29,527 |
+| By their place, % | | | 81 | 78, 57, 40 | 75, 53, 36, 25, 18, 14, 11 | | 78, 57, 41 |
+| Tokens a window | | | 1.81 | 2.76 | 3.35 | | 2.77 |
+| A token's pass, or a window's and its guesses, ms | 7.11 | 7.12 | 8.81 and 0.51 | 11.83 and 1.34 | 14.30 and 3.07 | | |
+| The first token: a prompt under 500 tokens, of 16k | 50 ms, 3.08 s | 50 ms, 3.11 s | 52 ms, 3.23 s | 52 ms, 3.22 s | 52 ms, 3.25 s | 62 ms, 6.81 s | 63 ms, 7.05 s |
+| 4 and 8 clients, together | 250, 329 | 250, 329 | | 240, 312 | | | |
+| GPU memory in use, MiB | 81,408 | 81,408 | 83,516 | 83,526 | 83,548 | 82,101 | 84,217 |
+
+Without the flag this build is the one before it: the same text in all 152 answers, at the same speed. With three
+guesses a window of four rows takes 11.8 ms where a token took 7.1, the guesses 1.3 ms more, and 2.76 tokens land: half
+as fast again overall, a quarter on a story, twice on code and JSON. Seven guesses take code and JSON to 400 tokens a
+second and a story back to 144: a seventh guess is right one time in nine, and a window of eight rows with its guesses
+costs what two and a half tokens did. One guess is a story's best (182). The flag is one number for every answer, and
+no head stops at a guess it is unsure of (docs/LEFT-OUT.md). A prompt costs 4 to 6% more with the head, whose block
+runs over its rows. With 4 and 8 clients the head makes no guesses, and its block's work leaves them 240 and 312
+tokens a second where they had 250 and 329. A chat's later turns go on from their kept sessions as before, 328 prompt
+tokens cached at the median and the first token after 36 ms for 34. Two consumers on the one card lose 6% to the
+second hop, drafted or not, and a long prompt takes them twice as long, two processes sharing a GPU; a ring of
+machines was not run.
+
+A drafted answer is not the undrafted text there, as it was on Metal in the chats above. Of the 128 requests that stand alone (a chat's
+later turns carry the answers before them), 55, 59 and 57 give the undrafted text with one, three and seven guesses,
+and the others part from it after 43 to 49 tokens at the median: every code edit and HotpotQA answer is the same,
+every SQL query and JSON object but one, and no story. The three set-ups that were sent round 1 once more (before, no
+flag, three guesses) gave their own text again in 19 of 19. The windows are not what moves it. On eleven prompts of
+24 to 2,400 tokens, in the tests' setting (ggml's fusion of ops off), 128 tokens were decoded one at a time and then
+run again as plain passes of two, four and eight rows: the best logit of a row is 0.18 to 0.22 from the same row alone
+on average, 8.6 at most, and 41 to 49 of the 1,408 rows pick another token, where the one-at-a-time run repeats to
+the digit. Windows of four give exactly the plain passes' numbers, with every row kept and with the head's guesses and
+the rollbacks they bring. So a row's logits depend on how many rows its pass has, as the larger passes above showed
+for a prompt's last rows, and this model makes tenths of last digits. Why was not measured: CUDA's matmuls round
+their activations to 8 bits and every layer picks 10 experts of 512, and either falls otherwise on a last digit; on
+that card the 0.8B's windows are 0.006 nats from its single tokens at most. The cut moves it too: the two consumers
+give the one consumer's text in 100 of the 128 without guesses and in 104 with three, where on Metal they gave it in
+all. What can be checked came out alike over the 8 rounds, in the table's order from before to `-draft 7`: MMLU's
+letter 5, 5, 5, 5 and 5 of 8; GSM8K's number 3, 3, 3, 4 and 2; HotpotQA's answer 6 each; JSON that parses 8 each;
+HumanEval's tests 7 each.
+
+The engine against llama.cpp 1.1.1 on that card, built there on the same ggml and run with the head as its draft:
+Flash-Next's own head gives llama.cpp's rounds on four prompts, every guess's likeliest tokens to 0.002 in
+probability, the guesses kept and the token picked after them (`TestMTP`): 3 of 3 guesses kept on 279 tokens of
+prose that end soon, 49 of 54 on a chat of 30, 16 of 24 on 2,400 tokens, past where attention turns sparse, 17 of 45
+on 2,040, which turn sparse while it drafts. llama.cpp's rounds are those passes of four rows, and its single tokens
+were the engine's to 5e-6 on 2026-12-11: its own drafted rows are as far from its undrafted ones. The tiny models'
+heads match in both layouts, and the
+engine's other tests give what they gave before: 107 pass where the build before passes 89, and the same 4 fail in
+both (`TestHostRouting` on the tiny models, on CUDA). One host, one morning, one run of each set-up; 1.5 hours of the
+card.

@@ -22,6 +22,9 @@ test('rates: tokens per second over the last n steps', () => {
   const steps = [{ pos: 0, step_ns: 1e9 }, { pos: 5, step_ns: 1e8 }, { pos: 6, step_ns: 1e8 }, { pos: 7, step_ns: 4e8 }]
   assert.deepEqual(rates(steps, 2), [10, 10, 4])
   assert.deepEqual(rates([], 2), [])
+  // tokens that came with the one before them, from drafts that were right, count without a time of their own
+  const drafted = [{ pos: 0, step_ns: 1e9 }, { pos: 5, step_ns: 0 }, { pos: 6, step_ns: 2e8 }, { pos: 7, step_ns: 0 }, { pos: 8, step_ns: 0 }, { pos: 9, step_ns: 2e8 }]
+  assert.deepEqual(rates(drafted, 4), [10, 15, 20, 10])
 })
 
 // bits packs per-layer lists of resident experts as the server does: (experts+7)>>3 bytes a layer, low bit first.

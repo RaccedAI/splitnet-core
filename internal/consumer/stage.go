@@ -21,6 +21,14 @@ import (
 // share. Every stage marks the session's state at the rows of its passes that are its assignment's marks; the first
 // stage ends a pass at a mark inside it only when a stage of the path cannot mark there (Assign.Inner).
 // A stage that continues a kept session (Assign.At) first brings its state back to At.
+//
+// On a path whose every stage keeps rows pending (Assign.Window), a pass of 2 to that many rows without a mark is a
+// window: the frame after it may start anywhere past the window's first row, and the stage then goes on from there,
+// as if the rows from there on had never run. A head whose engine drafts uses that: it sends the first stage the token
+// it sampled with its guesses of the tokens after it, picks a token for every row of that window when it comes round,
+// reports each, and keeps the rows whose guess was the pick before, so one trip round the ring gives up to a
+// window's worth of tokens. A pick draws from the seed and its step alone, so they are the tokens that one row a trip
+// gives, as far as a pass of several rows computes what passes of one do.
 type stage struct {
 	c      *Consumer
 	conn   *wire.Conn // the bridge connection the session came over
@@ -29,14 +37,30 @@ type stage struct {
 	cancel context.CancelFunc
 	inbox  chan inFrame
 	done   chan struct{}
-	keep   atomic.Bool // the bridge asked to keep the session's state (Keep): the stage stops, and exit keeps it
+	keep   atomic.Bool  // the bridge asked to keep the session's state (Keep): the stage stops, and exit keeps it
+	keepAt atomic.Int64 // with keep: where the session's tokens end by the bridge's count (Keep.Pos), 0 when it said none
 
 	pos     int           // positions the chunk has run
 	pending []int32       // first stage: tokens fed and not run yet
+	win     int           // rows of its last pass, when that was a window: they are pending
 	step    int           // head: the next token's step
 	hops    []wire.HopRec // head: the records of the passes since the last token
 	ended   bool          // head: the generation is over, and what still comes is late
+
+	// a head on a path with windows
+	sent    []int32 // the frame it last sent the first stage, a token it sampled and its guesses of the next ones, which starts at sentPos
+	sentPos int
+	toks    []int32 // when it is not the first stage: the session's tokens from position toks0 on, which its engine's drafts read
+	toks0   int
+	blind   bool           // a pass ran without its rows' tokens, so the engine's drafts are of a hole: it asks for none any more
+	tried   [maxDrafts]int // guesses it sent, by their place after the token
+	right   [maxDrafts]int // those that the pick before them turned out to be
+	windows int            // frames it sent with guesses
+	draftNs time.Duration  // what it waited for the engine's guesses
 }
+
+// maxDrafts is the most guesses a head sends after a token: a window holds no more rows.
+const maxDrafts = 7
 
 // inFrame is a frame with when and how it came in.
 type inFrame struct {
@@ -63,7 +87,9 @@ func (st *stage) run() {
 	defer close(st.done)
 	defer st.exit()
 	if s := st.a.Sampling; st.a.Head && s != nil {
-		defer func() { log.Printf("session %x ended after %d tokens sampled here", st.a.Session, st.step-s.Step0) }()
+		defer func() {
+			log.Printf("session %x ended after %d tokens sampled here%s", st.a.Session, st.step-s.Step0, st.drafted())
+		}()
 	}
 	if st.a.At > 0 && !st.resume() {
 		return
@@ -121,7 +147,8 @@ func (st *stage) exit() {
 		k.Err = "the session ended"
 	} else {
 		var err error
-		st.c.do(context.Background(), &job{call: func(t *table) { k.Pos, k.Marks, err = t.keep(id) }})
+		at := int(st.keepAt.Load())
+		st.c.do(context.Background(), &job{call: func(t *table) { k.Pos, k.Marks, err = t.keep(id, at, st.c.cfg.Engine) }})
 		if err != nil {
 			k.Err = err.Error()
 		}
@@ -138,7 +165,22 @@ func marksIn(marks []int, pos, T int) []int {
 // it has had (frames may come both ways) and is dropped; any other frame it did not expect ends the session.
 func (st *stage) take(in inFrame) error {
 	f, a := &in.f, &st.a
-	if st.ended || f.Pos < st.pos+len(st.pending) && f.Kind != wire.KindNext || f.Pos < st.pos {
+	if st.ended {
+		return nil
+	}
+	if a.Head && !a.First && a.Window > 0 && f.Kind == wire.KindTokens { // the session's tokens, from the bridge
+		if st.toks == nil && f.T > 0 && len(f.Payload) == 4*f.T {
+			st.toks, st.toks0 = wire.TokensOf(f.Payload), f.Pos
+		}
+		return nil
+	}
+	// A frame that starts among the rows of the stage's last pass, a window, says that the head kept only the rows
+	// before it: the stage goes on from there, and its engine's state follows when the pass comes (worker.prepare).
+	// One that starts where the window did is a copy of the window's own frame, which is dropped as ever.
+	if f.Kind != wire.KindNext && len(st.pending) == 0 && f.Pos > st.pos-st.win && f.Pos < st.pos {
+		st.pos = f.Pos
+	}
+	if f.Pos < st.pos+len(st.pending) && f.Kind != wire.KindNext || f.Pos < st.pos {
 		return nil
 	}
 	if f.Pos != st.pos+len(st.pending) && f.Kind != wire.KindNext || f.Kind == wire.KindNext && f.Pos != st.pos {
@@ -164,10 +206,7 @@ func (st *stage) take(in inFrame) error {
 		return fmt.Errorf("a frame of kind %d with %d rows and %d bytes, which this stage does not take", f.Kind, f.T, len(f.Payload))
 	}
 	if a.First {
-		pass := a.Pass
-		if a.Head && st.c.cfg.Pass > 0 {
-			pass = st.c.cfg.Pass
-		}
+		pass := st.passRows()
 		p.T = min(len(st.pending), pass)
 		// A pass holds at most one mark, and it ends at the first unless every stage marks inside a pass.
 		if ms := marksIn(a.Marks, st.pos, p.T); len(ms) > 1 || len(ms) == 1 && ms[0] < st.pos+p.T && !(a.Inner || a.Head) {
@@ -182,8 +221,20 @@ func (st *stage) take(in inFrame) error {
 	if ms := marksIn(a.Marks, st.pos, p.T); len(ms) > 0 {
 		p.mark = ms[0] - st.pos
 	}
+	p.window = p.T >= 2 && p.T <= a.Window && p.mark == 0
 	if s := a.Sampling; a.Head && last {
 		p.head, p.topK, p.maxToken = true, sample.Want(s.Temp, s.TopK), s.MaxToken
+		// the window it sent itself comes round: a pick for every row
+		if p.rows = p.window && p.pos == st.sentPos && p.T == len(st.sent); len(st.sent) > 1 && !p.rows {
+			return fmt.Errorf("a pass of %d rows at %d, where this head sent %d tokens at %d", p.T, p.pos, len(st.sent), st.sentPos)
+		}
+	}
+	if _, drafts := st.c.cfg.Engine.(Drafter); drafts && a.Head && !a.First && !st.blind { // its engine reads the rows' tokens
+		if lo := p.pos - st.toks0; st.toks != nil && lo >= 0 && lo+p.T <= len(st.toks) {
+			p.ids = st.toks[lo : lo+p.T]
+		} else {
+			st.blind = true
+		}
 	}
 	res := st.c.do(st.ctx, &job{pass: p})
 	switch {
@@ -193,6 +244,9 @@ func (st *stage) take(in inFrame) error {
 		return res.req.Err
 	}
 	st.pos += p.T
+	if st.win = 0; p.window {
+		st.win = p.T
+	}
 	in4 := len(f.Payload)
 	if a.First {
 		st.pending, in4 = st.pending[p.T:], 4*p.T
@@ -204,7 +258,7 @@ func (st *stage) take(in inFrame) error {
 		hops = f.Hops // of the stages before this one
 	}
 	if a.Head {
-		return st.close(res.req, append(hops, rec), last)
+		return st.close(res.req, append(hops, rec), last, p.rows)
 	}
 	out := wire.Frame{Kind: wire.KindHidden, Last: last, Session: a.Session, Pos: p.pos, T: p.T}
 	out.Enc, out.Payload = wire.Hidden(a.Enc, res.req.Hidden, st.c.cfg.Info.Hidden)
@@ -213,9 +267,20 @@ func (st *stage) take(in inFrame) error {
 	return st.send(&out)
 }
 
+// passRows is the most rows the first stage puts in a pass.
+func (st *stage) passRows() int {
+	if st.a.Head && st.c.cfg.Pass > 0 {
+		return st.c.cfg.Pass
+	}
+	return st.a.Pass
+}
+
 // close is the head's end of a pass: it tells the first stage to go on with the prompt, or samples a token, reports
-// it to the home bridge and, unless that token ends the generation, sends it to the first stage.
-func (st *stage) close(r *Request, hops []wire.HopRec, last bool) error {
+// it to the home bridge and, unless that token ends the generation, sends it to the first stage, with its engine's
+// guesses of the tokens after it when it drafts. After a window of its own (rows) it samples for every row in turn,
+// as long as the row after ran the token it just picked: those rows were right, and the frame it sends starts behind
+// them.
+func (st *stage) close(r *Request, hops []wire.HopRec, last, rows bool) error {
 	a, s := &st.a, st.a.Sampling
 	rec := &hops[len(hops)-1]
 	if rec.Send = time.Now().UnixNano(); last {
@@ -228,34 +293,119 @@ func (st *stage) close(r *Request, hops []wire.HopRec, last bool) error {
 		st.conn.Send(&wire.Msg{Progress: &wire.Progress{Session: a.Session, Pos: st.pos}})
 		return st.send(&wire.Frame{Kind: wire.KindNext, Session: a.Session, Pos: st.pos})
 	}
-	var cands []sample.Cand
-	if r.Logits != nil {
-		cands = sample.TopK(r.Logits, s.TopK, s.MaxToken)
-	} else {
-		for i, id := range r.TopIDs[:min(len(r.TopIDs), len(r.TopLogits))] {
-			cands = append(cands, sample.Cand{ID: id, Logit: r.TopLogits[i]})
+	n := 1 // rows it samples for: the last one, or all of its own window
+	if rows {
+		n = len(st.sent)
+	}
+	var tok int32
+	kept := 0
+	for row := 0; row < n; row++ {
+		var cands []sample.Cand
+		if r.Logits != nil {
+			per := len(r.Logits) / n
+			cands = sample.TopK(r.Logits[row*per:(row+1)*per], s.TopK, s.MaxToken)
+		} else {
+			per := min(len(r.TopIDs), len(r.TopLogits)) / n
+			for i := row * per; i < (row+1)*per; i++ {
+				cands = append(cands, sample.Cand{ID: r.TopIDs[i], Logit: r.TopLogits[i]})
+			}
+		}
+		if len(cands) == 0 {
+			return errors.New("the engine returned no candidates")
+		}
+		t := &wire.Token{Session: a.Session, Step: st.step, ID: sample.Pick(cands, s.Temp, s.TopP, s.Seed, st.step)}
+		st.step++
+		switch {
+		case slices.Contains(s.Stop, t.ID):
+			t.Why = wire.WhyStop
+		case st.step-s.Step0 >= s.MaxNew:
+			t.Why = wire.WhyLength
+		}
+		t.Hops, st.hops = st.hops, nil
+		if err := st.conn.SendWait(st.ctx, &wire.Msg{Token: t}); err != nil {
+			return err
+		}
+		if t.Why != "" {
+			st.ended = true // the session stays until its bridge ends it
+			return nil
+		}
+		if tok, kept = t.ID, row+1; row+1 < n {
+			if st.sent[row+1] != tok { // the row after this one ran another token: nothing from it on counts
+				break
+			}
+			st.right[row]++
 		}
 	}
-	if len(cands) == 0 {
-		return errors.New("the engine returned no candidates")
+	next := st.pos - n + kept // where tok goes: behind the rows that were right
+	frame := []int32{tok}
+	if d := st.drafts(next); d > 0 {
+		frame = append(frame, st.draft(next, tok, d)...)
 	}
-	tok := &wire.Token{Session: a.Session, Step: st.step, ID: sample.Pick(cands, s.Temp, s.TopP, s.Seed, st.step)}
-	st.step++
-	switch {
-	case slices.Contains(s.Stop, tok.ID):
-		tok.Why = wire.WhyStop
-	case st.step-s.Step0 >= s.MaxNew:
-		tok.Why = wire.WhyLength
+	for i := range frame[1:] {
+		st.tried[i]++
 	}
-	tok.Hops, st.hops = st.hops, nil
-	if err := st.conn.SendWait(st.ctx, &wire.Msg{Token: tok}); err != nil {
-		return err
+	if len(frame) > 1 {
+		st.windows++
 	}
-	if tok.Why != "" {
-		st.ended = true // the session stays until its bridge ends it
+	st.sent, st.sentPos = frame, next
+	if lo := next - st.toks0; st.toks != nil && lo >= 0 && lo <= len(st.toks) {
+		st.toks = append(st.toks[:lo], frame...)
+	}
+	return st.send(&wire.Frame{Kind: wire.KindTokens, Session: a.Session, Pos: next, T: len(frame), Payload: wire.Tokens(frame)})
+}
+
+// drafts is how many guesses the head sends with the token that goes to position pos: as many as it is set to make
+// and as the path's window, a pass, the tokens left to generate and the positions left hold, and none when its
+// engine does not draft, or would without the tokens of some rows.
+// ponytail: none either while this consumer runs another session: a window is a pass of its own, where single tokens
+// of several sessions share one. Windows of several sessions in one pass need the engine's sessions as a batch
+// dimension.
+func (st *stage) drafts(pos int) int {
+	a, s := &st.a, st.a.Sampling
+	if _, ok := st.c.cfg.Engine.(Drafter); !ok || st.blind || !st.c.alone() {
+		return 0
+	}
+	left := s.MaxNew - (st.step - s.Step0) // the token itself gives the first of these
+	return max(0, min(st.c.cfg.Draft, maxDrafts, a.Window-1, st.passRows()-1, left-1, st.c.cfg.MaxPos-pos-1))
+}
+
+// draft asks the engine for its guesses of the n tokens after tok, which goes to position pos; the engine's state
+// goes back there first. It runs on the worker's goroutine, behind the passes queued before it. No guesses are no
+// harm: the token then goes alone.
+func (st *stage) draft(pos int, tok int32, n int) []int32 {
+	id := st.a.Session
+	var out []int32
+	var derr error
+	defer func(t time.Time) { st.draftNs += time.Since(t) }(time.Now())
+	res := st.c.do(st.ctx, &job{call: func(t *table) {
+		if e := t.get(id); e != nil && !e.kept {
+			out, derr = st.c.cfg.Engine.(Drafter).Draft(e.s, pos, tok, n)
+		}
+	}})
+	if res.err != nil { // the session ended meanwhile: the job may still run, and nothing of it may be read
 		return nil
 	}
-	return st.send(&wire.Frame{Kind: wire.KindTokens, Session: a.Session, Pos: st.pos, T: 1, Payload: wire.Tokens([]int32{tok.ID})})
+	if derr != nil {
+		st.c.draftOnce.Do(func() { log.Printf("no drafts: %v", derr) })
+		return nil
+	}
+	return out[:min(len(out), n)]
+}
+
+// drafted says what became of the head's guesses, for the log: nothing when it made none.
+func (st *stage) drafted() string {
+	if st.windows == 0 {
+		return ""
+	}
+	sent, kept, by := 0, 0, ""
+	for i, n := range st.tried {
+		if n > 0 {
+			sent, kept = sent+n, kept+st.right[i]
+			by += fmt.Sprintf(" %d%%", 100*st.right[i]/n)
+		}
+	}
+	return fmt.Sprintf(": %d of %d drafts in %d windows were right (by place:%s), %.2f tokens a window, %.1f ms of drafting a window",
+		kept, sent, st.windows, by, 1+float64(kept)/float64(st.windows), st.draftNs.Seconds()*1e3/float64(st.windows))
 }
 
 // maxHopsKept bounds the hop records a head keeps between two tokens.

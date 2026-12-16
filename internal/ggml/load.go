@@ -123,7 +123,10 @@ func Load(path string, o Options) (*Chunk, error) {
 	if hp.nCtxOrig > 0 {
 		maxPos = min(maxPos, hp.nCtxOrig)
 	}
-	c := &Chunk{Layer0: layer0, Layer1: layer1, hp: hp, maxPos: maxPos, kvType: C.GGML_TYPE_F16}
+	c := &Chunk{Layer0: layer0, Layer1: layer1, hp: hp, maxPos: maxPos, kvType: C.GGML_TYPE_F16, window: o.Window}
+	if o.Window != 0 && (o.Window < 2 || o.Window > MaxWindow) || o.MTP != "" && o.Window == 0 {
+		return nil, fmt.Errorf("%s: a window of %d rows: it holds 2 to %d, and an MTP head needs one", path, o.Window, MaxWindow)
+	}
 	switch {
 	case o.KV == "q8_0" && hp.headDim%32 == 0: // a head's keys are whole blocks of the type
 		c.kvType = C.GGML_TYPE_Q8_0
@@ -185,6 +188,12 @@ func Load(path string, o Options) (*Chunk, error) {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 	}
+	if o.MTP != "" {
+		if err := c.loadMTP(o.MTP); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("the MTP head %s: %w", o.MTP, err)
+		}
+	}
 	c.sched = C.new_sched(backend, cpu, graphSize)
 	if c.watch {
 		C.watch_routed(c.sched, C.uintptr_t(c.handle))
@@ -221,6 +230,17 @@ func (c *Chunk) upload(shards []shard, names []string) error {
 			}
 		}
 	}()
+	return copyTensors(c.ctx, shards, names, maps, func(name string, data []byte) {
+		if c.paged() && routedExperts(name) {
+			c.stacks[name] = data
+		}
+	})
+}
+
+// copyTensors copies the named tensors' data from the files into their tensors of ctx, as much of each as its tensor
+// there holds. It maps the files it reads into maps, a place for each shard, and each, if any, hears of every tensor's
+// bytes in its file.
+func copyTensors(ctx *C.struct_ggml_context, shards []shard, names []string, maps [][]byte, each func(name string, data []byte)) error {
 	mmap := func(i int) ([]byte, error) {
 		if maps[i] != nil {
 			return maps[i], nil
@@ -240,22 +260,21 @@ func (c *Chunk) upload(shards []shard, names []string) error {
 		return maps[i], nil
 	}
 	for _, name := range names {
-		i, _ := metaTensor(shards, name)
+		i, src := metaTensor(shards, name)
 		mm, err := mmap(i)
 		if err != nil {
 			return err
 		}
 		g := shards[i].g
 		data := int(C.gguf_get_data_offset(g))
-		t := C.ggml_get_tensor(c.ctx, cstr(name))
+		t := C.ggml_get_tensor(ctx, cstr(name))
 		off := data + int(C.gguf_get_tensor_offset(g, C.gguf_find_tensor(g, cstr(name))))
-		_, src := metaTensor(shards, name)
 		n := int(C.ggml_nbytes(src)) // in the file; the device's stack is shorter when paged
 		if off < data || off+n > len(mm) {
 			return fmt.Errorf("%s: tensor %s lies outside the file", shards[i].path, name)
 		}
-		if c.paged() && routedExperts(name) {
-			c.stacks[name] = mm[off : off+n]
+		if each != nil {
+			each(name, mm[off:off+n])
 		}
 		C.ggml_backend_tensor_set(t, unsafe.Pointer(&mm[off]), 0, C.ggml_nbytes(t))
 	}

@@ -33,6 +33,7 @@ type hparams struct {
 	// indexer's heads and head size, and which layers attend sparsely
 	kpool, idxTop, idxHeads, idxDim int
 	qsa                             []bool
+	mtpQSA                          bool // the block after the model's layers, the MTP head's, attends sparsely: said by a file that holds it
 }
 
 func (hp *hparams) convDim() int { return 2*hp.sK*hp.hK + hp.sV*hp.hV }

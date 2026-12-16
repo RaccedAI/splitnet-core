@@ -31,10 +31,20 @@ type Step struct {
 	TopK   int   // with Head: the TopK best ids and their logits, best first, instead of the logits
 	MaxID  int32 // with Head: ids at or above it are padding rows, never returned (0: none)
 	MarkAt int   // a mark of the session as it is after this many of the T rows (0: none): T, or fewer in a pass of one step
+
+	// Window leaves the step's rows pending: the session's next pass goes on from any of them (Session.Rollback). It
+	// takes 2 to Chunk.Window rows, alone in its pass and with no mark.
+	Window bool
+	// Rows, with Head, returns every row's logits or candidates, one row after the other, not the last row's alone.
+	Rows bool
+	// IDs, on a chunk with the MTP head but without the embedding, are the token ids of the step's rows: the head's
+	// block reads them beside the last block's output, which keeps its cache up with the session. Without them, and
+	// without Tokens, a pass leaves that cache as it is, and the session's drafts are worth nothing from then on.
+	IDs []int32
 }
 
-// Result is what a step returned: Hidden (T rows), Logits (below MaxID), or TopIDs and TopLogits; and the mark that
-// Step.MarkAt asked for, nil when the device had no memory for it, which is logged.
+// Result is what a step returned: Hidden (T rows), Logits (below MaxID), or TopIDs and TopLogits, of every row with
+// Step.Rows; and the mark that Step.MarkAt asked for, nil when the device had no memory for it, which is logged.
 type Result struct {
 	Hidden, Logits []float32
 	TopIDs         []int32
@@ -72,42 +82,23 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 			key += fmt.Sprint("|mark ", inner.id)
 		}
 	}
-	b := c.prev
-	built := b == nil || b.key != key
-	if !built { // the last pass's graph fits this one: only its inputs change
-		for i, st := range steps {
-			b.lanes[i].Step, b.lanes[i].pos = st, st.S.pos
-		}
-	} else {
-		if b != nil {
-			C.ggml_free(b.ctx)
-			c.prev = nil
-		}
-		ctx := C.new_ctx(graphSize, graphSize)
-		b = &builder{ctx: ctx, gf: C.ggml_new_graph_custom(ctx, graphSize, false), c: c, head: steps[0].Head, key: key}
-		for _, st := range steps {
-			b.lanes = append(b.lanes, &lane{Step: st, t0: b.T, pos: st.S.pos})
-			b.T += st.T
-		}
-		b.lanes[0].mk = inner
-		b.crop = b.head && len(steps) == 1 && b.T > 1
-		b.build()
-		if i := C.first_unsupported(backend, b.gf); i >= 0 && cpu != nil && !c.fellBack {
-			c.fellBack = true
-			t := C.ggml_graph_node(b.gf, i)
-			log.Printf("ggml: %s cannot run %s (%s), so the CPU runs it, slowly", Device(), C.GoString(C.ggml_op_desc(t)), C.GoString(&t.name[0]))
-		}
-		C.ggml_backend_sched_reset(c.sched)
-		if !C.ggml_backend_sched_alloc_graph(c.sched, b.gf) {
-			C.ggml_free(ctx)
-			if inner != nil {
-				inner.Release()
-			}
-			return nil, errors.New("ggml: out of device memory for the pass")
-		}
-		c.prev = b
+	lanes := make([]*lane, len(steps))
+	T := 0
+	for i, st := range steps {
+		lanes[i] = &lane{Step: st, t0: T, pos: st.S.pos, rep: st.S.rep}
+		T += st.T
 	}
-	b.setInputs()
+	lanes[0].mk = inner
+	b, built, err := c.graph(c.sched, &c.prev, key, lanes, func(b *builder) {
+		b.head, b.catchUp = steps[0].Head, c.catchesUp(steps)
+		b.crop = b.head && len(steps) == 1 && b.T > 1 && !steps[0].Rows && !b.catchUp
+	})
+	if err != nil {
+		if inner != nil {
+			inner.Release()
+		}
+		return nil, err
+	}
 	c.passStart(b)
 	if st := C.ggml_backend_sched_graph_compute(c.sched, b.gf); st != C.GGML_STATUS_SUCCESS || c.pageErr != nil {
 		C.ggml_free(b.ctx)
@@ -119,16 +110,20 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 	var ids []uint64
 	for i, ln := range b.lanes {
 		s := ln.S
+		before := s.pleTail
 		s.pos += ln.T
 		if b.pleEmb != nil {
 			tail := func(tokens []int32) []int32 { // the n-gram hash's tokens once the session has run these too
-				all := append(slices.Clone(s.pleTail), tokens...)
+				all := append(slices.Clone(before), tokens...)
 				return all[max(0, len(all)-(c.hp.pleNgram-1)):]
 			}
 			if ln.mk != nil {
 				ln.mk.pleTail = tail(ln.Tokens[:ln.MarkAt])
 			}
 			s.pleTail = tail(ln.Tokens)
+		}
+		if s.pend, s.rep, s.win, s.tail0 = 0, 0, nil, nil; ln.Window { // the rows are pending: all of them count until a rollback says fewer
+			s.pend, s.rep, s.win, s.tail0 = ln.T, ln.T, slices.Clone(ln.Tokens), before
 		}
 		switch {
 		case ln.mk != nil:
@@ -147,6 +142,54 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 		passLine(c.passLog, start, b.lanes[0].pos, b.T, ids, built, c.t0.Sub(start), time.Since(c.t0))
 	}
 	return res, nil
+}
+
+// graph returns the graph of a pass of lanes, ready to compute with its inputs set: the one *prev holds on sched when
+// its key is key, only its inputs changed, else a new one, which set finishes describing before it is built. *prev
+// is that graph from then on, allocated on sched until another one is.
+func (c *Chunk) graph(sched C.ggml_backend_sched_t, prev **builder, key string, lanes []*lane, set func(*builder)) (b *builder, built bool, err error) {
+	b = *prev
+	if built = b == nil || b.key != key; !built { // the last pass's graph fits this one: only its inputs change
+		for i, ln := range lanes {
+			b.lanes[i].Step, b.lanes[i].pos, b.lanes[i].rep = ln.Step, ln.pos, ln.rep
+		}
+	} else {
+		if b != nil {
+			C.ggml_free(b.ctx)
+			*prev = nil
+		}
+		ctx := C.new_ctx(graphSize, graphSize)
+		b = &builder{ctx: ctx, gf: C.ggml_new_graph_custom(ctx, graphSize, false), c: c, key: key, lanes: lanes}
+		for _, ln := range lanes {
+			b.T += ln.T
+		}
+		set(b)
+		b.build()
+		if i := C.first_unsupported(backend, b.gf); i >= 0 && cpu != nil && !c.fellBack {
+			c.fellBack = true
+			t := C.ggml_graph_node(b.gf, i)
+			log.Printf("ggml: %s cannot run %s (%s), so the CPU runs it, slowly", Device(), C.GoString(C.ggml_op_desc(t)), C.GoString(&t.name[0]))
+		}
+		C.ggml_backend_sched_reset(sched)
+		if !C.ggml_backend_sched_alloc_graph(sched, b.gf) {
+			C.ggml_free(ctx)
+			return nil, false, errors.New("ggml: out of device memory for the pass")
+		}
+		*prev = b
+	}
+	b.setInputs()
+	return b, built, nil
+}
+
+// catchesUp reports whether a pass of steps runs the MTP head's block over its rows: on a chunk that has it, when
+// every step brings its rows' token ids.
+func (c *Chunk) catchesUp(steps []Step) bool {
+	for _, st := range steps {
+		if st.Tokens == nil && st.IDs == nil {
+			return false
+		}
+	}
+	return c.mtp != nil
 }
 
 // check refuses a pass Forward cannot run, before anything changes.
@@ -182,6 +225,18 @@ func (c *Chunk) check(steps []Step) error {
 			return errors.New("ggml: negative TopK or MaxID")
 		case st.MarkAt < 0 || st.MarkAt > st.T:
 			return fmt.Errorf("ggml: a mark after %d of %d rows", st.MarkAt, st.T)
+		case st.Window && (st.T < 2 || st.T > c.Window() || st.MarkAt > 0 || len(steps) > 1):
+			return fmt.Errorf("ggml: a pass leaves 2 to %d rows of one session pending, with no mark: not %d of %d sessions, with one after %d",
+				c.Window(), st.T, len(steps), st.MarkAt)
+		case st.Rows && !st.Head, st.Rows && st.T > 1 && len(steps) > 1:
+			return errors.New("ggml: every row's candidates come from the head, for one session")
+		case st.IDs != nil && len(st.IDs) != st.T:
+			return fmt.Errorf("ggml: got %d ids for the MTP head and T=%d", len(st.IDs), st.T)
+		}
+		for _, id := range st.IDs {
+			if id < 0 || int(id) >= c.hp.vocab {
+				return fmt.Errorf("ggml: token id %d out of range", id)
+			}
 		}
 		for _, id := range st.Tokens {
 			if id < 0 || int(id) >= c.hp.vocab {
@@ -199,21 +254,22 @@ func (c *Chunk) check(steps []Step) error {
 // while the rows they attend over (kvLen) and the blocks they score (poolRows) keep their padded lengths: for 256
 // positions less the one by which the two paddings step apart.
 func (c *Chunk) passKey(steps []Step) string {
-	k := fmt.Sprint(steps[0].Head, steps[0].MaxID)
+	k := fmt.Sprint(steps[0].Head, steps[0].MaxID, c.catchesUp(steps))
 	for _, st := range steps {
 		s, p := st.S, c.qsaPlan(st.S.pos, st.T)
-		k += fmt.Sprintf("|%d %d %d %d %d %t %t %d %d", s.id, s.kvCap, st.T, c.kvLen(s, st.T), p.n, p.ring, p.dense, p.held, st.TopK)
+		k += fmt.Sprintf("|%d %d %d %d %d %t %t %d %d %t %t", s.id, s.kvCap, st.T, c.kvLen(s, st.S.pos+st.T), p.n, p.ring, p.dense, p.held, st.TopK,
+			st.Window, st.Rows)
 	}
 	return k
 }
 
-// kvLen is how many cache rows a pass of T tokens at s's position attends over: the positions it sees padded to 256,
-// as llama.cpp pads them, so that decode passes keep one graph for 256 positions. The mask hides the padding.
-func (c *Chunk) kvLen(s *Session, T int) int {
+// kvLen is how many cache rows a pass that ends at n positions of s attends over: the positions it sees padded to
+// 256, as llama.cpp pads them, so that decode passes keep one graph for 256 positions. The mask hides the padding.
+func (c *Chunk) kvLen(s *Session, n int) int {
 	if c.nAttn == 0 {
 		return 0
 	}
-	return min((s.pos+T+255)/256*256, s.kvCap)
+	return min((n+255)/256*256, s.kvCap)
 }
 
 // forwardInParts runs a step of more tokens than a pass carries as passes of at most m, one after another; the one
@@ -230,6 +286,9 @@ func (c *Chunk) forwardInParts(st Step, m int) ([]Result, error) {
 			part.Tokens = st.Tokens[i:j]
 		} else {
 			part.X = st.X[i*h : j*h]
+		}
+		if st.IDs != nil {
+			part.IDs = st.IDs[i:j]
 		}
 		res, err := c.Forward([]Step{part})
 		if err != nil {

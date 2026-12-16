@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 
 	"splitmeshai/internal/consumer"
@@ -10,13 +11,15 @@ import (
 )
 
 // loaded is a chunk ready to serve: its engine (nil for a seeder), what it tells the bridge, the files it serves (nil
-// for none), and the engine's limits: the positions a session may reach, and the tokens a pass may carry (0: any).
+// for none), and the engine's limits: the positions a session may reach, the tokens a pass may carry (0: any) and the
+// rows one may leave pending (0: none).
 type loaded struct {
 	eng     consumer.Engine
 	info    wire.Info
 	files   *consumer.Files
 	maxPos  int
 	maxRows int
+	window  int
 }
 
 // load readies the layers o names of the GGUF model at path, negative bounds meaning the layers the files hold; path
@@ -43,7 +46,20 @@ func load(path, modelID string, serveFiles, seed bool, o ggml.Options) (loaded, 
 		NLayers: f.NLayers, Hidden: f.Hidden, Vocab: f.Vocab, HasEmbed: o.Layer0 == 0, HasHead: o.Layer1 == f.NLayers,
 		Arch: f.Arch, Context: f.Context, Experts: f.Experts, ExpertsUsed: f.ExpertsUsed}}
 	if !seed {
-		if l.eng, l.maxPos, l.maxRows, err = loadEngine(f.Path, f.Hidden, o); err != nil {
+		// The chunk with the output layer drafts, with the model's MTP head: the file named, or the one beside the model.
+		switch head := l.info.HasHead && o.Window > 0; {
+		case o.MTP != "" && !head:
+			err = fmt.Errorf("-mtp goes with -draft on the consumer of the output layer: this one hosts layers %s of %d", l.info.Layers, f.NLayers)
+		case head && o.MTP == "":
+			if o.MTP, err = gguf.FindMTP(f.Path); err == nil && o.MTP == "" {
+				err = fmt.Errorf("-draft on the consumer of the output layer needs the model's MTP head, and there is no mtp-*.gguf beside %s: "+
+					"pull the one its repo publishes, or name one with -mtp", f.Path)
+			}
+		}
+		if err == nil {
+			l.eng, l.maxPos, l.maxRows, l.window, err = loadEngine(f.Path, f.Hidden, o)
+		}
+		if err != nil {
 			f.Close()
 			return loaded{}, err
 		}

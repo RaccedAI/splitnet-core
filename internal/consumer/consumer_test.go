@@ -28,11 +28,38 @@ type fakeEngine struct {
 	marksOut atomic.Int32 // marks released
 	mu       sync.Mutex
 	batches  []int
+	ids      [][]int32 // of each request it ran, the token ids it was told its rows have
+}
+
+// drafter is a fakeEngine that drafts: its guesses of the tokens after a position are the tokens truth holds there,
+// which a test knows from a run without guesses, or others where wrong says so.
+type drafter struct {
+	*fakeEngine
+	truth []int32
+	wrong func(pos int) bool
+	asked atomic.Int32
+}
+
+func (d *drafter) Draft(s Session, pos int, token int32, n int) ([]int32, error) {
+	if err := d.Rollback(s, pos); err != nil {
+		return nil, err
+	}
+	d.asked.Add(1)
+	var out []int32
+	for p := pos + 1; p <= pos+n && p < len(d.truth); p++ {
+		g := d.truth[p]
+		if d.wrong != nil && d.wrong(p) {
+			g = (g + 1) % 89
+		}
+		out = append(out, g)
+	}
+	return out, nil
 }
 
 type fakeSession struct {
 	e        *fakeEngine
 	pos, run int
+	runs     []int // after a pass that left its rows pending: its running value before the pass and after each row
 }
 
 func (s *fakeSession) Pos() int            { return s.pos }
@@ -67,6 +94,20 @@ func (e *fakeEngine) Rewind(s Session, m Mark) error {
 	return nil
 }
 
+// Rollback takes a position among the rows the session's last pass left pending, or the one before them.
+func (e *fakeEngine) Rollback(s Session, pos int) error {
+	fs := s.(*fakeSession)
+	switch back := fs.pos - pos; {
+	case back == 0:
+	case back < 0 || back >= len(fs.runs):
+		return errors.New("fake: no such position among the rows pending")
+	default:
+		fs.runs = fs.runs[:len(fs.runs)-back]
+		fs.pos, fs.run = pos, fs.runs[len(fs.runs)-1]
+	}
+	return nil
+}
+
 func (e *fakeEngine) Forward(batch []*Request) error {
 	e.entered.Add(1)
 	if e.gate != nil {
@@ -74,11 +115,15 @@ func (e *fakeEngine) Forward(batch []*Request) error {
 	}
 	e.mu.Lock()
 	e.batches = append(e.batches, len(batch))
+	for _, r := range batch {
+		e.ids = append(e.ids, slices.Clone(r.IDs)) // as they are now: the stage's own are written over later
+	}
 	e.mu.Unlock()
 	for _, r := range batch {
 		s := r.Session.(*fakeSession)
 		start := s.pos
 		s.pos += r.T
+		runs := []int{s.run}
 		if r.MarkAt > 0 && !e.memory {
 			r.Mark = &fakeMark{s: s, pos: start + r.MarkAt}
 		}
@@ -92,15 +137,27 @@ func (e *fakeEngine) Forward(batch []*Request) error {
 					in = in[i:]
 				}
 				s.run = (s.run*7 + int(in[0]) + 1) % 89
+				runs = append(runs, s.run)
 				if i+1 == r.MarkAt {
 					r.Mark = &fakeMark{s: s, pos: start + i + 1, run: s.run}
 				}
 				r.Hidden[i*fakeHidden], r.Hidden[i*fakeHidden+1] = float32(s.run), float32(s.run)
 			}
+			if s.runs = nil; r.Window {
+				s.runs = runs
+			}
 			if r.Head {
-				r.Hidden, r.TopIDs, r.TopLogits = nil, []int32{int32(s.run)}, []float32{1}
+				if r.Hidden, r.TopIDs, r.TopLogits = nil, nil, nil; !r.Rows {
+					runs = runs[len(runs)-2:]
+				}
+				for _, v := range runs[1:] { // a candidate for each row asked for
+					r.TopIDs, r.TopLogits = append(r.TopIDs, int32(v)), append(r.TopLogits, 1)
+				}
 			}
 			continue
+		}
+		if s.runs = nil; r.Window {
+			s.runs = make([]int, r.T+1)
 		}
 		if r.Head {
 			r.TopIDs, r.TopLogits = []int32{int32(s.pos)}, []float32{1}
@@ -513,22 +570,23 @@ func await(t *testing.T, msgs <-chan *wire.Msg) *wire.Msg {
 
 // ring plays the bridge of a consumer that is the whole model, so that every session is a ring of one stage.
 type ring struct {
-	t    *testing.T
-	wc   *wire.Conn
-	msgs <-chan *wire.Msg
+	t      *testing.T
+	wc     *wire.Conn
+	msgs   <-chan *wire.Msg
+	window int // what its assignments say the path keeps pending
 }
 
 func newRing(t *testing.T, cfg Config) *ring {
 	cfg.Info, cfg.MaxSessions, cfg.MaxPos, cfg.MaxBatch = fakeInfo(0, 24), 8, 1<<16, 8
 	wc, msgs := bridgedWith(t, cfg)
-	return &ring{t, wc, msgs}
+	return &ring{t, wc, msgs, cfg.Window}
 }
 
 // assign makes the stage take a run of the session, and returns its answer.
 func (r *ring) assign(session uint64, run uint16, at int, marks []int, maxNew int) *wire.Assigned {
 	r.t.Helper()
 	r.wc.Send(&wire.Msg{Assign: &wire.Assign{Session: session, First: true, Head: true, Pass: 4, At: at, Marks: marks, Run: run,
-		Sampling: &wire.Sampling{MaxNew: maxNew}}})
+		Sampling: &wire.Sampling{MaxNew: maxNew}, Window: r.window}})
 	m := await(r.t, r.msgs)
 	if m.Assigned == nil || m.Assigned.Session != session {
 		r.t.Fatalf("the answer to the assignment of session %d: %+v", session, m)

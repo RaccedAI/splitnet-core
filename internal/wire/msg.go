@@ -102,6 +102,14 @@ type Registry struct {
 // the stage keeps (Keep): it goes back to its mark at At, or stays where it is when that is At, before it answers.
 // Run counts the session's runs, 0 for its first and one more for each continue: every frame carries it, and a stage
 // drops the frames of another run.
+//
+// Window is how many rows of a pass every stage of the path keeps pending (Info.Window, the least of them; 0 when one
+// keeps none): a pass of 2 to Window rows that holds no mark is a window, and the frame after it may start anywhere
+// past the window's first row, which says that only the rows before it count. A head that drafts sends the token it
+// sampled and its guesses of the next ones as one frame of tokens, which the stages run as a window; it then picks a
+// token for each row, keeps the rows whose guess was the pick before, and starts its next frame behind them. To a
+// head that is not the first stage, the bridge sends the session's tokens as it sends them to the first, since the
+// head's guesses read them.
 type Assign struct {
 	Session     uint64 `json:",string"`
 	Home        string // the bridge that runs the session, as the forwarding bridge fills it in
@@ -115,6 +123,7 @@ type Assign struct {
 	Marks       []int
 	Inner       bool
 	Run         uint16
+	Window      int
 }
 
 // MaxMarks is the most marks a run asks for, and the most a stage holds for a session.
@@ -135,9 +144,12 @@ type End struct {
 }
 
 // Keep ends a session's run on a stage without freeing its state, so that a later Assign with At can continue it. The
-// stage answers with Kept.
+// stage answers with Kept. Pos, when it is not 0, is the position the session's tokens reach, as its bridge counts
+// them: a stage whose last pass was a window keeps its state there, dropping the rows past it that the head did not
+// keep, or had no time to say it kept.
 type Keep struct {
 	Session uint64 `json:",string"`
+	Pos     int    `json:",omitempty"`
 }
 
 // Kept answers a Keep, from the stage in From: the position its state is at, and the positions of the marks it holds

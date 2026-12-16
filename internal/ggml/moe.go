@@ -80,7 +80,7 @@ func (b *builder) route(L *layer, logits tensor) (ids, w tensor) {
 	// expanded now, as llama.cpp's build_moe_ffn does: the routing ops then sit in the order ggml-metal fuses into one
 	// kernel (softmax, top-k, the weights gathered and normalized)
 	b.expand(w)
-	if b.c.watch { // the pass stops once the picks are known: see Chunk.routed
+	if b.c.watch && !L.mtp { // the pass stops once the picks are known: see Chunk.routed
 		picks := C.ggml_cont(ctx, ids)
 		C.ggml_set_name(picks, cstr(fmt.Sprintf("routed.%d", L.i)))
 		b.expand(picks)

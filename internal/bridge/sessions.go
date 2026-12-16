@@ -28,6 +28,7 @@ type run struct {
 
 	mu       sync.Mutex
 	step0    int
+	fed      int               // the positions its run was fed up to: where the first token it samples goes
 	vocab    int32             // ids at or above it cannot be sampled
 	answers  chan answer       // the stages' answers to the Assign of the run under way
 	tokens   []wire.TokenEvent // those its server has not acknowledged yet: the first is token number base
@@ -132,7 +133,7 @@ func (b *Bridge) start(ctx context.Context, owner uint64, a wire.RunArgs) (wire.
 			return wire.RunReply{}, err
 		}
 		now := b.now()
-		r := &run{id: a.Session, owner: owner, model: model, path: path, step0: a.Step0, vocab: vocabFor(path, a.MaxToken),
+		r := &run{id: a.Session, owner: owner, model: model, path: path, step0: a.Step0, fed: len(a.Tokens), vocab: vocabFor(path, a.MaxToken),
 			answers: make(chan answer, len(path)), wake: make(chan struct{}), progress: now, polled: now, pinned: true}
 		b.sessions.mu.Lock()
 		if b.sessions.m[r.id] != nil {
@@ -203,7 +204,7 @@ func (b *Bridge) claim(owner uint64, a *wire.RunArgs) (*run, error) {
 	}
 	now := b.now()
 	r.kept, r.pinned, r.gen = false, true, r.gen+1
-	r.step0, r.vocab, r.answers = a.Step0, vocabFor(r.path, a.MaxToken), make(chan answer, len(r.path))
+	r.step0, r.fed, r.vocab, r.answers = a.Step0, a.At+len(a.Tokens), vocabFor(r.path, a.MaxToken), make(chan answer, len(r.path))
 	r.tokens, r.base, r.done, r.why, r.err, r.wake = nil, 0, false, "", "", make(chan struct{})
 	r.progress, r.polled = now, now
 	return r, nil
@@ -230,6 +231,16 @@ func innerFor(path []*node) bool {
 	return !slices.ContainsFunc(path, func(n *node) bool { return n.info.Encs>>wire.EncInner&1 == 0 })
 }
 
+// windowFor is how many rows of a pass every stage of path keeps pending (wire.Info.Window): the least of them, 0 when
+// one keeps none. A head drafts no further than that.
+func windowFor(path []*node) int {
+	w := path[0].info.Window
+	for _, n := range path[1:] {
+		w = min(w, n.info.Window)
+	}
+	return max(w, 0)
+}
+
 // encFor is how a stage encodes the hidden states it sends to next: the bridge's setting, or raw when next does not
 // say it reads that, as a consumer older than the encodings does not. An older stage sends raw whatever it is told.
 func (b *Bridge) encFor(next *node) uint8 {
@@ -240,7 +251,9 @@ func (b *Bridge) encFor(next *node) uint8 {
 }
 
 // assign has every stage take the session, then feeds the tokens to the first: only then, so that no frame can reach
-// a stage before its Assign. It returns the node that had no room, if that is why it failed.
+// a stage before its Assign. On a path of several stages that all keep rows pending, the head gets the tokens too, and
+// first: it may draft, and its guesses read the tokens of the rows it runs. It returns the node that had no room, if
+// that is why it failed.
 func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *node, err error) {
 	ids := make([]string, len(r.path))
 	for i, n := range r.path {
@@ -250,10 +263,10 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 	r.mu.Lock()
 	answers, gen := r.answers, r.gen
 	r.mu.Unlock()
-	n, pass := len(r.path), b.passFor(r.path)
+	n, pass, window := len(r.path), b.passFor(r.path), windowFor(r.path)
 	for i, st := range r.path {
 		as := &wire.Assign{Session: r.id, Index: i, Pred: ids[(i+n-1)%n], Succ: ids[(i+1)%n], First: i == 0, Head: i == n-1, Pass: pass,
-			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Inner: innerFor(r.path), Run: gen}
+			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Inner: innerFor(r.path), Run: gen, Window: window}
 		if as.Head {
 			s := a.Sampling
 			as.Sampling = &s
@@ -281,8 +294,14 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 		}
 	}
 	f := wire.Frame{Kind: wire.KindTokens, Session: r.id, Run: gen, Pos: a.At, T: len(a.Tokens), Payload: wire.Tokens(a.Tokens)}
-	if !r.path[0].send(&wire.Msg{Relay: &wire.Relay{Session: r.id, Frame: f.Append(nil)}}) {
-		return nil, lostErr(r.path[0], "it could not be reached")
+	fed := r.path[:1]
+	if window > 0 && n > 1 {
+		fed = []*node{r.path[n-1], r.path[0]}
+	}
+	for _, st := range fed {
+		if !st.send(&wire.Msg{Relay: &wire.Relay{Session: r.id, Frame: f.Append(nil)}}) {
+			return nil, lostErr(st, "it could not be reached")
+		}
 	}
 	return nil, nil
 }
@@ -342,12 +361,18 @@ func (b *Bridge) keep(ctx context.Context, owner, id uint64) (wire.KeepReply, er
 	if !r.done { // its server stopped it: the tokens still on their way go nowhere
 		r.done, r.why = true, wire.WhyFreed
 	}
+	// Where the session's tokens end: every one its head reported has run but the last. A stage whose last pass was a
+	// window keeps its state there, whatever rows of the window the head kept or it has heard of since.
+	at := 0
+	if n := r.base + len(r.tokens); n > 0 {
+		at = r.fed + n - 1
+	}
 	close(r.wake)
 	r.wake, r.keeps = make(chan struct{}), make(chan kept, len(r.path))
 	keeps := r.keeps
 	r.mu.Unlock()
 	for _, n := range r.path {
-		if !n.send(&wire.Msg{Keep: &wire.Keep{Session: id}}) {
+		if !n.send(&wire.Msg{Keep: &wire.Keep{Session: id, Pos: at}}) {
 			return fail(lostErr(n, "it could not be reached"))
 		}
 	}

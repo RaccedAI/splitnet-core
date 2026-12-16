@@ -41,6 +41,7 @@ type File struct {
 	Context        int    // context_length, 0 if the file does not say
 	Experts        int    // routed experts of each layer (expert_count), 0 for a dense model
 	ExpertsUsed    int    // how many of them a token runs (expert_used_count)
+	MTP            int    // MTP blocks after the decoder layers (nextn_predict_layers), which a chunk never takes
 
 	version uint32
 	align   int
@@ -82,8 +83,8 @@ var scalarSize = map[uint32]int{0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 
 var le = binary.LittleEndian
 
 // Find returns the model file at path: path itself unless it is a directory, else the one .gguf file in it (mmproj
-// files aside) or the first file of the one split model in it. It returns "" and no error for a directory without
-// .gguf files.
+// and mtp files aside) or the first file of the one split model in it. It returns "" and no error for a directory
+// without .gguf files.
 func Find(path string) (string, error) {
 	st, err := os.Stat(path)
 	if err != nil || !st.IsDir() {
@@ -95,7 +96,7 @@ func Find(path string) (string, error) {
 	}
 	var files, firsts []string
 	for _, m := range matches {
-		if !strings.HasPrefix(filepath.Base(m), "mmproj") {
+		if base := filepath.Base(m); !strings.HasPrefix(base, "mmproj") && !strings.HasPrefix(base, "mtp-") {
 			files = append(files, m)
 			if strings.Contains(filepath.Base(m), "-00001-of-") {
 				firsts = append(firsts, m)
@@ -111,6 +112,25 @@ func Find(path string) (string, error) {
 		return firsts[0], nil
 	}
 	return "", fmt.Errorf("%s holds %d model .gguf files: name one", path, len(files))
+}
+
+// FindMTP returns the model's MTP head beside the model file at path (a file, or a directory): the one mtp-*.gguf
+// file in its directory, as a model's repo names the head it publishes apart. It returns "" and no error when there
+// is none.
+func FindMTP(path string) (string, error) {
+	if st, err := os.Stat(path); err != nil {
+		return "", err
+	} else if !st.IsDir() {
+		path = filepath.Dir(path)
+	}
+	heads, err := filepath.Glob(filepath.Join(path, "mtp-*.gguf"))
+	if err != nil || len(heads) == 0 {
+		return "", err
+	}
+	if len(heads) > 1 {
+		return "", fmt.Errorf("%s holds %d MTP heads (mtp-*.gguf): name one", path, len(heads))
+	}
+	return heads[0], nil
 }
 
 // Open maps the GGUF model at path (a file, any file of a split model, or a directory Find resolves) and reads its
@@ -175,7 +195,7 @@ func (f *File) readModel(h *header) error {
 	if f.Arch == "" || blocks <= nextn {
 		return fmt.Errorf("%s: no general.architecture or %s.block_count", f.Path, f.Arch)
 	}
-	f.NLayers = blocks - nextn
+	f.NLayers, f.MTP = blocks-nextn, nextn
 	f.Hidden = h.u32(f.Arch+".embedding_length") * max(1, h.u32(f.Arch+".hyper_connection.count")) // as ggml.Chunk.Hidden computes it
 	f.Context = max(h.u32(f.Arch+".context_length"), 0)                                            // u32 is -1 for a key the file lacks
 	f.Experts, f.ExpertsUsed = max(h.u32(f.Arch+".expert_count"), 0), max(h.u32(f.Arch+".expert_used_count"), 0)

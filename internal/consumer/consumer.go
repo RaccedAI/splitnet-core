@@ -36,6 +36,8 @@ type Config struct {
 	Pass         int           // for measurements: a stage that is the whole path cuts passes of this many tokens whatever Assign.Pass says (0: as assigned)
 	MaxBatch     int           // most single-token steps of different sessions in one engine pass (at least 1)
 	BatchWait    time.Duration // how long such a pass waits for the steps of sessions that are about to step again (0: it takes what is queued)
+	Window       int           // rows a pass may leave pending, as the engine takes them (Request.Window); 0: none, and no session here is drafted for
+	Draft        int           // tokens a head guesses after each one it samples, when its engine drafts (Drafter) and the path keeps as many rows pending; 0: none
 
 	// Direct is the UDP address the consumer's direct links to other consumers use (":0" for any port); "" keeps every
 	// frame on the relay. Gateway is the NAT to ask for a port mapping: its address, "auto" to find it, "" not to ask.
@@ -89,7 +91,8 @@ type Consumer struct {
 	stages map[uint64]*stage // the sessions it is a stage of, by session
 	dead   error             // the engine failed: nothing is served any more
 
-	markOnce sync.Once // logs the size of a mark
+	markOnce  sync.Once // logs the size of a mark
+	draftOnce sync.Once // logs why the engine gave no drafts
 }
 
 // New returns a consumer serving cfg. One that hosts sessions and has cfg.Direct opens the socket of its direct links.
@@ -102,7 +105,7 @@ func New(cfg Config) (*Consumer, error) {
 	cfg.Info.Encs = wire.Encs
 	cfg.KeepSessions = max(cfg.KeepSessions, 0)
 	if cfg.Engine != nil {
-		cfg.Info.Keep = cfg.KeepSessions
+		cfg.Info.Keep, cfg.Info.Window = cfg.KeepSessions, cfg.Window
 	}
 	if cfg.Wire == nil {
 		cfg.Wire = wire.NewConn
@@ -389,9 +392,17 @@ func (c *Consumer) keep(wc *wire.Conn, k *wire.Keep) {
 	case st == nil:
 		wc.Send(&wire.Msg{Kept: &wire.Kept{Session: k.Session, Err: "not a stage of the session"}})
 	default:
+		st.keepAt.Store(int64(k.Pos))
 		st.keep.Store(true)
 		st.cancel()
 	}
+}
+
+// alone reports whether the consumer is a stage of one session only.
+func (c *Consumer) alone() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.stages) == 1
 }
 
 // forget takes a stage out of the sessions, unless its session's end or a failure took it out already, and reports
@@ -408,7 +419,7 @@ func (c *Consumer) forget(st *stage) bool {
 
 // deliver hands a frame that came from the node from to the stage of its session. Frames of sessions the consumer is
 // no stage of (ended ones, mostly), of another run of the session, for a stage that is being kept, from anyone but the
-// stage's predecessor, and warm frames go nowhere. A stage that is sent more than it can hold is being flooded, which
+// stage's predecessor (or, with a session's tokens, its bridge), and warm frames go nowhere. A stage that is sent more than it can hold is being flooded, which
 // ends its session.
 func (c *Consumer) deliver(from string, b []byte, direct bool) {
 	f, err := wire.ParseFrame(b)
@@ -422,7 +433,9 @@ func (c *Consumer) deliver(from string, b []byte, direct bool) {
 	c.mu.Lock()
 	st := c.stages[f.Session]
 	c.mu.Unlock()
-	if st == nil || f.Run != st.a.Run || st.keep.Load() || from != st.a.Pred && !(st.a.First && from == "" && f.Kind == wire.KindTokens) {
+	// a session's tokens come from its bridge: to the first stage, and to a head that may draft from them
+	fed := from == "" && f.Kind == wire.KindTokens && st != nil && (st.a.First || st.a.Head && st.a.Window > 0)
+	if st == nil || f.Run != st.a.Run || st.keep.Load() || from != st.a.Pred && !fed {
 		return
 	}
 	select {

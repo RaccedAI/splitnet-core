@@ -24,8 +24,11 @@ type builder struct {
 	T             int    // rows of the pass, every lane's
 	head          bool   // the output layer runs
 	crop          bool   // the head's last layer keeps only the last row: one lane of several rows
+	catchUp       bool   // the MTP head's block runs over the pass's rows, after the layers (mtp.go)
+	draft         bool   // the MTP head's block runs alone: a draft's row for each lane (Chunk.Draft)
 	key           string // passKey
 	ids, xin, pos tensor
+	mtpIDs        tensor   // the token ids the MTP head's block reads: the rows' own, or a draft's token before
 	pleEmb        tensor   // qwen4exp: the n-gram embedding of the pass's tokens, gathered on the host
 	out           tensor   // the hidden states of every row, or the head's logits, [vocab, rows]
 	topIDs, top   tensor   // the head's candidates and their logits, [k, rows]
@@ -41,6 +44,14 @@ type lane struct {
 	rows    tensor // i64 [T]: the cache rows the lane's keys go to, its positions
 	qsa     *qsaInputs
 	mk      *Mark // the mark the graph writes, of the session after MarkAt of the lane's rows (nil: none inside the pass)
+
+	// in a chunk with a window: how many of the rows the session's last pass left pending this one goes on from, and
+	// the inputs that say so
+	rep      int
+	repN     tensor // i32 [1]: rep, which the delta rule replays
+	repCols  tensor // i32 [convK-1]: the columns of a conv history that are its window behind those rows
+	repColsP tensor // i32: the same of the PLE conv's history
+	hsel     tensor // i32 [1]: the row of the session's hrow that is the last block's output before the lane's first row
 }
 
 func (b *builder) input(t tensor) tensor {
@@ -52,17 +63,19 @@ func (b *builder) build() {
 	c, ctx, T := b.c, b.ctx, b.T
 	b.logits = make([]tensor, len(c.layers))
 	var x tensor
-	if c.HasEmbed() {
+	switch {
+	case b.draft:
+	case c.HasEmbed():
 		b.ids = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(T)))
 		x = C.ggml_get_rows(ctx, c.embed, b.ids)
-	} else {
+	default:
 		b.xin = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(c.Hidden()), i64(T)))
 		x = b.xin
 	}
 	if c.nAttn > 0 {
 		b.pos = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(4*T)))
 		for _, ln := range b.lanes {
-			ln.n = c.kvLen(ln.S, ln.T)
+			ln.n = c.kvLen(ln.S, ln.pos+ln.T)
 			ln.rows = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I64, i64(ln.T)))
 			if c.sparse(ln.pos + ln.T) {
 				ln.qsa = b.newQSAInputs(ln)
@@ -72,15 +85,33 @@ func (b *builder) build() {
 			}
 		}
 	}
-	if c.hp.hc > 0 {
+	for _, ln := range b.lanes {
+		i32 := func(n int) tensor { return b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(n))) }
+		if c.window > 0 && !b.draft {
+			ln.repN, ln.repCols = i32(1), i32(c.hp.convK-1)
+			if c.ple != nil {
+				ln.repColsP = i32((c.hp.pleConvK - 1) * c.hp.pleNgram)
+			}
+		}
+		if b.catchUp {
+			ln.hsel = i32(1)
+		}
+	}
+	if b.catchUp || b.draft {
+		b.mtpIDs = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(T)))
+	}
+	switch {
+	case b.draft:
+		b.out = b.buildDraft()
+	case c.hp.hc > 0:
 		b.out = b.buildHC(x)
-	} else {
+	default:
 		for i := range c.layers {
 			x = b.layer(i, x, i == len(c.layers)-1)
 		}
 		b.out = x
 		if b.head { // x is the last row only when crop
-			b.out = C.ggml_mul_mat(ctx, c.output, b.norm(x, c.norm))
+			b.out = C.ggml_mul_mat(ctx, c.output, b.norm(b.headRows(x, 1), c.norm))
 		}
 	}
 	k := 0
@@ -106,16 +137,37 @@ func (b *builder) build() {
 	}
 }
 
+// headRows are the rows of x, whose dimension d counts them, that the output layer runs: all of a pass whose lanes
+// are single rows, or that asks for every row (Step.Rows), else the last row, which is all x holds after a crop.
+func (b *builder) headRows(x tensor, d int) tensor {
+	n := int(x.ne[d])
+	if len(b.lanes) > 1 || b.lanes[0].Rows || n == 1 {
+		return x
+	}
+	ne := [4]C.int64_t{x.ne[0], x.ne[1], x.ne[2], x.ne[3]}
+	ne[d] = 1
+	return C.ggml_view_4d(b.ctx, x, ne[0], ne[1], ne[2], ne[3], x.nb[1], x.nb[2], x.nb[3], C.size_t(n-1)*x.nb[d])
+}
+
 func (b *builder) setInputs() {
-	var ids []int32
+	var ids, mtp []int32
 	var x []float32
 	for _, ln := range b.lanes {
 		ids, x = append(ids, ln.Tokens...), append(x, ln.X...)
+		if ln.Tokens != nil {
+			mtp = append(mtp, ln.Tokens...)
+		} else {
+			mtp = append(mtp, ln.IDs...)
+		}
 	}
-	if b.ids != nil {
+	switch {
+	case b.ids != nil:
 		setInput(b.ids, ids)
-	} else {
+	case b.xin != nil:
 		setInput(b.xin, x)
+	}
+	if b.mtpIDs != nil {
+		setInput(b.mtpIDs, mtp)
 	}
 	if b.pleEmb != nil {
 		var rows []int32
@@ -123,6 +175,25 @@ func (b *builder) setInputs() {
 			rows = append(rows, b.c.pleRows(ln.S.pleTail, ln.Tokens)...)
 		}
 		setInput(b.pleEmb, b.c.ple.gather(rows))
+	}
+	for _, ln := range b.lanes {
+		from := func(n int) []int32 { // the n columns of a history behind the pending rows the lane keeps
+			cols := make([]int32, n)
+			for i := range cols {
+				cols[i] = int32(ln.rep + i)
+			}
+			return cols
+		}
+		if ln.repN != nil {
+			setInput(ln.repN, []int32{int32(ln.rep)})
+			setInput(ln.repCols, from(int(ln.repCols.ne[0])))
+		}
+		if ln.repColsP != nil {
+			setInput(ln.repColsP, from(int(ln.repColsP.ne[0])))
+		}
+		if ln.hsel != nil {
+			setInput(ln.hsel, []int32{int32(max(ln.rep, 1) - 1)})
+		}
 	}
 	if b.pos == nil {
 		return
@@ -151,7 +222,7 @@ func (b *builder) setInputs() {
 			setInput(ln.mask, mask)
 		}
 		if ln.qsa != nil {
-			ln.qsa.set(b.c, ln.pos, ln.T, n)
+			ln.qsa.set(b.c, ln, n)
 		}
 	}
 	setInput(b.pos, pos)
@@ -176,7 +247,11 @@ func (b *builder) results() []Result {
 		k, ids, top = int(b.topIDs.ne[0]), getOutput[int32](b.topIDs), getOutput[float32](b.top)
 	}
 	for i, ln := range b.lanes {
-		row := i // a lane's last row: lanes of one row each, or a cropped single lane
+		// a lane's rows of the output: its one row among the lanes', the last row's alone, or all of them (Step.Rows)
+		row, rows := i, 1
+		if ln.Rows {
+			row, rows = 0, ln.T
+		}
 		if ln.TopK == 0 {
 			if logits == nil {
 				logits = getOutput[float32](b.out)
@@ -185,21 +260,28 @@ func (b *builder) results() []Result {
 			if m := int(ln.MaxID); m > 0 && m < n {
 				n = m
 			}
-			res[i].Logits = logits[row*vocab : row*vocab+n]
+			for r := row; r < row+rows; r++ {
+				res[i].Logits = append(res[i].Logits, logits[r*vocab:r*vocab+n]...)
+			}
+			if rows == 1 { // as it was: the output's own memory
+				res[i].Logits = logits[row*vocab : row*vocab+n]
+			}
 			continue
 		}
-		c := make([]int, k)
-		for j := range c {
-			c[j] = row*k + j
-		}
-		sort.Slice(c, func(a, b int) bool { // best first, ties to the lower id
-			if top[c[a]] != top[c[b]] {
-				return top[c[a]] > top[c[b]]
+		for r := row; r < row+rows; r++ {
+			c := make([]int, k)
+			for j := range c {
+				c[j] = r*k + j
 			}
-			return ids[c[a]] < ids[c[b]]
-		})
-		for _, j := range c[:min(ln.TopK, k)] {
-			res[i].TopIDs, res[i].TopLogits = append(res[i].TopIDs, ids[j]), append(res[i].TopLogits, top[j])
+			sort.Slice(c, func(a, b int) bool { // best first, ties to the lower id
+				if top[c[a]] != top[c[b]] {
+					return top[c[a]] > top[c[b]]
+				}
+				return ids[c[a]] < ids[c[b]]
+			})
+			for _, j := range c[:min(ln.TopK, k)] {
+				res[i].TopIDs, res[i].TopLogits = append(res[i].TopIDs, ids[j]), append(res[i].TopLogits, top[j])
+			}
 		}
 	}
 	return res

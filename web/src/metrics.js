@@ -20,13 +20,17 @@ export function timings(steps) {
   })
 }
 
-/** rates gives the tokens per second at each generated token, over the n steps up to it. */
+/**
+ * rates gives the tokens per second at each generated token, over the n steps up to it. A token that came with the
+ * one before it, from a draft that was right, has no time of its own (step_ns 0): it counts, and the window's time is
+ * with the token it came with. A stretch without any time gives no rate.
+ */
 export function rates(steps, n = 8) {
-  const ns = decode(steps).map(s => s.step_ns).filter(v => v > 0)
+  const ns = decode(steps).map(s => Math.max(s.step_ns ?? 0, 0))
   return ns.map((_, i) => {
-    const w = ns.slice(Math.max(0, i - n + 1), i + 1)
-    return (w.length * 1e9) / sum(w, v => v)
-  })
+    const w = ns.slice(Math.max(0, i - n + 1), i + 1), t = sum(w, v => v)
+    return t > 0 ? (w.length * 1e9) / t : null
+  }).filter(v => v !== null)
 }
 
 /**

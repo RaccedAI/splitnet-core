@@ -1,6 +1,31 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestDefaultDraft(t *testing.T) {
+	with, without := t.TempDir(), t.TempDir()
+	for _, f := range []string{filepath.Join(with, "m.gguf"), filepath.Join(with, "mtp-m.gguf"), filepath.Join(without, "m.gguf")} {
+		if err := os.WriteFile(f, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		model, mtp string
+		seed       bool
+		want       int
+	}{
+		{with, "", false, 3}, {filepath.Join(with, "m.gguf"), "", false, 3}, {with, "", true, 0},
+		{without, "", false, 0}, {without, "head.gguf", false, 3}, {without, "head.gguf", true, 0}, {"", "", false, 0},
+	} {
+		if got := defaultDraft(tc.model, tc.mtp, tc.seed); got != tc.want {
+			t.Errorf("defaultDraft(%q, %q, %v) = %d, want %d", tc.model, tc.mtp, tc.seed, got, tc.want)
+		}
+	}
+}
 
 func TestParseLayers(t *testing.T) {
 	for _, tc := range []struct {
