@@ -45,14 +45,18 @@ type Chunk struct {
 	ple            *hostTable // qwen4exp: the n-gram embedding table, on the host of the chunk with the PLE layer
 	layers         []layer
 	nAttn, nQSA    int
-	kvType         C.enum_ggml_type // of a session's K and V caches
-	sched          C.ggml_backend_sched_t
-	prev           *builder // the last pass's graph, still allocated: the next pass reruns it if its key matches
+	kvType         C.enum_ggml_type           // of a session's K and V caches
+	graphs         [2*MaxWindow + 1]graphSlot // the graphs of the last passes, by their rows (slotFor)
+	bank           *bank                      // the states of the sessions that step together, nil before any did
+	rowed          bool                       // the device attends for several sessions in one op (rowedDevice)
 	maxPos         int
 	fellBack       bool // an op of a pass ran on the CPU, which was logged
 	window         int  // rows a pass may leave pending (Options.Window), 0: none
 	mtp            *mtpHead
-	pager          // routed experts kept on the host, and the stop after each layer's routing (paging.go)
+	pool           pool       // the caches of every session (pool.go)
+	sessions       []*Session // the live ones, whose views a pool that moves points anew
+	kvLimit        int64      // Options.KVBytes
+	pager                     // routed experts kept on the host, and the stop after each layer's routing (paging.go)
 }
 
 func (c *Chunk) NLayers() int { return c.hp.nLayer }
@@ -98,10 +102,16 @@ func (c *Chunk) ringRows() int {
 	return (kp + c.window + kp - 1) / kp * kp
 }
 
-// KVBytesPerPos is the most that one more position costs a session: K and V of every attention layer, and the raw
-// indexer key of every sparse one, which past the positions a session passes while dense is a pooled key for each
-// kpool of them (Chunk.kvBytes).
-func (c *Chunk) KVBytesPerPos() int64 { return int64(2*c.nAttn*c.kvRow() + c.nQSA*c.idxRow()) }
+// KVBytesPerPos is the most that one more position costs a session: K and V of every attention layer, and of every
+// sparse one the raw indexer key, which stops at the positions a session passes while dense, and a pooled key for
+// each kpool positions (Chunk.kvBytes).
+func (c *Chunk) KVBytesPerPos() int64 {
+	b := int64(2*c.nAttn*c.kvRow() + c.nQSA*c.idxRow())
+	if c.nQSA > 0 {
+		b += int64((c.nQSA*c.idxRow() + c.hp.kpool - 1) / c.hp.kpool)
+	}
+	return b
+}
 
 // kvRow is the bytes of a position's keys, or values, in a layer's cache.
 func (c *Chunk) kvRow() int { return int(C.ggml_row_size(c.kvType, i64(c.hp.nHeadKV*c.hp.headDim))) }
@@ -229,19 +239,18 @@ func (c *Chunk) bind(tied bool) error {
 	return nil
 }
 
-// Close frees the weights; sessions must be released first.
+// Close frees the weights and the sessions' pool; sessions must be released first.
 func (c *Chunk) Close() {
-	if c.prev != nil {
-		C.ggml_free(c.prev.ctx)
+	for i := range c.graphs {
+		c.graphs[i].free()
 	}
+	c.bank.free()
+	c.pool.free()
 	if c.ple != nil {
 		syscall.Munmap(c.ple.mm)
 	}
 	c.stopPager()
 	c.mtp.free()
-	if c.sched != nil {
-		C.ggml_backend_sched_free(c.sched)
-	}
 	if c.buf != nil {
 		C.ggml_backend_buffer_free(c.buf)
 	}

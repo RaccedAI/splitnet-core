@@ -11,7 +11,7 @@ import (
 
 // defaultDraft is -draft when the command line does not set it: 3 guesses on a consumer that loads its weights, where
 // the model's MTP head is beside the model (mtp-*.gguf) or -mtp names one; else none. A model without a head cannot
-// draft, and a window would only change how its passes are built.
+// draft with one: its windows are -lookup's.
 func defaultDraft(model, mtp string, seed bool) int {
 	if seed {
 		return 0
@@ -23,6 +23,30 @@ func defaultDraft(model, mtp string, seed bool) int {
 		return 3
 	}
 	return 0
+}
+
+// defaultLookup is -lookup when the command line does not set it: 7 guesses, the most a window holds, on a consumer that
+// loads its weights, with or without an MTP head; a seeder hosts no sessions. Measured with 7 (README, Measured, Drafts
+// by lookup): a guess takes no pass to make, and lookup guesses only after a run of tokens that stood before. What it
+// costs is the rows the consumer then keeps pending: nothing on an RTX PRO 6000, and 2 to 10% of every pass on an M1
+// Pro, which a model without a head pays for this default (chosen on 2026-12-20, before that was measured; -lookup 0
+// there, or a default by the device as defaultBeside's, are the ways out).
+func defaultLookup(seed bool) int {
+	if seed {
+		return 0
+	}
+	return 7
+}
+
+// defaultBeside is -draft-beside when the command line does not set it: as many guesses as -draft on a CUDA device,
+// where a row is cheap beside what a pass costs whatever it holds and every guess beside other sessions gained (Flash-Next
+// on an RTX PRO 6000: four clients 38% with one guess, 56% with three), else one: on an M1 Pro a row costs the same in
+// any pass, and a second guess beside others lost what the first had gained. Other devices were not measured.
+func defaultBeside(device string, draft int) int {
+	if strings.HasPrefix(device, "CUDA") {
+		return draft
+	}
+	return 1
 }
 
 // parseLayers reads "a:b"; "" gives -1, -1: a chunk file's own range, else every layer.

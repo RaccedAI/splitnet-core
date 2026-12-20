@@ -19,8 +19,13 @@ import (
 // the ring by sending the first stage the token, or "next" after a pass that is not the prompt's last. One frame is
 // under way per session at any time, so a stage is a loop in a goroutine of its own, around the worker all sessions
 // share. Every stage marks the session's state at the rows of its passes that are its assignment's marks; the first
-// stage ends a pass at a mark inside it only when a stage of the path cannot mark there (Assign.Inner).
-// A stage that continues a kept session (Assign.At) first brings its state back to At.
+// stage ends a pass at a mark inside it only when a stage of the path cannot mark there (Assign.Inner). The prefix
+// mark (Assign.Prefix) counts among the marks, and every stage knows it by its position. A stage that continues a kept
+// session (Assign.At) first brings its state back to At; one that starts as a copy (Assign.From) first has it copied.
+//
+// While another stage of its consumer is mid-answer, a first stage cuts a prompt into passes of the consumer's hold
+// rows at most (Config.PromptHold), so that the other session's steps wait no longer than the hold for a pass. A stage
+// is mid-answer from a single-row step or a window to its next pass of a prompt.
 //
 // On a path whose every stage keeps rows pending (Assign.Window), a pass of 2 to that many rows without a mark is a
 // window: the frame after it may start anywhere past the window's first row, and the stage then goes on from there,
@@ -40,6 +45,8 @@ type stage struct {
 	keep   atomic.Bool  // the bridge asked to keep the session's state (Keep): the stage stops, and exit keeps it
 	keepAt atomic.Int64 // with keep: where the session's tokens end by the bridge's count (Keep.Pos), 0 when it said none
 
+	marks   []int         // Assign.Marks with Assign.Prefix among them
+	mid     bool          // mid-answer: counted in Consumer.answering
 	pos     int           // positions the chunk has run
 	pending []int32       // first stage: tokens fed and not run yet
 	win     int           // rows of its last pass, when that was a window: they are pending
@@ -50,13 +57,17 @@ type stage struct {
 	// a head on a path with windows
 	sent    []int32 // the frame it last sent the first stage, a token it sampled and its guesses of the next ones, which starts at sentPos
 	sentPos int
-	toks    []int32 // when it is not the first stage: the session's tokens from position toks0 on, which its engine's drafts read
+	toks    []int32 // the session's tokens from position toks0 on: when it is not the first stage, for its engine's drafts, and with Config.Lookup, for its own
 	toks0   int
 	blind   bool           // a pass ran without its rows' tokens, so the engine's drafts are of a hole: it asks for none any more
 	tried   [maxDrafts]int // guesses it sent, by their place after the token
 	right   [maxDrafts]int // those that the pick before them turned out to be
 	windows int            // frames it sent with guesses
 	draftNs time.Duration  // what it waited for the engine's guesses
+	looked  bool           // sent's guesses are from the session's own tokens (lookup), not the engine's
+	ltried  [maxDrafts]int // of tried, right and windows, those of lookup's guesses
+	lright  [maxDrafts]int
+	lwins   int
 }
 
 // maxDrafts is the most guesses a head sends after a token: a window holds no more rows.
@@ -76,6 +87,11 @@ const inboxLen = 8
 func newStage(c *Consumer, conn *wire.Conn, a wire.Assign) *stage {
 	st := &stage{c: c, conn: conn, a: a, inbox: make(chan inFrame, inboxLen), done: make(chan struct{}), pos: a.At}
 	st.ctx, st.cancel = context.WithCancel(context.Background())
+	st.marks = a.Marks
+	if a.Prefix > 0 {
+		i, _ := slices.BinarySearch(a.Marks, a.Prefix)
+		st.marks = slices.Insert(slices.Clone(a.Marks), i, a.Prefix)
+	}
 	if a.Sampling != nil {
 		st.step = a.Sampling.Step0
 	}
@@ -91,6 +107,7 @@ func (st *stage) run() {
 			log.Printf("session %x ended after %d tokens sampled here%s", st.a.Session, st.step-s.Step0, st.drafted())
 		}()
 	}
+	defer st.answer(false)
 	if st.a.At > 0 && !st.resume() {
 		return
 	}
@@ -109,20 +126,24 @@ func (st *stage) run() {
 	}
 }
 
-// resume brings the kept state of the session back to At for a continue, and answers the assignment, which the bridge
-// waits for before it feeds the session anything. A stage that cannot continue it says why and leaves; its state goes
-// with it.
+// resume brings the kept state of the session back to At for a continue, or copies another session's state there
+// (From), and answers the assignment, which the bridge waits for before it feeds the session anything. A stage that
+// cannot continue it says why and leaves; its state goes with it, and the source of a copy stays as it is.
 func (st *stage) resume() bool {
-	id, at := st.a.Session, st.a.At
+	id, at, from := st.a.Session, st.a.At, st.a.From
 	var rerr error
-	res := st.c.do(st.ctx, &job{call: func(t *table) { rerr = t.resume(id, at, st.c.cfg.Engine) }})
+	call, what := func(t *table) { rerr = t.resume(id, at, st.c.cfg.Engine) }, "continue the session"
+	if from > 0 {
+		call, what = func(t *table) { rerr = st.c.fork(t, id, from, at) }, fmt.Sprintf("copy session %x", from)
+	}
+	res := st.c.do(st.ctx, &job{call: call})
 	err := res.err // the session ended meanwhile: the job may still run, and exit's release comes after it
 	if err == nil {
 		err = rerr
 	}
 	reply := &wire.Assigned{Session: id}
 	if err != nil {
-		reply.Err = fmt.Sprintf("cannot continue the session at %d: %v", at, err)
+		reply.Err = fmt.Sprintf("cannot %s at %d: %v", what, at, err)
 		st.c.forget(st)
 	}
 	st.conn.Send(&wire.Msg{Assigned: reply})
@@ -136,19 +157,20 @@ func (st *stage) resume() bool {
 // keeps nothing.
 func (st *stage) exit() {
 	id := st.a.Session
-	free := &job{pass: pass{session: id}, free: true}
+	last := &job{pass: pass{session: id}, free: true} // it names the session, so that no pass waits for a step of it (worker.take)
 	if !st.keep.Load() {
-		st.c.do(context.Background(), free)
+		st.c.do(context.Background(), last)
 		return
 	}
 	k := &wire.Kept{Session: id}
 	if !st.c.forget(st) {
-		st.c.do(context.Background(), free)
+		st.c.do(context.Background(), last)
 		k.Err = "the session ended"
 	} else {
 		var err error
 		at := int(st.keepAt.Load())
-		st.c.do(context.Background(), &job{call: func(t *table) { k.Pos, k.Marks, err = t.keep(id, at, st.c.cfg.Engine) }})
+		last.free, last.call = false, func(t *table) { k.Pos, k.Marks, k.Prefix, err = t.keep(id, at, st.c.cfg.Engine) }
+		st.c.do(context.Background(), last)
 		if err != nil {
 			k.Err = err.Error()
 		}
@@ -197,6 +219,14 @@ func (st *stage) take(in inFrame) error {
 			}
 		}
 		st.pending = append(st.pending, ids...)
+		if a.Head && a.Window > 0 && st.c.cfg.Lookup > 0 { // the prompt, for the head's own guesses: no bridge sends a first stage its tokens twice
+			if st.toks == nil {
+				st.toks0 = f.Pos
+			}
+			if lo := f.Pos - st.toks0; lo >= 0 && lo <= len(st.toks) {
+				st.toks = append(st.toks[:lo], ids...)
+			}
+		}
 	case a.First && f.Kind == wire.KindNext && len(st.pending) > 0:
 	case !a.First && f.Kind == wire.KindHidden && f.T > 0:
 		if p.x, p.T = wire.HiddenOf(f.Enc, f.Payload, f.T, st.c.cfg.Info.Hidden), f.T; p.x == nil {
@@ -207,9 +237,12 @@ func (st *stage) take(in inFrame) error {
 	}
 	if a.First {
 		pass := st.passRows()
+		if st.c.cfg.PromptHold > 0 && st.c.othersAnswering(st.mid) {
+			pass = min(pass, int(st.c.holdRows.Load()))
+		}
 		p.T = min(len(st.pending), pass)
 		// A pass holds at most one mark, and it ends at the first unless every stage marks inside a pass.
-		if ms := marksIn(a.Marks, st.pos, p.T); len(ms) > 1 || len(ms) == 1 && ms[0] < st.pos+p.T && !(a.Inner || a.Head) {
+		if ms := marksIn(st.marks, st.pos, p.T); len(ms) > 1 || len(ms) == 1 && ms[0] < st.pos+p.T && !(a.Inner || a.Head) {
 			p.T = ms[0] - st.pos
 		}
 		p.tokens, last = st.pending[:p.T], p.T == len(st.pending)
@@ -218,10 +251,11 @@ func (st *stage) take(in inFrame) error {
 		return fmt.Errorf("position %d is past the %d this consumer takes", st.pos+p.T, st.c.cfg.MaxPos)
 	}
 	p.session, p.pos = a.Session, st.pos
-	if ms := marksIn(a.Marks, st.pos, p.T); len(ms) > 0 {
-		p.mark = ms[0] - st.pos
+	if ms := marksIn(st.marks, st.pos, p.T); len(ms) > 0 {
+		p.mark, p.prefix = ms[0]-st.pos, ms[0] == a.Prefix
 	}
 	p.window = p.T >= 2 && p.T <= a.Window && p.mark == 0
+	p.quiet = a.Head && !last && !p.window // nothing reads what the head's pass of a part of a prompt gives
 	if s := a.Sampling; a.Head && last {
 		p.head, p.topK, p.maxToken = true, sample.Want(s.Temp, s.TopK), s.MaxToken
 		// the window it sent itself comes round: a pick for every row
@@ -236,6 +270,7 @@ func (st *stage) take(in inFrame) error {
 			st.blind = true
 		}
 	}
+	st.answer(p.T == 1 && p.pos > 0 || p.window)
 	res := st.c.do(st.ctx, &job{pass: p})
 	switch {
 	case res.err != nil:
@@ -265,6 +300,17 @@ func (st *stage) take(in inFrame) error {
 	rec.Out, rec.Send = uint32(len(out.Payload)), time.Now().UnixNano()
 	out.Hops = append(hops, rec)
 	return st.send(&out)
+}
+
+// answer says whether the stage is mid-answer, and counts it in its consumer's stages that are.
+func (st *stage) answer(mid bool) {
+	switch {
+	case mid && !st.mid:
+		st.c.answering.Add(1)
+	case !mid && st.mid:
+		st.c.answering.Add(-1)
+	}
+	st.mid = mid
 }
 
 // passRows is the most rows the first stage puts in a pass.
@@ -333,79 +379,116 @@ func (st *stage) close(r *Request, hops []wire.HopRec, last, rows bool) error {
 			if st.sent[row+1] != tok { // the row after this one ran another token: nothing from it on counts
 				break
 			}
-			st.right[row]++
+			if st.right[row]++; st.looked {
+				st.lright[row]++
+			}
 		}
 	}
 	next := st.pos - n + kept // where tok goes: behind the rows that were right
 	frame := []int32{tok}
-	if d := st.drafts(next); d > 0 {
-		frame = append(frame, st.draft(next, tok, d)...)
+	lo := next - st.toks0
+	held := st.toks != nil && lo >= 0 && lo <= len(st.toks) // it holds the session's tokens up to tok's place: tok joins them, and then its guesses
+	if held {
+		st.toks = append(st.toks[:lo], tok)
+	}
+	st.looked = false
+	if d, l := st.drafts(next); d+l > 0 {
+		var g []int32
+		if l > 0 && held {
+			least := st.c.cfg.LookupMin
+			if d > 0 { // the engine would guess here: only a run that is surer than it goes first
+				least = st.c.cfg.LookupSure
+			}
+			g = lookup(st.toks, least, l)
+		}
+		if st.looked = len(g) > 0; !st.looked && d > 0 {
+			g = st.draft(next, tok, d)
+		}
+		frame = append(frame, g...)
 	}
 	for i := range frame[1:] {
-		st.tried[i]++
+		if st.tried[i]++; st.looked {
+			st.ltried[i]++
+		}
 	}
 	if len(frame) > 1 {
-		st.windows++
+		if st.windows++; st.looked {
+			st.lwins++
+		}
 	}
 	st.sent, st.sentPos = frame, next
-	if lo := next - st.toks0; st.toks != nil && lo >= 0 && lo <= len(st.toks) {
-		st.toks = append(st.toks[:lo], frame...)
+	if held {
+		st.toks = append(st.toks, frame[1:]...)
 	}
 	return st.send(&wire.Frame{Kind: wire.KindTokens, Session: a.Session, Pos: next, T: len(frame), Payload: wire.Tokens(frame)})
 }
 
-// drafts is how many guesses the head sends with the token that goes to position pos: as many as it is set to make
-// and as the path's window, a pass, the tokens left to generate and the positions left hold, and none when its
-// engine does not draft, or would without the tokens of some rows.
-// ponytail: none either while this consumer runs another session: a window is a pass of its own, where single tokens
-// of several sessions share one. Windows of several sessions in one pass need the engine's sessions as a batch
-// dimension.
-func (st *stage) drafts(pos int) int {
-	a, s := &st.a, st.a.Sampling
-	if _, ok := st.c.cfg.Engine.(Drafter); !ok || st.blind || !st.c.alone() {
-		return 0
+// drafts is how many guesses the head sends with the token that goes to position pos: head of them by its engine, look
+// from the session's own tokens where its last ones stood before (lookup). Each is as many as the consumer is set to
+// make and as the path's window, a pass, the tokens left to generate and the positions left hold; head is none when the
+// engine does not draft, or would without the tokens of some rows. While another session of its consumer is
+// mid-answer head is Config.DraftBeside at most, and look no more than head: that session's steps share this one's
+// passes, and run as many rows as the longest window there, whether its own guesses are right or not. So lookup then
+// fills the rows the engine's guesses would have had, and guesses nothing beside others where no engine does.
+// ponytail: none of either while this consumer runs another session where its engine takes no windows beside other
+// steps (Config.Mix, as with paged experts): a window is then a pass of its own, where single tokens share one.
+func (st *stage) drafts(pos int) (head, look int) {
+	a, s, cfg := &st.a, st.a.Sampling, &st.c.cfg
+	if _, ok := cfg.Engine.(Drafter); ok && !st.blind {
+		head = cfg.Draft
+	}
+	if head <= 0 && cfg.Lookup <= 0 || !cfg.Mix && !st.c.alone() {
+		return 0, 0
 	}
 	left := s.MaxNew - (st.step - s.Step0) // the token itself gives the first of these
-	return max(0, min(st.c.cfg.Draft, maxDrafts, a.Window-1, st.passRows()-1, left-1, st.c.cfg.MaxPos-pos-1))
+	most, look := min(maxDrafts, a.Window-1, st.passRows()-1, left-1, cfg.MaxPos-pos-1), cfg.Lookup
+	if st.c.othersAnswering(st.mid) {
+		head = min(head, cfg.DraftBeside)
+		look = min(look, head)
+	}
+	return max(0, min(head, most)), max(0, min(look, most))
 }
 
 // draft asks the engine for its guesses of the n tokens after tok, which goes to position pos; the engine's state
-// goes back there first. It runs on the worker's goroutine, behind the passes queued before it. No guesses are no
-// harm: the token then goes alone.
+// goes back there first. The worker runs it behind the passes queued before it, with the guesses other sessions' heads
+// ask for meanwhile (worker.take). No guesses are no harm: the token then goes alone.
 func (st *stage) draft(pos int, tok int32, n int) []int32 {
-	id := st.a.Session
-	var out []int32
-	var derr error
+	d := &Draft{Pos: pos, Token: tok, N: n}
 	defer func(t time.Time) { st.draftNs += time.Since(t) }(time.Now())
-	res := st.c.do(st.ctx, &job{call: func(t *table) {
-		if e := t.get(id); e != nil && !e.kept {
-			out, derr = st.c.cfg.Engine.(Drafter).Draft(e.s, pos, tok, n)
-		}
-	}})
+	res := st.c.do(st.ctx, &job{pass: pass{session: st.a.Session}, draft: d, first: st.a.First})
 	if res.err != nil { // the session ended meanwhile: the job may still run, and nothing of it may be read
 		return nil
 	}
-	if derr != nil {
-		st.c.draftOnce.Do(func() { log.Printf("no drafts: %v", derr) })
+	if d.Err != nil {
+		st.c.draftOnce.Do(func() { log.Printf("no drafts: %v", d.Err) })
 		return nil
 	}
-	return out[:min(len(out), n)]
+	return d.IDs[:min(len(d.IDs), n)]
 }
 
-// drafted says what became of the head's guesses, for the log: nothing when it made none.
+// drafted says what became of the head's guesses, for the log: nothing when it made none, and of all of them, which of
+// those were lookup's when some were.
 func (st *stage) drafted() string {
 	if st.windows == 0 {
 		return ""
 	}
-	sent, kept, by := 0, 0, ""
-	for i, n := range st.tried {
-		if n > 0 {
-			sent, kept = sent+n, kept+st.right[i]
-			by += fmt.Sprintf(" %d%%", 100*st.right[i]/n)
+	count := func(tried, right *[maxDrafts]int) (sent, kept int, by string) {
+		for i, n := range tried {
+			if n > 0 {
+				sent, kept = sent+n, kept+right[i]
+				by += fmt.Sprintf(" %d%%", 100*right[i]/n)
+			}
 		}
+		return
 	}
-	return fmt.Sprintf(": %d of %d drafts in %d windows were right (by place:%s), %.2f tokens a window, %.1f ms of drafting a window",
-		kept, sent, st.windows, by, 1+float64(kept)/float64(st.windows), st.draftNs.Seconds()*1e3/float64(st.windows))
+	sent, kept, by := count(&st.tried, &st.right)
+	s := fmt.Sprintf(": %d of %d drafts in %d windows were right (by place:%s), %.2f tokens a window, %.1f ms of drafting a window",
+		kept, sent, st.windows, by, 1+float64(kept)/float64(st.windows), st.draftNs.Seconds()*1e3/float64(max(st.windows-st.lwins, 1))) // the engine's windows
+	if st.lwins > 0 {
+		sent, kept, by = count(&st.ltried, &st.lright)
+		s += fmt.Sprintf("; of them lookup's: %d of %d in %d windows (by place:%s)", kept, sent, st.lwins, by)
+	}
+	return s
 }
 
 // maxHopsKept bounds the hop records a head keeps between two tokens.

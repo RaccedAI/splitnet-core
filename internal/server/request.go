@@ -65,6 +65,7 @@ type genParams struct {
 	stop       []string
 	thinking   bool // the prompt opens a think block, so the output starts as reasoning
 	mark       int  // where the generation prompt starts: sessions mark their state there (0: nowhere)
+	prefix     int  // where the system prompt ends, which sessions of other chats may start as copies from (0: nowhere)
 }
 
 // decode reads the JSON body into v, at most cfg.MaxBody bytes of it within s.bodyTimeout (the server has no

@@ -27,8 +27,9 @@ type loaded struct {
 // (gguf.Find). The model id defaults to a chunk file's own, else to the file's directory name, which is what a server
 // started on that directory reports. With serveFiles the consumer serves its layer range as one GGUF file, model.gguf,
 // plus the directory's side files. The Info comes from the GGUF layout, in pure Go, so a seeder (seed: no engine, the
-// files only mapped) needs no ggml build and reports what a consumer running the same layers does.
-func load(path, modelID string, serveFiles, seed bool, o ggml.Options) (loaded, error) {
+// files only mapped) needs no ggml build and reports what a consumer running the same layers does. draft says that the
+// chunk with the output layer drafts, which takes the model's MTP head: a window alone (o.Window) takes none.
+func load(path, modelID string, serveFiles, seed, draft bool, o ggml.Options) (loaded, error) {
 	f, err := gguf.Open(path)
 	if err != nil {
 		return loaded{}, err
@@ -47,7 +48,7 @@ func load(path, modelID string, serveFiles, seed bool, o ggml.Options) (loaded, 
 		Arch: f.Arch, Context: f.Context, Experts: f.Experts, ExpertsUsed: f.ExpertsUsed}}
 	if !seed {
 		// The chunk with the output layer drafts, with the model's MTP head: the file named, or the one beside the model.
-		switch head := l.info.HasHead && o.Window > 0; {
+		switch head := l.info.HasHead && draft; {
 		case o.MTP != "" && !head:
 			err = fmt.Errorf("-mtp goes with -draft on the consumer of the output layer: this one hosts layers %s of %d", l.info.Layers, f.NLayers)
 		case head && o.MTP == "":

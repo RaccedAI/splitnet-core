@@ -18,8 +18,9 @@ const fakeHidden = 2
 // fakeEngine is an Engine without a device: a row's value is its input's plus one, and the head's one candidate is
 // the session's position. With memory, a session instead folds every row it runs, one by one, into a running value,
 // which is each row it hands on and the head's candidate: a session continued from the wrong state then answers
-// otherwise than one fed the whole prompt, however the passes are cut. It records the sizes of its passes and the
-// sessions released, and waits for gate before each pass when there is one.
+// otherwise than one fed the whole prompt, however the passes are cut, and so does a copy of the wrong state (Fork). It
+// records the sizes of its passes, the requests that asked for nothing back (Quiet) and the sessions released, and
+// waits for gate before each pass when there is one.
 type fakeEngine struct {
 	memory   bool
 	gate     chan struct{}
@@ -29,31 +30,48 @@ type fakeEngine struct {
 	mu       sync.Mutex
 	batches  []int
 	ids      [][]int32 // of each request it ran, the token ids it was told its rows have
+	rows     []int     // of each request it ran, its T
+	quiet    int
 }
 
 // drafter is a fakeEngine that drafts: its guesses of the tokens after a position are the tokens truth holds there,
-// which a test knows from a run without guesses, or others where wrong says so.
+// which a test knows from a run without guesses, or without a truth the tokens that an engine with memory will give,
+// which its session's running value says; and others where wrong says so. It records how many sessions each of its
+// drafts was for, and the most guesses one asked for.
 type drafter struct {
 	*fakeEngine
-	truth []int32
-	wrong func(pos int) bool
-	asked atomic.Int32
+	truth  []int32
+	wrong  func(pos int) bool
+	asked  atomic.Int32
+	drafts []int
+	most   int // the most guesses a session asked for
 }
 
-func (d *drafter) Draft(s Session, pos int, token int32, n int) ([]int32, error) {
-	if err := d.Rollback(s, pos); err != nil {
-		return nil, err
+func (d *drafter) Draft(batch []*Draft) {
+	d.mu.Lock()
+	d.drafts = append(d.drafts, len(batch))
+	for _, r := range batch {
+		d.most = max(d.most, r.N)
 	}
-	d.asked.Add(1)
-	var out []int32
-	for p := pos + 1; p <= pos+n && p < len(d.truth); p++ {
-		g := d.truth[p]
-		if d.wrong != nil && d.wrong(p) {
-			g = (g + 1) % 89
+	d.mu.Unlock()
+	for _, r := range batch {
+		if r.Err = d.Rollback(r.Session, r.Pos); r.Err != nil {
+			continue
 		}
-		out = append(out, g)
+		d.asked.Add(1)
+		run, tok := r.Session.(*fakeSession).run, r.Token
+		for p := r.Pos + 1; p <= r.Pos+r.N && (d.truth == nil || p < len(d.truth)); p++ {
+			run = (run*7 + int(tok) + 1) % 89 // as Forward folds the row of the token before
+			if tok = int32(run); d.truth != nil {
+				tok = d.truth[p]
+			}
+			g := tok
+			if d.wrong != nil && d.wrong(p) {
+				g = (g + 1) % 89
+			}
+			r.IDs = append(r.IDs, g)
+		}
 	}
-	return out, nil
 }
 
 type fakeSession struct {
@@ -84,6 +102,14 @@ func (m *fakeMark) Release() {
 
 func (e *fakeEngine) NewSession() (Session, error) { return &fakeSession{e: e}, nil }
 func (e *fakeEngine) KVBytesPerPos() int64         { return 1 }
+
+func (e *fakeEngine) Fork(s Session, m Mark) (Session, error) {
+	fs, fm := s.(*fakeSession), m.(*fakeMark)
+	if fm.s != fs || fm.gone {
+		return nil, errors.New("fake: a mark of another session, or released")
+	}
+	return &fakeSession{e: e, pos: fm.pos, run: fm.run}, nil
+}
 
 func (e *fakeEngine) Rewind(s Session, m Mark) error {
 	fs, fm := s.(*fakeSession), m.(*fakeMark)
@@ -117,9 +143,17 @@ func (e *fakeEngine) Forward(batch []*Request) error {
 	e.batches = append(e.batches, len(batch))
 	for _, r := range batch {
 		e.ids = append(e.ids, slices.Clone(r.IDs)) // as they are now: the stage's own are written over later
+		e.rows = append(e.rows, r.T)
+		if r.Quiet {
+			e.quiet++
+		}
 	}
 	e.mu.Unlock()
 	for _, r := range batch {
+		if r.Quiet && (r.Head || r.Rows || r.Window) { // as the engine refuses it
+			r.Err = errors.New("fake: a quiet request asks for something")
+			continue
+		}
 		s := r.Session.(*fakeSession)
 		start := s.pos
 		s.pos += r.T
@@ -412,8 +446,12 @@ func TestBatchWait(t *testing.T) {
 		t.Helper()
 		w.back = back
 		start := time.Now()
-		batch, next := w.take(j)
+		batch := w.take(j)
 		var got []uint64
+		var next *job
+		if len(w.held) > 0 {
+			next, w.held = w.held[0], nil
+		}
 		for _, b := range batch {
 			got = append(got, b.pass.session)
 		}

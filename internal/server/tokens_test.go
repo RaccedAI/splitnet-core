@@ -202,6 +202,9 @@ func TestTokensCancel(t *testing.T) {
 	if m := sock.next(); m.Token == nil {
 		t.Fatalf("after the cancel, the next request: %+v", m)
 	}
+	for free.Load() >= 0 { // until the poll of the one under way is held, or it would take the next one's token
+		time.Sleep(time.Millisecond)
+	}
 	free.Store(1)
 	sock.send(map[string]any{"tokens": []int32{4, 5}, "max_tokens": 1}) // in place of the one under way
 	if m := sock.next(); m.Finish != "cancelled" {

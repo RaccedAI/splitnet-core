@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"syscall"
 
 	"splitmeshai/internal/gguf"
@@ -33,8 +34,7 @@ type mtpHead struct {
 	eNorm, hNorm  tensor  // [embd], and [embd*hc] for [embd, hc]
 	head          hcMixer // the final mixer before the output layer
 	embed, output tensor
-	sched         C.ggml_backend_sched_t // of the draft passes, so that the layers' pass keeps its graph
-	prev          *builder
+	slot          graphSlot // of the draft passes
 }
 
 // loadMTP loads the MTP head at path next to a chunk that has the output layer.
@@ -103,7 +103,6 @@ func (c *Chunk) loadMTP(path string) error {
 		m.free()
 		return fmt.Errorf("missing tensor %s", bd.missing)
 	}
-	m.sched = C.new_sched(backend, cpu, graphSize)
 	c.mtp = m
 	c.addCaches(&m.L)
 	log.Printf("ggml: %.2f GB of weights for the MTP head, which drafts for windows of up to %d rows", float64(C.ggml_backend_buffer_get_size(m.buf))/1e9, c.Window())
@@ -114,12 +113,7 @@ func (m *mtpHead) free() {
 	if m == nil {
 		return
 	}
-	if m.prev != nil {
-		C.ggml_free(m.prev.ctx)
-	}
-	if m.sched != nil {
-		C.ggml_backend_sched_free(m.sched)
-	}
+	m.slot.free()
 	if m.buf != nil {
 		C.ggml_backend_buffer_free(m.buf)
 	}
@@ -154,25 +148,26 @@ func (b *builder) mtpRows(res tensor) {
 	w := i64(hp.embd * hp.hc)
 	flat := C.ggml_reshape_2d(ctx, res, w, i64(b.T))
 	var hs []tensor
-	for _, ln := range b.lanes {
-		s, Tl := ln.S, i64(ln.T)
-		rows := b.cols(flat, ln, 1)
-		h := C.ggml_get_rows(ctx, s.hrow, ln.hsel)
-		b.expand(h) // read before the lane's rows take its place
+	for _, g := range b.groups {
+		Tl, n := i64(g.T), i64(len(g.lanes))
+		rows := C.ggml_reshape_3d(ctx, b.rowsOf(flat, g, 1), w, Tl, n)
+		h := C.ggml_get_rows(ctx, g.hrow, g.hsel) // [w, 1, n]
+		b.expand(h)                               // read before the group's rows take its place
 		if Tl > 1 {
-			h = C.ggml_concat(ctx, h, C.ggml_view_2d(ctx, rows, w, Tl-1, rows.nb[1], 0), 1)
+			h = C.ggml_concat(ctx, h, C.ggml_view_3d(ctx, rows, w, Tl-1, n, rows.nb[1], rows.nb[2], 0), 1)
 		}
-		hs = append(hs, h)
-		row := func(from, n C.int64_t, to tensor) {
-			b.expand(C.ggml_cpy(ctx, C.ggml_view_2d(ctx, rows, w, n, rows.nb[1], C.size_t(from)*rows.nb[1]), C.ggml_view_2d(ctx, to, w, n, to.nb[1], 0)))
+		hs = append(hs, C.ggml_reshape_2d(ctx, h, w, Tl*n))
+		row := func(from, count C.int64_t, to tensor) {
+			b.expand(C.ggml_cpy(ctx, C.ggml_view_3d(ctx, rows, w, count, n, rows.nb[1], rows.nb[2], C.size_t(from)*rows.nb[1]),
+				C.ggml_view_3d(ctx, to, w, count, n, to.nb[1], to.nb[2], 0)))
 		}
-		if ln.Window {
-			row(0, Tl, s.hrow)
+		if g.window {
+			row(0, Tl, g.hrow)
 		} else {
-			row(Tl-1, 1, s.hrow)
+			row(Tl-1, 1, g.hrow)
 		}
-		if ln.mk != nil {
-			row(i64(ln.MarkAt-1), 1, ln.mk.hrow)
+		if g.mk != nil {
+			row(i64(g.lanes[0].MarkAt-1), 1, g.mk.hrow)
 		}
 	}
 	b.expand(b.mtpBlock(b.cat(hs, 1), C.ggml_get_rows(ctx, b.c.mtp.embed, b.mtpIDs)))
@@ -185,77 +180,95 @@ func (b *builder) buildDraft() tensor {
 	ctx, hp, m := b.ctx, &b.c.hp, b.c.mtp
 	w := i64(hp.embd * hp.hc)
 	var hs []tensor
-	for _, ln := range b.lanes {
-		hs = append(hs, ln.S.chain)
+	for _, g := range b.groups {
+		hs = append(hs, C.ggml_reshape_2d(ctx, g.chain, w, i64(len(g.lanes))))
 	}
 	res := b.mtpBlock(b.cat(hs, 1), C.ggml_get_rows(ctx, m.embed, b.mtpIDs))
 	flat := C.ggml_reshape_2d(ctx, res, w, i64(b.T))
-	for _, ln := range b.lanes {
-		b.expand(C.ggml_cpy(ctx, b.cols(flat, ln, 1), ln.S.chain))
+	for _, g := range b.groups {
+		b.expand(C.ggml_cpy(ctx, b.rowsOf(flat, g, 1), g.chain))
 	}
 	mixed, _ := b.hcMix(res, &m.head, true)
 	return C.ggml_mul_mat(ctx, m.output, mixed)
 }
 
-// Draft guesses the n tokens that follow token, the one the session's next pass runs first, at its position: the
-// head's pick after token, then its pick after that one, and so on, each the likeliest by the head. The guesses are
-// worth what the head's caches hold: every pass of the session so far must have brought its rows' ids (Step.Tokens or
-// Step.IDs). It changes nothing a pass of the session reads but the head's rows from the session's position on,
-// which the pass that runs those positions writes again.
-func (c *Chunk) Draft(s *Session, token int32, n int) ([]int32, error) {
-	ids, _, err := c.draft(s, token, n, 1)
-	out := make([]int32, len(ids))
-	for i, c := range ids {
-		out[i] = c[0]
+// Draft guesses, for each of the sessions, the n tokens that follow its token, the one the session's next pass runs
+// first, at its position: the head's pick after the token, then its pick after that one, and so on, each the likeliest
+// by the head. The guesses are worth what the head's caches hold: every pass of a session so far must have brought its
+// rows' ids (Step.Tokens or Step.IDs). It changes nothing a pass of a session reads but the head's rows from the
+// session's position on, which the pass that runs those positions writes again; a session's caches grow to hold them.
+func (c *Chunk) Draft(ss []*Session, tokens []int32, n []int) ([][]int32, error) {
+	ids, _, err := c.draft(ss, tokens, n, 1)
+	out := make([][]int32, len(ss))
+	for i := range ids {
+		for _, cands := range ids[i] {
+			out[i] = append(out[i], cands[0])
+		}
 	}
 	return out, err
 }
 
-// draft is Draft with each guess's k best candidates and their logits, best first.
-// ponytail: one session a call, and one compute a guess; several sessions' guesses in a pass, or a session's chain in
-// one graph, if the launches show in a step's time.
-func (c *Chunk) draft(s *Session, token int32, n, k int) (ids [][]int32, logits [][]float32, err error) {
-	switch {
-	case c.mtp == nil:
+// draft is Draft with each guess's k best candidates and their logits, best first. A guess of every session is one
+// pass of the head's block, a row a session, through which they go together as they step together (grouped); a
+// session that wants fewer guesses than another runs its last row again meanwhile.
+// ponytail: one compute a guess; a session's chain in one graph if the launches show in a step's time.
+func (c *Chunk) draft(ss []*Session, tokens []int32, n []int, k int) (ids [][][]int32, logits [][][]float32, err error) {
+	if c.mtp == nil {
 		return nil, nil, errors.New("ggml: the chunk has no MTP head")
-	case s == nil || s.c != c || s.released:
-		return nil, nil, errors.New("ggml: the session is released or belongs to another chunk")
-	case token < 0 || int(token) >= c.hp.vocab:
-		return nil, nil, fmt.Errorf("ggml: token id %d out of range", token)
 	}
-	n = min(n, c.maxPos-s.pos)
-	if n <= 0 {
-		return nil, nil, nil
+	ids, logits = make([][][]int32, len(ss)), make([][][]float32, len(ss))
+	n, tokens = slices.Clone(n), slices.Clone(tokens)
+	most := 0
+	for i, s := range ss {
+		switch {
+		case s == nil || s.c != c || s.released || slices.Index(ss, s) != i:
+			return ids, logits, errors.New("ggml: the sessions of a draft are distinct ones of this chunk, not released")
+		case tokens[i] < 0 || int(tokens[i]) >= c.hp.vocab:
+			return ids, logits, fmt.Errorf("ggml: token id %d out of range", tokens[i])
+		}
+		if n[i] = min(n[i], c.maxPos-s.pos); n[i] <= 0 {
+			continue
+		}
+		if err := s.growKV(s.pos + n[i]); err != nil {
+			return ids, logits, err
+		}
+		most = max(most, n[i])
+		// the chain starts from the last block's output before the session's position, which is where its next pass reads it
+		views := C.new_ctx(2, 0)
+		from := C.ggml_view_2d(views, s.hrow, s.hrow.ne[0], 1, s.hrow.nb[1], C.size_t(max(s.rep, 1)-1)*s.hrow.nb[1])
+		C.ggml_backend_view_init(from)
+		C.ggml_backend_tensor_copy(from, s.chain)
+		C.ggml_free(views)
 	}
-	if err := s.growKV(s.pos + n); err != nil {
-		return nil, nil, err
-	}
-	// the chain starts from the last block's output before the session's position, which is where its next pass reads it
-	views := C.new_ctx(2, 0)
-	from := C.ggml_view_2d(views, s.hrow, s.hrow.ne[0], 1, s.hrow.nb[1], C.size_t(max(s.rep, 1)-1)*s.hrow.nb[1])
-	C.ggml_backend_view_init(from)
-	C.ggml_backend_tensor_copy(from, s.chain)
-	C.ggml_free(views)
 	m := c.mtp
-	for i := 0; i < n; i++ {
-		ln := &lane{Step: Step{S: s, T: 1, Tokens: []int32{token}, Head: true, TopK: k}, pos: s.pos + i}
-		p := c.qsaPlan(ln.pos, 1)
-		key := fmt.Sprint("draft|", s.id, s.kvCap, c.kvLen(s, ln.pos+1), p.n, p.ring, p.dense, p.held, k)
-		b, _, err := c.graph(m.sched, &m.prev, key, []*lane{ln}, func(b *builder) { b.head, b.draft = true, true })
+	for g := 0; g < most; g++ {
+		var lanes []*lane
+		var who []int // the session of each lane
+		for i, s := range ss {
+			if n[i] > 0 {
+				lanes = append(lanes, &lane{Step: Step{S: s, T: 1, Tokens: tokens[i : i+1], Head: true, TopK: k}, at: len(lanes), pos: s.pos + min(g, n[i]-1)})
+				who = append(who, i)
+			}
+		}
+		b := &builder{c: c, head: true, draft: true, k: k}
+		b.lay(c.grouped(lanes))
+		b, _, err := c.graph(&m.slot, b)
 		if err != nil {
 			return ids, logits, err
 		}
-		if st := C.ggml_backend_sched_graph_compute(m.sched, b.gf); st != C.GGML_STATUS_SUCCESS {
-			C.ggml_free(b.ctx)
-			m.prev = nil
+		if st := C.ggml_backend_sched_graph_compute(m.slot.sched, b.gf); st != C.GGML_STATUS_SUCCESS {
+			m.slot.drop()
 			return ids, logits, fmt.Errorf("%w: graph compute returned %d", ErrDevice, int(st))
 		}
-		r := b.results()[0]
-		if len(r.TopIDs) == 0 {
-			return ids, logits, errors.New("ggml: the MTP head returned no candidates")
+		for j, r := range b.results() {
+			switch i := who[j]; {
+			case n[i] <= g: // a row run again
+			case len(r.TopIDs) == 0:
+				return ids, logits, errors.New("ggml: the MTP head returned no candidates")
+			default:
+				ids[i], logits[i], tokens[i] = append(ids[i], r.TopIDs), append(logits[i], r.TopLogits), r.TopIDs[0]
+			}
 		}
-		ids, logits = append(ids, r.TopIDs), append(logits, r.TopLogits)
-		token = r.TopIDs[0]
 	}
 	return ids, logits, nil
 }

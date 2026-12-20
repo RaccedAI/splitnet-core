@@ -123,7 +123,10 @@ func Load(path string, o Options) (*Chunk, error) {
 	if hp.nCtxOrig > 0 {
 		maxPos = min(maxPos, hp.nCtxOrig)
 	}
-	c := &Chunk{Layer0: layer0, Layer1: layer1, hp: hp, maxPos: maxPos, kvType: C.GGML_TYPE_F16, window: o.Window}
+	c := &Chunk{Layer0: layer0, Layer1: layer1, hp: hp, maxPos: maxPos, kvType: C.GGML_TYPE_F16, window: o.Window, kvLimit: o.KVBytes}
+	if hp.kpool > 0 && 256%hp.kpool != 0 { // a session's run starts at a multiple of 256 rows, its pooled keys at a whole block
+		return nil, fmt.Errorf("%s: sparse attention with blocks of %d positions: the caches take blocks that divide 256", path, hp.kpool)
+	}
 	if o.Window != 0 && (o.Window < 2 || o.Window > MaxWindow) || o.MTP != "" && o.Window == 0 {
 		return nil, fmt.Errorf("%s: a window of %d rows: it holds 2 to %d, and an MTP head needs one", path, o.Window, MaxWindow)
 	}
@@ -194,9 +197,8 @@ func Load(path string, o Options) (*Chunk, error) {
 			return nil, fmt.Errorf("the MTP head %s: %w", o.MTP, err)
 		}
 	}
-	c.sched = C.new_sched(backend, cpu, graphSize)
-	if c.watch {
-		C.watch_routed(c.sched, C.uintptr_t(c.handle))
+	if c.rowed = c.rowedDevice(); !c.rowed {
+		log.Printf("ggml: %s attends for one session at a time, so sessions that share a pass run one by one through the layers' states", Device())
 	}
 	log.Printf("ggml: %.2f GB of weights for layers [%d,%d)", float64(C.ggml_backend_buffer_get_size(c.buf))/1e9, layer0, layer1)
 	if o.KV != "" {

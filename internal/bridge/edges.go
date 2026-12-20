@@ -142,6 +142,15 @@ func (e *edges) stage(session uint64, n *node) bool {
 	return s != nil && slices.Contains(s.local, n)
 }
 
+// source reports whether n, one of this bridge's consumers, is a stage of the session that the peer home runs, or
+// keeps its state: one that home may have it copy.
+func (e *edges) source(session uint64, home *peer, n *node) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.m[session]
+	return s != nil && s.home == home && home != nil && (slices.Contains(s.local, n) || slices.Contains(s.kept, n))
+}
+
 // has reports whether from hands its frames of the session to to.
 func (e *edges) has(session uint64, from, to string) bool {
 	e.mu.Lock()

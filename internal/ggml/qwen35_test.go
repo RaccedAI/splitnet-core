@@ -668,10 +668,10 @@ func TestReuse(t *testing.T) {
 		}
 		defer a.Release()
 		step(a, refs[0].Tokens[0])
-		g := c.prev
+		g := c.cur
 		step(a, refs[0].Tokens[1])
 		step(a, refs[0].Tokens[2])
-		if c.prev != g {
+		if c.cur != g {
 			t.Error("a decode pass built a new graph")
 		}
 		b, err := c.NewSession()
@@ -680,7 +680,7 @@ func TestReuse(t *testing.T) {
 		}
 		defer b.Release()
 		step(b, refs[0].Tokens[0])
-		if c.prev == g {
+		if c.cur == g {
 			t.Error("another session's pass reran the graph")
 		}
 	})
@@ -911,13 +911,13 @@ func TestDecodeGraph(t *testing.T) {
 		rerun := run("one graph", func(*Session) {}, func(pos int) {
 			switch {
 			case pos == from+1:
-				g = c.prev
-			case pos > from+1 && pos < 255 && c.prev != g:
+				g = c.cur
+			case pos > from+1 && pos < 255 && c.cur != g:
 				t.Fatalf("the pass at position %d built a new graph", pos-1)
 			}
 		})
 		for what, other := range map[string][]uint64{
-			"a graph built for every pass": run("built", func(*Session) {}, func(int) { c.reroute() }),
+			"a graph built for every pass": run("built", func(*Session) {}, func(int) { c.dropGraphs() }),
 			"a cache grown before the first pass": run("grown", func(s *Session) {
 				if err := s.growKV(512); err != nil {
 					t.Fatal(err)
@@ -1226,7 +1226,7 @@ func TestLargePass(t *testing.T) {
 		start := time.Now()
 		one := run(t, []*Chunk{c}, toks, len(toks))
 		took := time.Since(start)
-		if ln := c.prev.lanes[0]; (ln.mask == nil) != (c.nQSA > 0 && c.nQSA == c.nAttn) {
+		if ln := c.cur.lanes[0]; (ln.mask == nil) != (c.nQSA > 0 && c.nQSA == c.nAttn) {
 			t.Errorf("a lane with a causal mask: %v, in a chunk with %d sparse of %d attention layers", ln.mask != nil, c.nQSA, c.nAttn)
 		}
 		parts := run(t, []*Chunk{c}, toks, 500)

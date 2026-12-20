@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/rpc"
 	"slices"
+	"strings"
 	"time"
 
 	"splitmeshai/internal/wire"
@@ -75,9 +76,11 @@ type gen struct {
 	sampled []int32
 	used    int    // tokens sampled: the completion budget spent
 	session uint64 // the bridge session in use, 0 before the first and after its end was confirmed
-	at      int    // where that session continued a kept one: the positions it did not run (0: it ran them all)
-	fromEnd bool   // it continued from the kept one's end, not from a mark
-	fresh   bool   // continue nothing: a continue did not take
+	at      int    // where that session continued a kept one or copied one: the positions it did not run (0: it ran them all)
+	from    string // where it continued from: "end" or "mark" of a kept session, "prefix" of a session it copied
+	source  uint64 // the session it copied
+	prefix  int    // where the bridge says the session holds its prefix mark (0: nowhere)
+	fresh   bool   // continue and copy nothing: a continue or a copy did not take
 	attempt int    // sessions started so far
 	finish  string
 }
@@ -125,15 +128,20 @@ func (g *gen) run(ctx context.Context, t *turn) error {
 	fed := slices.Concat(g.prompt, g.sampled)
 	sampling := wire.Sampling{Temp: g.p.temp, TopP: g.p.topP, TopK: g.p.topK, Seed: g.p.seed, Step0: g.used, Stop: s.ids.stopIDs(),
 		MaxNew: left, MaxToken: s.tk.NumTokens()}
-	if !g.resume(ctx, fed, sampling) {
-		var b [8]byte
-		rand.Read(b[:])
-		session := binary.LittleEndian.Uint64(b[:]) | 1 // never 0
-		args := wire.RunArgs{Session: session, Model: s.model, Tokens: fed, Sampling: sampling, Marks: g.marks(0, len(fed))}
-		if err := s.bridge.call(ctx, wire.BridgeRun, args, &wire.RunReply{}); err != nil {
+	// A kept session continues at or past the prefix, else a copy of one that shares it starts at the prefix, else a kept
+	// session continues short of it.
+	took := g.resume(ctx, fed, sampling, g.p.prefix)
+	if !took && g.p.prefix > 0 {
+		took = g.fork(ctx, fed, sampling) || g.resume(ctx, fed, sampling, 0)
+	}
+	if !took {
+		session := newSession()
+		args := wire.RunArgs{Session: session, Model: s.model, Tokens: fed, Sampling: sampling, Marks: g.marks(0, len(fed)), Prefix: g.p.prefix}
+		var rep wire.RunReply
+		if err := s.bridge.call(ctx, wire.BridgeRun, args, &rep); err != nil {
 			return err
 		}
-		g.session, g.at, g.fromEnd = session, 0, false
+		g.session, g.at, g.from, g.prefix = session, 0, "", rep.Prefix
 	}
 	session := g.session
 	var headSend int64 // when the head handed the token before on
@@ -141,6 +149,9 @@ func (g *gen) run(ctx context.Context, t *turn) error {
 		var r wire.NextReply
 		if err := s.bridge.call(ctx, wire.BridgeNext, wire.NextArgs{Session: session, After: n, Wait: pollWait}, &r); err != nil {
 			return err
+		}
+		if n == 0 && len(r.Tokens) > 0 && g.prefix > 0 && s.keep != nil { // the prefix mark is taken: others may copy from here
+			s.keep.running(&kept{session: session, tokens: fed[:g.prefix], prefix: g.prefix, conn: s.bridge.dialed()})
 		}
 		for _, tk := range r.Tokens {
 			if g.out.trace != nil {
@@ -166,8 +177,11 @@ func (g *gen) run(ctx context.Context, t *turn) error {
 				g.finish = "stop"
 			}
 			return nil
-		case g.at > 0 && n == 0: // the continue did not take: as if nothing had been kept, which costs no replay
+		case g.at > 0 && n == 0: // the continue or copy did not take: as if nothing had been kept, which costs no replay
 			log.Printf("session %x: its continue at %d ended %s (%q); a new session runs the whole prompt", g.session, g.at, r.Why, r.Err)
+			if g.from == "prefix" {
+				s.keep.noSource(g.source)
+			}
 			g.free()
 			g.attempt--
 			g.fresh = true
@@ -178,30 +192,66 @@ func (g *gen) run(ctx context.Context, t *turn) error {
 	}
 }
 
+// newSession is a new random session number, never 0.
+func newSession() uint64 {
+	var b [8]byte
+	rand.Read(b[:])
+	return binary.LittleEndian.Uint64(b[:]) | 1
+}
+
 // resume has the request's first session continue one that the bridge keeps for this server: of those kept, the one
-// fed shares a prefix with up to its furthest mark or end, from there. It reports whether it did. A continue that the
-// bridge refuses (the session was evicted, a consumer left or has no room) frees that session, and the next best is
-// tried; with none left, a new session runs the whole prompt, as if nothing had been kept.
-func (g *gen) resume(ctx context.Context, fed []int32, sampling wire.Sampling) bool {
+// fed shares a prefix with up to its furthest mark or end, from there, but not short of position from. It reports
+// whether it did. A continue that the bridge refuses (the session was evicted, a consumer left or has no room) frees
+// that session, and the next best is tried.
+func (g *gen) resume(ctx context.Context, fed []int32, sampling wire.Sampling, from int) bool {
 	s := g.s
 	if s.keep == nil || g.attempt > 1 || g.fresh {
 		return false
 	}
 	for ctx.Err() == nil {
-		e, at, end := s.keep.take(fed, s.bridge.dialed())
+		e, at, end := s.keep.take(fed, s.bridge.dialed(), from)
 		if e == nil {
 			return false
 		}
 		args := wire.RunArgs{Session: e.session, Model: s.model, Tokens: fed[at:], Sampling: sampling, At: at, Marks: g.marks(at, len(fed))}
-		if err := s.bridge.call(ctx, wire.BridgeRun, args, &wire.RunReply{}); err != nil {
+		if g.p.prefix > at {
+			args.Prefix = g.p.prefix
+		}
+		var rep wire.RunReply
+		if err := s.bridge.call(ctx, wire.BridgeRun, args, &rep); err != nil {
 			log.Printf("session %x: no continue at %d (%q)", e.session, at, err.Error())
 			s.freeSession(e.session)
 			continue
 		}
-		g.session, g.at, g.fromEnd = e.session, at, end
+		g.session, g.at, g.from, g.prefix = e.session, at, map[bool]string{true: "end", false: "mark"}[end], rep.Prefix
 		return true
 	}
 	return false
+}
+
+// fork has the request's first session start as a copy of a session this server has, kept or running, that shares the
+// prompt's system prompt: its state at the prefix, so that only the rest runs. It reports whether it did. A copy that
+// the bridge refuses is logged. When it is for the source, that is none any more, though its own chat may still continue
+// it; for want of room, or when the client went away, it stays one.
+func (g *gen) fork(ctx context.Context, fed []int32, sampling wire.Sampling) bool {
+	s, prefix := g.s, g.p.prefix
+	if s.keep == nil || g.attempt > 1 || g.fresh {
+		return false
+	}
+	src := s.keep.source(fed, prefix, s.bridge.dialed())
+	if src == nil {
+		return false
+	}
+	args := wire.RunArgs{Session: newSession(), Model: s.model, Tokens: fed[prefix:], Sampling: sampling, At: prefix, Marks: g.marks(prefix, len(fed)), From: src.session}
+	if err := s.bridge.call(ctx, wire.BridgeRun, args, &wire.RunReply{}); err != nil {
+		log.Printf("session %x: no copy at %d (%q)", src.session, prefix, err.Error())
+		if strings.Contains(err.Error(), wire.ErrNoSource) {
+			s.keep.noSource(src.session)
+		}
+		return false
+	}
+	g.session, g.at, g.from, g.source, g.prefix = args.Session, prefix, "prefix", src.session, 0
+	return true
 }
 
 // marks are where a session that runs positions at to n of the request marks its state: at the start of the
@@ -247,6 +297,9 @@ func (g *gen) free() {
 	if g.session == 0 {
 		return
 	}
+	if g.s.keep != nil {
+		g.s.keep.ended(g.session)
+	}
 	g.s.freeSession(g.session)
 	g.session = 0
 }
@@ -271,7 +324,8 @@ func (g *gen) close() {
 	if rep.End > len(tokens) {
 		rep.End = 0 // the ring ran on past the tokens the request read
 	}
-	for _, id := range s.keep.put(&kept{session: g.session, tokens: tokens, marks: rep.Marks, end: rep.End, conn: s.bridge.dialed()}) {
+	s.keep.ended(g.session)
+	for _, id := range s.keep.put(&kept{session: g.session, tokens: tokens, marks: rep.Marks, end: rep.End, prefix: rep.Prefix, conn: s.bridge.dialed()}) {
 		s.freeSession(id)
 	}
 	g.session = 0

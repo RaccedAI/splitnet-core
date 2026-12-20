@@ -45,6 +45,7 @@ type run struct {
 	kept     bool          // its stages keep its state, and it can be continued from marks or end
 	marks    []int
 	end      int
+	prefix   int // where every stage of its path holds a prefix mark, for other sessions to copy from (0: nowhere)
 }
 
 type answer struct {
@@ -91,6 +92,10 @@ func validateRun(a *wire.RunArgs) error {
 		return fmt.Errorf("bad sampling parameters (temp %v, top_p %v, top_k %d)", a.Temp, a.TopP, a.TopK)
 	case a.At < 0 || !marksFit(a.At, a.Marks, a.At+len(a.Tokens)):
 		return fmt.Errorf("a session at %d with marks %v and %d tokens", a.At, a.Marks, len(a.Tokens))
+	case a.From > 0 && (a.At == 0 || a.From == a.Session || a.Prefix != 0):
+		return fmt.Errorf("a copy of session %x needs a position, another session's number and no prefix of its own (at %d, prefix %d)", a.From, a.At, a.Prefix)
+	case a.Prefix < 0 || a.Prefix > 0 && (a.Prefix <= a.At || a.Prefix >= a.At+len(a.Tokens) || slices.Contains(a.Marks, a.Prefix)):
+		return fmt.Errorf("a prefix at %d in a session at %d with marks %v and %d tokens", a.Prefix, a.At, a.Marks, len(a.Tokens))
 	}
 	return nil
 }
@@ -118,10 +123,14 @@ func vocabFor(path []*node, maxToken int32) int32 {
 }
 
 // start is Bridge.Run: it pins a new session to a path, has every stage take it and feeds the tokens to the first. A
-// stage at its session limit only costs a try: the session is routed again around it. A continue (At > 0) is resume's.
+// stage at its session limit only costs a try: the session is routed again around it. A copy (From > 0) is fork's, a
+// continue (At > 0) resume's.
 func (b *Bridge) start(ctx context.Context, owner uint64, a wire.RunArgs) (wire.RunReply, error) {
 	if err := validateRun(&a); err != nil {
 		return wire.RunReply{}, err
+	}
+	if a.From > 0 {
+		return b.fork(ctx, owner, a)
 	}
 	if a.At > 0 {
 		return b.resume(ctx, owner, a)
@@ -135,6 +144,9 @@ func (b *Bridge) start(ctx context.Context, owner uint64, a wire.RunArgs) (wire.
 		now := b.now()
 		r := &run{id: a.Session, owner: owner, model: model, path: path, step0: a.Step0, fed: len(a.Tokens), vocab: vocabFor(path, a.MaxToken),
 			answers: make(chan answer, len(path)), wake: make(chan struct{}), progress: now, polled: now, pinned: true}
+		if forkFor(path) {
+			r.prefix = a.Prefix
+		}
 		b.sessions.mu.Lock()
 		if b.sessions.m[r.id] != nil {
 			b.sessions.mu.Unlock()
@@ -146,7 +158,7 @@ func (b *Bridge) start(ctx context.Context, owner uint64, a wire.RunArgs) (wire.
 		busy, err := b.assign(ctx, r, &a)
 		if err == nil {
 			b.events.add(wire.Event{Kind: wire.EvSessionStarted, Session: fmt.Sprintf("%x", r.id), Model: model, Msg: pathIDs(path)})
-			return wire.RunReply{Model: model, Path: strings.Fields(pathIDs(path))}, nil
+			return wire.RunReply{Model: model, Path: strings.Fields(pathIDs(path)), Prefix: r.prefix}, nil
 		}
 		b.free(r.id)
 		if busy == nil {
@@ -170,7 +182,71 @@ func (b *Bridge) resume(ctx context.Context, owner uint64, a wire.RunArgs) (wire
 	}
 	b.events.add(wire.Event{Kind: wire.EvSessionStarted, Session: fmt.Sprintf("%x", r.id), Model: r.model,
 		Msg: fmt.Sprintf("%s (continued at %d)", pathIDs(r.path), a.At)})
+	return wire.RunReply{Model: r.model, Path: strings.Fields(pathIDs(r.path)), Prefix: r.prefix}, nil
+}
+
+// fork is Bridge.Run for a copy: a new session a.Session runs on the path of the owner's session a.From, which is kept
+// or running, and every stage starts it as a copy of that session's state at its prefix mark, which is at a.At. It
+// is never routed anew, since only the stages that hold the source have its state: whatever fails frees the copy, and
+// the source stays as it was.
+func (b *Bridge) fork(ctx context.Context, owner uint64, a wire.RunArgs) (wire.RunReply, error) {
+	b.sessions.mu.Lock()
+	src := b.sessions.m[a.From]
+	if src == nil || src.owner != owner {
+		b.sessions.mu.Unlock()
+		return wire.RunReply{}, fmt.Errorf("%s: unknown session %x", wire.ErrNoSource, a.From)
+	}
+	if b.sessions.m[a.Session] != nil {
+		b.sessions.mu.Unlock()
+		return wire.RunReply{}, fmt.Errorf("session %x exists", a.Session)
+	}
+	src.mu.Lock()
+	err := forkable(src, a.At)
+	now := b.now()
+	if err == nil {
+		src.polled = now // a source in use does not idle out
+	}
+	src.mu.Unlock()
+	if err != nil {
+		b.sessions.mu.Unlock()
+		return wire.RunReply{}, err
+	}
+	r := &run{id: a.Session, owner: owner, model: src.model, path: src.path, step0: a.Step0, fed: a.At + len(a.Tokens), vocab: vocabFor(src.path, a.MaxToken),
+		answers: make(chan answer, len(src.path)), wake: make(chan struct{}), progress: now, polled: now, pinned: true}
+	for _, n := range r.path {
+		n.pin(1)
+	}
+	b.sessions.m[r.id] = r
+	b.sessions.mu.Unlock()
+	if _, err := b.assign(ctx, r, &a); err != nil {
+		b.free(r.id)
+		return wire.RunReply{}, err
+	}
+	b.events.add(wire.Event{Kind: wire.EvSessionStarted, Session: fmt.Sprintf("%x", r.id), Model: r.model,
+		Msg: fmt.Sprintf("%s (copied from %x at %d)", pathIDs(r.path), a.From, a.At)})
 	return wire.RunReply{Model: r.model, Path: strings.Fields(pathIDs(r.path))}, nil
+}
+
+// forkable says why r, with its mutex held, cannot be copied at at: it is torn down, its prefix mark is elsewhere, or a
+// node of its path left, does not copy or has no room, which is asked before a stage evicts kept sessions for a copy
+// that another one refuses. A session that its stages are about to keep can be copied: they hold its state all along.
+func forkable(r *run, at int) error {
+	switch {
+	case r.down || !r.kept && !r.pinned:
+		return fmt.Errorf("%s: session %x is neither running nor kept", wire.ErrNoSource, r.id)
+	case r.prefix != at:
+		return fmt.Errorf("%s: session %x has its prefix mark at %d, not %d", wire.ErrNoSource, r.id, r.prefix, at)
+	}
+	for _, n := range r.path {
+		if n.dead.Load() {
+			return lostErr(n, "it left")
+		} else if !n.info.Fork {
+			return fmt.Errorf("%s: consumer %s (layers %s) copies no sessions, or its bridge forwards none", wire.ErrNoSource, n.id, n.info.Layers)
+		} else if !n.free(nil) {
+			return fmt.Errorf("%s: consumer %s (layers %s) is at its session limit", wire.ErrBusy, n.id, n.info.Layers)
+		}
+	}
+	return nil
 }
 
 // claim takes a kept session of the owner back for a continue at a.At, a mark or its end, when every node of its path
@@ -204,6 +280,12 @@ func (b *Bridge) claim(owner uint64, a *wire.RunArgs) (*run, error) {
 	}
 	now := b.now()
 	r.kept, r.pinned, r.gen = false, true, r.gen+1
+	if a.At < r.prefix { // the state goes back past its prefix mark
+		r.prefix = 0
+	}
+	if a.Prefix > 0 && forkFor(r.path) {
+		r.prefix = a.Prefix
+	}
 	r.step0, r.fed, r.vocab, r.answers = a.Step0, a.At+len(a.Tokens), vocabFor(r.path, a.MaxToken), make(chan answer, len(r.path))
 	r.tokens, r.base, r.done, r.why, r.err, r.wake = nil, 0, false, "", "", make(chan struct{})
 	r.progress, r.polled = now, now
@@ -229,6 +311,11 @@ func (b *Bridge) passFor(path []*node) int {
 // innerFor says whether every stage of path marks its state at a row inside a pass (wire.EncInner).
 func innerFor(path []*node) bool {
 	return !slices.ContainsFunc(path, func(n *node) bool { return n.info.Encs>>wire.EncInner&1 == 0 })
+}
+
+// forkFor says whether every stage of path marks a prefix and starts a session as a copy (wire.Info.Fork).
+func forkFor(path []*node) bool {
+	return !slices.ContainsFunc(path, func(n *node) bool { return !n.info.Fork })
 }
 
 // windowFor is how many rows of a pass every stage of path keeps pending (wire.Info.Window): the least of them, 0 when
@@ -261,12 +348,12 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 	}
 	b.edges.ring(r.id, ids)
 	r.mu.Lock()
-	answers, gen := r.answers, r.gen
+	answers, gen, prefix := r.answers, r.gen, r.prefix
 	r.mu.Unlock()
 	n, pass, window := len(r.path), b.passFor(r.path), windowFor(r.path)
 	for i, st := range r.path {
 		as := &wire.Assign{Session: r.id, Index: i, Pred: ids[(i+n-1)%n], Succ: ids[(i+1)%n], First: i == 0, Head: i == n-1, Pass: pass,
-			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Inner: innerFor(r.path), Run: gen, Window: window}
+			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Inner: innerFor(r.path), Run: gen, Window: window, From: a.From, Prefix: prefix}
 		if as.Head {
 			s := a.Sampling
 			as.Sampling = &s
@@ -409,26 +496,30 @@ func (b *Bridge) keep(ctx context.Context, owner, id uint64) (wire.KeepReply, er
 			n.kept.Add(1)
 		}
 	}
-	r.kept, r.pinned, r.keeps, r.marks, r.end, r.polled = true, false, nil, rep.Marks, rep.End, b.now()
+	r.kept, r.pinned, r.keeps, r.marks, r.end, r.prefix, r.polled = true, false, nil, rep.Marks, rep.End, rep.Prefix, b.now()
 	return rep, nil
 }
 
 // keepReply is what the stages' answers to Keep say a session can be continued from: the marks they all hold, and the
-// position they are all at, if they are at one.
+// position they are all at, if they are at one, and where they all hold their prefix mark, if they do.
 func keepReply(from map[*node]wire.Kept) wire.KeepReply {
 	var rep wire.KeepReply
-	first := true
+	first, same := true, true
 	for _, k := range from {
 		if first {
-			rep.Marks, rep.End, first = k.Marks, k.Pos, false
+			rep.Marks, rep.End, rep.Prefix, first = k.Marks, k.Pos, k.Prefix, false
 			continue
 		}
+		same = same && k.Prefix == rep.Prefix
 		rep.Marks = slices.DeleteFunc(slices.Clone(rep.Marks), func(m int) bool { return !slices.Contains(k.Marks, m) })
 		if k.Pos != rep.End {
 			rep.End = -1
 		}
 	}
 	rep.End = max(rep.End, 0)
+	if !same || rep.Prefix < 0 {
+		rep.Prefix = 0
+	}
 	return rep
 }
 

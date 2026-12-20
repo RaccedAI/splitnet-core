@@ -49,10 +49,14 @@ bin/pull -out $M ggml-org/Qwen4-35B-A3B-GGUF mtp-Qwen4-35B-A3B-Q4_0.gguf   # its
 
 With the MTP head beside the model the consumers draft by default (`-draft 3`): they send each sampled token round
 with three guesses of the tokens after it, which the model's MTP head makes, and keep those that were right (How it
-works, Drafts): an answer takes fewer trips. `-draft 0` turns it off, and a model without a head runs as before. On Metal
-it was the undrafted text in every chat tried. On CUDA a pass of several rows rounds otherwise than a pass of one, and
-over half of Flash-Next's answers come out as another text, which the answers' checks do not tell from the undrafted
-one (Measured, Drafts).
+works, Drafts): an answer takes fewer trips. With or without a head they also guess from the session's own text where
+it repeats (`-lookup 7`, the default too), which triples the speed of a code edit where no head guesses and adds a
+half where one does (Measured, Drafts by lookup). `-draft 0` turns the head's guesses off and `-lookup 0` those from
+the text; with both a consumer sends one token a trip, as it did before either. On Metal a drafted answer was the
+undrafted text in every short chat tried and in 15 of 18 longer answers, the three stories of 768 tokens parting from
+it. On CUDA a pass of several rows rounds otherwise than a pass of one, and over half of Flash-Next's answers come out
+as another text, which the answers' checks do not tell from the undrafted one (Measured, Drafts). With lookup alone,
+as a model without a head runs, fewer part: 1 of 18 on Metal and 19 of 72 on the card.
 
 `run.sh` builds everything and starts a bridge, three consumers that share this machine's GPU, and the server with
 the web UI on <http://localhost:8080/>. `FED=1 ./run.sh ...` starts two bridges that peer, with every second consumer
@@ -160,6 +164,34 @@ same way. A continue that fails for any reason frees the session, and a new one 
 session runs its prompt in other passes than a new one would, so its logits differ in rounding, as a replay's already
 do: a seeded request can come out differently with and without a kept session.
 
+**Shared system prompts.** Two chats that start with the same long system prompt run it once. When a chat's system
+turns come to 1,024 tokens or more, every stage takes one more mark where they end, which the session holds for as long
+as it lives. A new chat that starts with the same tokens, while that session is answering or kept, starts as a copy of
+it: the bridge puts the new session on the same consumers, each copies the mark and the cache's rows before it on its
+GPU, and only the tokens after the system prompt run. The first chat goes on undisturbed, and its own next turn still
+continues its own session. A stage of the path that is older than this means no copies, and a copy that fails for any
+reason costs a whole read of the prompt, as before. Chats that start at the same moment each read the prompt, since
+there is no mark to copy yet. `server -keep 0` turns this off too.
+
+**Several sessions.** A consumer runs what waits for its GPU together: the steps of up to eight sessions, a token
+each or a token with its guesses (Drafts, below), and a part of one prompt beside them, in one pass that reads every
+weight once for all of them. The ops that
+read a session's own state take several sessions at once as well. The caches of all sessions are rows of one tensor a
+layer, of which each session has a run; sessions that step together have their delta-net and conv states side by side
+in another; and so one op a layer runs the delta rule for all of them, and one attention attends for each over a list
+of its own rows (ggml's `ggml_flash_attn_ext_rows`). The graph of such a pass names no session: one that joins or
+leaves costs a copy of its state on the GPU, and the next pass reruns the graph of the last pass of as many sessions,
+whatever ran in between. ggml has that attention for Metal and, of CUDA, from Turing cards on. On a V100 sessions that
+share a pass go one by one through those ops, as they do on a ring when the sessions that meet in a pass are others
+each time, where the copies would cost more than they save.
+
+A long prompt would hold the other sessions up, since a pass of 1,024 rows takes many times what a token takes. So
+while another session of its consumer is mid-answer, the first stage cuts a prompt to passes that take about
+`-prompt-hold` (70 ms): the consumer times each, and takes a quarter more or fewer rows for the next. Those passes
+carry the other sessions' next tokens, so an answer goes on at one token a pass while the prompt is read. On a GPU too
+slow for that a pass has `-prompt-rows` tokens of the prompt (128) all the same: a few at a time would take the prompt
+several times as long and win the others little.
+
 **Drafts.** Qwen3.8-Flash-Next and Qwen4-35B-A3B come with an MTP head: one more block after the model's layers,
 which reads the last block's output at a position and the token that follows, and guesses the token after that one.
 Their repos publish it as a file of its own, `mtp-*.gguf` (1 to 8 GB), which goes beside the model's files. The
@@ -169,10 +201,11 @@ pass, a window. When it comes round, the head samples for every row in turn, as 
 token it just sampled, reports those tokens, and starts its next frame behind the last row that was right. So one
 trip round the ring gives up to four tokens, for a pass of four rows. A token is drawn as ever, from the seed and its
 step alone, so the answer is the one that a token a trip gives, as far as a pass of four rows computes what passes of
-one do. On Metal it did, to the text, in the chats tried (the 0.8B's rows of a window are 0.001 nats from its single
-tokens there). On CUDA a row's logits depend more on how many rows its pass has, with or without a window, as they do
-when several sessions share a pass, and Flash-Next's greedy answer is another text in over half of the requests
-(Measured, Drafts).
+one do. On Metal it did, to the text, in the short chats tried and in 15 of 18 answers of up to 768 tokens, the three
+longest parting (the 0.8B's rows of a window are 0.001 nats from its single tokens there; Qwen4-35B-A3B's logits
+move by tenths within a few hundred tokens). On CUDA a row's logits depend more on how many rows its pass has, with
+or without a window, as they do when several sessions share a pass, and Flash-Next's greedy answer is another text in
+over half of the requests (Measured, Drafts).
 
 A stage keeps a window's rows pending: the next frame says by where it starts how many of them count, and the stage
 goes on from there, with nothing copied and nothing run again. The delta net's state stays the one before the window,
@@ -180,19 +213,47 @@ and the next pass first replays the rows that count from their inputs, which the
 `ggml_gated_delta_net_ext`, as llama.cpp's `rs_replay` does it). A conv history holds the window's columns behind its
 own, and the next pass reads from behind those that count. The raw keys of the sparse attention's indexer lie each at
 its position's place, for the last positions, and a dropped row's keys and values in the caches are written over. So
-every stage of a session's path needs `-draft`, which a consumer takes by default where the model's MTP head is beside
-the model: each says in its `Info` how many rows it keeps pending, and a path with a stage that keeps none (`-draft 0`,
-no head beside its model), or a bridge or a consumer built before this, sends one token a trip as before. A consumer
-that keeps no rows builds the graphs it always did.
+every stage of a session's path has to keep rows pending, which a consumer does by default, eight of them: `-draft 3`,
+the default where the model's MTP head is beside the model, asks for four, and `-lookup 7` (below) for eight. Each
+says in its `Info` how many rows it keeps pending, and a path with a stage that keeps none (`-draft 0 -lookup 0`), or
+a bridge or a consumer built before this, sends one token a trip as before. A consumer that keeps no rows builds the
+graphs it always did.
 
 The head's block has caches of its own, which every pass of the head's consumer fills for its rows, a prompt's too:
 one more block's work there, and the experts of every row of a pass in its last layer, where a prompt pass ran one
 row's. It reads the tokens of the rows it runs, so the bridge sends a head that is not the first stage the prompt as
-well. The head makes no guesses while its consumer is a stage of another session: a window is a pass of its own,
-where single tokens of several sessions share one. Its block still runs then, for its caches: with 4 and 8 clients
-that is 4 to 5% of what they get together (Flash-Next on an RTX PRO 6000). The file's size comes on top of the weights
-in GPU memory (1.1 GB for Qwen4-35B-A3B's head in Q4_0, 2.2 GB for Flash-Next's), and one more attention layer's cache
-in every session.
+well. The file's size comes on top of the weights in GPU memory (1.1 GB for Qwen4-35B-A3B's head in Q4_0, 2.2 GB for
+Flash-Next's), and one more attention layer's cache in every session.
+
+With several sessions on a consumer their windows share a pass as single tokens do, a part of a prompt beside them,
+and the head's block guesses for all of them at once, a pass of it a guess. Through the ops that read a session's
+state the windows go together, by as many rows as the longest of them has: a session with fewer rows, or with a single
+token, runs its last token again for the rest, and those rows are dropped when the pass is over, as wrong guesses are.
+So a guess costs every session of the pass a row, and wins a token only where it is right: while other sessions are
+answered beside its own, a head sends `-draft-beside` guesses at most: by default as many as alone on a CUDA device,
+and one elsewhere. On an M1 Pro, where a row costs as much in a pass of 32 as in a pass of 4, three guesses beside
+others cost four and eight clients a tenth of their speed, while one guess gains four clients a tenth and costs eight
+nothing; eight are faster still with no head at all. On an RTX PRO 6000, where a pass of 32 rows costs twice one of 8,
+every guess pays: one gives four and eight clients of Flash-Next 38% and 24% more, three 56% and 42% (Measured, Drafts
+beside other sessions). Only with `-gpu-weights`, where a pass of several sessions holds single rows, a head still
+guesses only while its consumer runs no other session.
+
+With `-lookup 7`, the default, a head also guesses from the session's own text. Where the session's last tokens stood
+before, in the prompt or in the answer so far, it sends the tokens that followed them there as its guesses, up to
+seven: an answer that copies its prompt, as an edited function does, comes in windows of eight rows for as long as it
+copies, and what repeats every few tokens, a table's rule or a list of zeros, is guessed to go on so. Such a guess
+takes no pass to make and is checked as any other is, so a wrong one costs its rows and nothing else. After a run of
+sixteen tokens that stood before, lookup's guesses go instead of the MTP head's: by then a text is being copied, and
+96 to 100% of them were right on the models tried. After a shorter run, which is as often a JSON key or a turn of
+phrase, a third of them are right in JSON, where nine in ten of the head's own are, so the head guesses there; only
+where no head guesses (a model that has none, or `-draft 0`) a run of six is enough. Every consumer of the path takes
+the flag, as with `-draft`: each keeps the larger of the two and one more row pending. The head looks through the
+tokens of the turn it answers; in a chat that goes on from a kept session, the turns before are not among them
+(docs/LEFT-OUT.md). While other sessions are answered beside its own, lookup sends no more guesses than the MTP head
+would then, and none without a head: a longer window would cost every session of the pass its rows. It is the default
+since 2026-12-20, on every consumer that loads its weights, and `-lookup 0` turns it off. On Metal a consumer that
+keeps rows pending computes every pass 2 to 10% slower, which a model without a head pays for this default, and with
+several clients for nothing (Measured, Drafts by lookup and the block after it).
 
 **Mixtures of experts.** `-gpu-weights 8GiB` keeps only as many of each layer's routed experts on the GPU as fit, and
 loads the others from the mapped file when a token picks them. `-slot-profile layers.csv` gives the layers that load
@@ -390,21 +451,24 @@ tests.
 | `consumer` | `-direct`, `-udp` | true, `:0` | link up with neighbouring consumers over UDP; the socket's address |
 | `consumer` | `-natpmp` | `auto` | the NAT to ask for a port mapping: an address, `auto` (a guess), `off` |
 | `consumer` | `-stun` | the bridge's address | where to ask which address the UDP socket sends from |
-| `consumer` | `-batch`, `-max-sessions` | 8, 8 | single-token steps of different sessions per GPU pass; sessions at once |
-| `consumer` | `-batch-wait` | 500µs | on a consumer that hosts every layer: how long a GPU pass waits for the steps of the other sessions that are mid-answer, so that they share it; `0`: it takes the steps that are queued |
+| `consumer` | `-batch`, `-max-sessions` | 8, 8 | sessions whose steps share a GPU pass, a token or a token and its guesses each, beside a part of one prompt; sessions at once |
+| `consumer` | `-batch-wait` | 500µs | on a consumer that hosts every layer: how long a GPU pass waits for the steps of the other sessions that are mid-answer, so that they share it, eight times as long when it carries a part of a prompt; `0`: it takes the steps that are queued |
+| `consumer` | `-prompt-hold`, `-prompt-rows` | 70ms, 128 | how long a GPU pass that carries a part of a prompt may take while another session of the consumer is mid-answer, whose next token waits for it; and the fewest prompt tokens in such a pass, however long they take. Shorter passes hold the others up for less and take the prompt longer, on a ring by a round trip each; `-prompt-hold 0`: passes as long as the bridge's `-pass` |
 | `consumer` | `-keep-sessions` | 8 | finished sessions whose state it keeps for the next turn of their chat; they hold GPU memory until a live session needs it |
-| `consumer` | `-max-pos`, `-max-kv-bytes` | 65536, 4GiB | positions a session may reach; GPU memory all sessions may hold, their marks too |
+| `consumer` | `-max-pos`, `-max-kv-bytes` | 65536, 4GiB | positions a session may reach; GPU memory all sessions may hold, their marks too. Their caches share a tensor a layer. When one no longer fits, that tensor is made anew a quarter larger than what they all take, as far as the limit allows, and the GPU holds the old one beside it while the caches are copied; its memory goes back when the last session ends. Not counted: a second place for the recurrent state of each session that steps together with others (118 MB a session on Flash-Next) |
 | `consumer` | `-gpu-weights` | everything on the GPU | most GPU memory for the weights; routed experts that do not fit are loaded when picked |
 | `consumer` | `-slot-profile` | the same number per layer | a `layers.csv` of expert loads by layer and slot count |
 | `consumer` | `-expert-bias` | 0 | added to the router's score of the experts on the GPU; `100` loads none. The start value: `POST /v1/moe/steer` changes it |
 | `consumer` | `-expert-stats` | false | count the routers' picks for `GET /v1/moe` with every expert on the GPU too; each layer's picks are then read back from it, at about the cost of `-gpu-weights`' own stops |
-| `consumer` | `-draft` | 3 where the model's `mtp-*.gguf` is beside it (or `-mtp` names one), else 0 | tokens the head guesses after each one it samples, 0 to 7, with the model's MTP head; `0` turns drafting off. Every consumer of a session's path needs it: it has them keep a pass of up to that many rows and one more pending |
+| `consumer` | `-draft` | 3 where the model's `mtp-*.gguf` is beside it (or `-mtp` names one), else 0 | tokens the head guesses after each one it samples, 0 to 7, with the model's MTP head; `0` turns these guesses off. Every consumer of a session's path needs it: it has them keep a pass of up to that many rows and one more pending |
+| `consumer` | `-draft-beside` | as many as `-draft` on a CUDA device, else 1 | `-draft`: the most guesses while other sessions are answered beside the head's own, whose steps share its GPU passes and run as many rows as its window has; `0` for none then. On an RTX PRO 6000 every guess beside others gained, on an M1 Pro only the first (Measured) |
+| `consumer` | `-lookup` | 7 (0 with `-seed-only`) | tokens the head guesses after each one it samples, 0 to 7, from the session's own tokens: those that followed where its last ones stood before, after a run of 16 of them instead of the MTP head's guesses, after a run of 6 where no head guesses. It needs no MTP head. Every consumer of a session's path needs it, as with `-draft`: each keeps the larger of the two and one more row pending. Beside other sessions: no more guesses than the MTP head's then. `0` turns these guesses off, and with `-draft 0` too a consumer keeps no rows pending, which on Metal saves a model without a head 2 to 10% of every pass (Measured) |
 | `consumer` | `-mtp` | the one `mtp-*.gguf` beside the model | `-draft`, on the consumer with the output layer: the MTP head's file |
 | `consumer` | `-serve-files`, `-seed-only` | true, false | let pull clients fetch this chunk; do only that |
 | `bridge` | `-listen` | `:7100` | TCP for everything that dials in, UDP for STUN |
 | `bridge` | `-ws` | none | a second address, for pages in a browser: WebSocket over plain HTTP, as an `app` or a `consumer` |
 | `bridge` | `-peer` | none | a bridge to peer with (repeatable) |
-| `bridge` | `-pass` | 1024 | prompt tokens per pass, 4096 at most, and no more than fit an 8 MiB frame of every stage that hands hidden states on, as it sends them: 1379 of Flash-Next's rows in `fp4`, 204 in the other two, and 204 to a consumer built before the count went by encoding. A model on one consumer hands on none. Larger passes run a prompt faster, hold a consumer's other sessions up for longer at a time and take more GPU memory (Flash-Next: 1.8 GB more at 4000 than at 1024) |
+| `bridge` | `-pass` | 1024 | prompt tokens per pass, 4096 at most, and no more than fit an 8 MiB frame of every stage that hands hidden states on, as it sends them: 1379 of Flash-Next's rows in `fp4`, 204 in the other two, and 204 to a consumer built before the count went by encoding. A model on one consumer hands on none. Larger passes run a prompt faster and take more GPU memory (Flash-Next: 1.8 GB more at 4000 than at 1024) |
 | `bridge` | `-hidden` | `fp4` | how stages send each other hidden states: `fp4` (4-bit floats, a seventh of the bytes: the output changes a little), `deflate` (float32 compressed, a sixth smaller and the same values), `raw` (float32 as they are) |
 | `bridge` | `-stall`, `-session-idle` | 2m, 10m | a session without progress is lost; one nobody polls is ended |
 | `bridge` | `-print-key` | | print this bridge's key line and exit |
@@ -433,16 +497,16 @@ cd web && npm test
 ```
 
 The engine's tests compare its logits with llama.cpp's flash attention (`-fa on -ctk f16 -ctv f16`) on the same files
-(`internal/ggml/testdata`), on Metal and, with references of their own, on CUDA. `uv run --with tokenizers python3
-internal/ggml/testdata/refs.py OUT_DIR` remakes the references (`--old`, `--cuda` and `--only` choose what); CUDA's are
-an RTX PRO 6000 Blackwell's, and another kind of GPU needs them remade on it. They are also their llama.cpp's and
-ggml's (Metal's: Homebrew's 1.1.1 on 1.2.0): after an upgrade of either, remake them, or the long prompts no longer
-match. The tests and the references run with ggml's fusion of ops off, on both backends. Model tests skip when their file is missing. One set of cases
-(`--only tiny-wide`) loads the tiny qwen4exp model with a wider budget of positions, so that a token chooses among many
-blocks with close scores: there a pick turns on how the indexer's keys are rounded, which the other cases never show.
-Its CUDA references are not kept here but made on the box that runs the test: ggml-cuda leaves the tiny models'
-attention to the CPU, so their logits are their host's (0.0003 to 0.0005 between two hosts of one card), and that is
-enough to move a pick in these cases.
+(`internal/ggml/testdata`), on Metal and, with references of their own, on CUDA. `uv run --with 'tokenizers<1' python3
+internal/ggml/testdata/refs.py OUT_DIR` remakes the references (`--old`, `--cuda` and `--only` choose what; version 1
+of that package has no `decode`); CUDA's are an RTX PRO 6000 Blackwell's, and another kind of GPU needs them remade on
+it. They are also their llama.cpp's and ggml's (Metal's: Homebrew's 1.1.1 on 1.2.0): after an upgrade of either,
+remake them, or the long prompts no longer match. The tests and the references run with ggml's fusion of ops off, on
+both backends. Model tests skip when their file is missing. One set of cases (`--only tiny-wide`) loads the tiny
+qwen4exp model with a wider budget of positions, so that a token chooses among many blocks with close scores: there a
+pick turns on how the indexer's keys are rounded, which the other cases never show. Its CUDA references are not kept
+here but made on the box that runs the test: ggml-cuda leaves the tiny models' attention to the CPU, so their logits
+are their host's (0.0003 to 0.0005 between two hosts of one card), and that is enough to move a pick in these cases.
 
 The MTP head's tests replay what llama.cpp's `llama-speculative-simple` logs when the head is its draft
 (`--spec-type draft-mtp`; `refs.py --only tiny-mtp,tiny-merged-mtp,qwen4-mtp` remakes those references): of every
@@ -475,7 +539,9 @@ Dependencies point inward: `cmd` uses the packages of the second row, which use 
 On an M1 Pro (32 GB) unless said otherwise, greedy decoding, medians of the decode steps of one answer. Outside the
 paragraph that compares them, the hidden states went raw: what is now `-hidden raw` was the only way then, and
 `fp4`, today's default, adds 0.1 ms to a token of the 0.8B on one machine, as `deflate` does. Outside the last
-two paragraphs a pass carried 128 prompt tokens, the default then.
+two paragraphs a pass carried 128 prompt tokens, the default then. Only the last two blocks ran with `-lookup`, which
+is the default since 2026-12-20: a set-up that does not name it ran without it, as `-lookup 0` does now, and its
+`-draft 0` kept no rows pending.
 
 **The ring (Qwen3.5-0.8B Q4_K_M).** One consumer: 8.5 ms per token. Three consumers on one machine: 9.4 through the
 relay, 9.3 over direct links, 9.3 across two peered bridges; the answers are the same text. With the bridge 20 ms
@@ -898,3 +964,366 @@ heads match in both layouts, and the
 engine's other tests give what they gave before: 107 pass where the build before passes 89, and the same 4 fail in
 both (`TestHostRouting` on the tiny models, on CUDA). One host, one morning, one run of each set-up; 1.5 hours of the
 card.
+
+**Several clients, a long prompt beside them, a shared system prompt** (2026-12-17, a rented RTX PRO 6000 Blackwell
+with ggml 1.2.0 built there: Flash-Next Q4_K_M as one consumer of all 48 layers, the bake-off's requests and settings,
+greedy, thinking off, `-hidden raw` and, but for one row, `-draft 0`. "Before" is commit `b09da20`, run the same
+evening on the same card. The clients are closed loops of 3 minutes on short prompts. Beside the long prompt seven
+clients are mid-answer when one more sends 16,184 tokens, six times. Medians):
+
+| | before | now |
+|---|---|---|
+| Tokens a second with 4 and with 8 clients | 239 and 317 | 274 and 389 |
+| The same at the defaults, with the MTP head beside the model | 229 and 299 | 261 and 377 |
+| A pass of 4 and of 8 sessions, a token each | 14.8 and 21.6 ms | 13.0 and 17.4 ms |
+| Between two tokens of the seven while the 16k prompt is read: the median, and 99 of 100 | 226 and 325 ms | 64 and 69 ms |
+| That prompt's first token | 3.7 s | 8.8 s |
+| The first token of a chat with the 2,048-token system prompt of another | 401 ms | 34 ms |
+| One client: decode, tokens a second, on short prompts, after 4k and after 16k | 136, 127, 125 | 138, 128, 126 |
+| One client: the first token of a prompt under 500 tokens, and of 16k | 53 ms, 3.34 s | 54 ms, 3.20 s |
+| Most GPU memory in use with one client, and with eight, MiB | 85,031 to 85,639, and 85,569 | 85,331 to 86,627, and 87,835 |
+
+Eight sessions' steps take a fifth less time. A profile of such passes, eight sessions that read a text each, shows
+what is gone and what is left: 3,016 kernels a pass where there were 5,037, and the delta rule, the convs, the
+attention and the small ops around them 1.4 ms where they took 4.2. The largest part reads the picked experts, 7.8 ms
+in either build, and 5.4 for eight tokens of one text: eight texts send their tokens to more experts. The graph of a
+shared pass is built when a pass first has as many sessions, and when the longest of them outgrows it: 78 times in
+24,574 such passes, where the build before built one whenever a session joined, left or ended a block of 256
+positions, 2,013 times in 22,282.
+
+What `-prompt-hold` trades, by the same run beside the long prompt:
+
+| | before | `-prompt-hold 0` | `120ms` | `70ms`, the default | `27ms -prompt-rows 16` |
+|---|---|---|---|---|---|
+| Between two tokens of the seven, the median | 226 ms | 209 ms | 104 ms | 64 ms | 29 ms |
+| 99 of 100 come within | 325 ms | 234 ms | 113 ms | 69 ms | 35 ms |
+| Tokens a second of the seven meanwhile | 33 | 41 | 75 | 116 | 212 |
+| The long prompt's first token | 3.7 s | 3.5 s | 5.7 s | 8.8 s | 45 s |
+
+A prompt pays for short passes: this model sends every row to 10 of 512 experts a layer, and few rows to many experts
+are read slowly. A pass of 128 prompt rows takes 48 ms, one of 256 takes 71, one of 512 95 and one of 1,024 186; with
+seven other sessions' steps in it, 128 rows take 59.
+
+One client's answers are the build before's word for word in all 76 requests, and the chats that started from
+another's system prompt gave the text of a whole read, 4 of 4. With several clients a token's probabilities depend on
+who shares the pass, as they did before: CUDA's matmuls round by a pass's rows, and this model makes tenths of last
+digits. Seven sessions' steps in one pass leave the next token's distribution 0.034 nats from each session's own pass
+on average, and another token is the likeliest in 30 of 336. Beside a part of a prompt it is 0.034 and 30 as well.
+Running the stateful ops for all sessions at once adds less. It gives the same bits as running them one by one where
+ggml-cuda cuts the attention's sums alike, in all 623 rows of sessions of up to 256 positions. This card runs 188
+blocks of attention at a time, so it cuts them otherwise once the sessions times the cache rows of the longest pass
+about 3,000: in 30 tries of 2 to 8 sessions and 256 to 2,048 rows the bits were the same in the 11 below that and in
+none above. There the distribution moves by 0.007 nats on average, and 6 of 256 rows pick another token. Of eight
+prompts two gave the same 24 tokens together as alone, in either build's way. The whole tree's tests on that card: 546
+tests and subtests pass where the build before passes 482, and the same 4 fail in both (`TestHostRouting` on the tiny
+models). One host, one evening, each set-up once but for one client's rounds and the 8 clients, which a second run of
+each build gave again to 1%; 2 hours of the card.
+
+On the M1 Pro the same day, the build before and this one at their defaults, raw frames and no drafts: the 0.8B as one
+consumer and as two, and Qwen4-35B-A3B (Q2_K) as one, with seven other clients beside the long prompt and four on
+Qwen4:
+
+| | 0.8B, before | now | as two consumers, before | now | Qwen4, before | now |
+|---|---|---|---|---|---|---|
+| Tokens a second with 8 clients | 264 | 303 and 306 | 171 | 176 | 47 | 48 |
+| A pass of eight sessions | 25.4 ms | 21.0 and 21.7 ms | | | 122 ms | 116 ms |
+| Between two tokens of the others while a 16k prompt is read: the median, and 99 of 100 | 0.67, 0.90 s | 0.12, 0.17 s | 0.71, 0.99 s | 0.12, 0.22 s | 6.1, 6.7 s | 1.0, 1.3 s |
+| That prompt's first token | 11.0 s | 16.0 s | 12.6 s | 14.5 s | 98 s | 135 s |
+| The first token of a chat with another's system prompt | 999 ms | 36 ms | 1,038 ms | 38 ms | 6.5 s | 0.40 s |
+
+This GPU cannot run 128 rows of a prompt beside the others' tokens within 70 ms, so they wait as long as
+`-prompt-rows` takes. With a floor of 64 rows Qwen4's others waited 0.63 s and the prompt took 174 s, with 16 rows
+0.30 and 379.
+
+**Drafts beside other sessions** (2026-12-19, Qwen4-35B-A3B in Q2_K with its MTP head in Q4_0 on the M1 Pro, ggml
+1.2.0: one consumer of all 40 layers, raw frames, `server -keep 0`. One, 4 and 8 clients for 75 s each, who send eight
+short prompts in turn, greedy, 96 tokens at most: a function, an SQL query, a JSON object, ten primes, a sentence put
+in the past tense, three sentences on the sky, a translation, a short story. Before the runs one client sends them all
+once, which is not measured. "Before" is the build of 2026-12-17, whose head guesses only while its consumer runs one
+session. Tokens a second over a run):
+
+| | 1 client | 4 clients | 8 clients |
+|---|---|---|---|
+| Before, `-draft 0` | 23.6 | 46.0 | 55.7 |
+| Before, the defaults (`-draft 3`) | 29.9 | 44.4 | 51.9 |
+| Now, `-draft 0` | 24.0 | 46.7 | 56.3 |
+| Now, the defaults (`-draft 3`, `-draft-beside 1`) | 29.7 | 49.3 | 52.0 |
+| Now, `-draft-beside 2` | 29.9 | 42.4 | 47.0 |
+| Now, `-draft-beside 3` | 29.6 | 39.5 | 48.0 |
+| A pass of the clients' steps with 0, 1, 2 and 3 guesses, ms | 36, 48, 58, 64 | 65, 106, 154, 187 | 102, 199, 304, 344 |
+| Answers that are one client's text, with 0, 1, 2 and 3 guesses beside others | all | 58 of 60, 62 of 62, 46 of 55, 46 of 53 | 70 of 74, 58 of 67, 43 of 60, 37 of 61 |
+
+The windows do share their passes: with 8 clients and three guesses a pass holds 32 rows, of 8 sessions. On this GPU a
+row costs about 10 ms whatever the pass holds, so that pass takes 344 ms where a token of each takes 102, and gives
+each session 2.72 tokens (2,340 of 4,024 guesses right; 1.82 tokens with one guess, 2.33 with two). That is a loss:
+48.0 tokens a second where the build before gives 51.9, and 56 without the head. One guess beside others, the default,
+is what pays here: 4 clients get 49.3 where they had 44.4, and 46 without the head, and 8 get what they had, 52.0 for
+51.9. Without the head 8 clients are 7 to 8% faster still: a pass of 16 rows takes 199 ms and gives each session 1.82
+tokens, where one of 8 rows takes 102. What an answer is decides as much. With 8 clients and three guesses the
+function, the query and the primes come at 8.1, 7.6 and 7.8 tokens a second a client, from 7.2, 7.0 and 6.6 before,
+and the story and the translation at 4.3 and 4.5, from 6.7 and 5.9: every session runs as many rows as the longest
+window, and only those whose guesses are right get tokens for them. One client alone runs the passes it ran before, at
+the same speed, and the head's block alone costs several clients 3 to 7% (the build before with `-draft 3` against
+`-draft 0`).
+
+One client's answers are the undrafted text in every set-up, 30 to 38 of them each. With several clients a pass of
+more than eight rows multiplies the experts with another kernel than a single row's, and more answers part from one
+client's text, at the near-ties where a few part without any guesses: the story's lighthouse is "the Vindoy Fyr" for
+"the Vindoyar light", the query starts a line earlier. The engine's tests hold that apart from a fault
+(`TestTogetherWindows`, on the tiny models, the 0.8B and Qwen4-35B-A3B): passes of the same rows give the same bits
+with the sessions together through the stateful ops as one by one on the 0.8B and on Qwen4, a kept row's logits are
+bit for bit what they are when other tokens were dropped or when its session brought every row of the group itself,
+and they are 0.0004 nats (the 0.8B) and 0.03 (Qwen4) from the same steps in passes of their own. One session alone
+gives the bits of the build before on the 0.8B, the tiny models and Qwen4, with windows and with the head's guesses,
+and so do single tokens of several sessions (hashes of the logits of fixed scripts, in both builds).
+
+With prompts of up to 1,500 tokens between the answers (4 clients for 90 s on the pool of the runs above, the
+defaults) the build before gives 38.5 tokens a second and this one 40.7: a part of a prompt of 128 rows takes 632 ms
+beside the others' windows of two rows and 613 beside their single tokens, and a pass of their four windows 106 ms
+where one of their four tokens takes 70. No request failed in any run.
+
+One host, one evening, the set-ups one after another. The defaults ran twice (29.9, 48.9 and 52.1 the second time,
+with 59 of 62 and 60 of 69 answers one client's text), and so did the build before at its defaults: its first run gave
+25.2, 40.3 and 49.6, with passes up to 5% slower than the same passes of every other run and longer waits between
+them, and the table has its second. What made an earlier round of these runs useless is the n-gram table: before each
+pass the engine reads the pass's rows of its 11.5 GB from the model file, here on an external SSD, and a token whose
+rows the file cache does not hold costs about 4 ms. In that round one client of the build before spent 11 of its 76 s
+there and came to 24.6 tokens a second, hence the prompts sent once before the runs. What a card gives is the next
+block: there every guess pays, so on a CUDA device the default is as many guesses beside others as alone.
+
+**Drafts beside other sessions, on a card** (2026-12-19, Qwen3.8-Flash-Next in Q4_K_M with its MTP head in Q4_0 on one
+RTX PRO 6000 Blackwell on vast.ai, ggml 1.2.0: one consumer of all 48 layers, raw frames; Phase 3's pools, closed
+loops of 4, 8 and 1 clients over the bake-off's prompts, greedy, 180 s each. "Before" is the build of 2026-12-17 on
+the same card the same evening. Tokens a second over a pool):
+
+| | 1 client | 4 clients | 8 clients |
+|---|---|---|---|
+| Before, `-draft 0` | 136.9 | 282.6 | 405.9 |
+| Before, the defaults (`-draft 3`) | 218.8 | 273.4 | 391.1 |
+| Now, `-draft 0` | 137.0 | 282.8 | 405.5 |
+| Now, `-draft-beside 1`, the default when this ran | 221.7 | 377.8 | 486.2 |
+| Now, `-draft-beside 2` | | 399.5 | 543.2 |
+| Now, `-draft-beside 3`, the default on a CUDA device since | | 427.0 | 555.6 |
+| A pass of the clients' steps with 0, 1, 2 and 3 guesses, ms | 7.0, and 11.5 with three | 12.6, 16.2, 20.5, 22.3 | 17.0, 24.5, 28.9, 33.4 |
+| Tokens a window with 1, 2 and 3 guesses | 3.07 with three | 1.88, 2.57, 3.10 | 1.87, 2.56, 3.06 |
+| First token, median ms: before, and now with 1, 2 and 3 guesses beside others | | 67, 72, 79, 82 | 74, 85, 93, 99 |
+| Answers that are the text of the build before with `-draft 0`: now with `-draft 0`, and with 1, 2 and 3 guesses beside others | 145 of 145 | 193 of 308, 162 of 309, 157 of 309, 157 of 309 | 248 of 438, 180 of 343, 164 of 321, 143 of 290 |
+
+Here a row is cheap beside what a pass costs whatever it holds: the tokens of 8 sessions take 17.0 ms, with a guess
+each 24.5 and with three 33.4, and a session gets 1.87 and 3.06 tokens for them (87% of the single guesses are right,
+69% of the three). So every guess pays. One guess beside others, the default when this ran, gives 4 clients 38% more
+than the build before and 8 clients 24% more; three give 56% and 42% more, 427 and 556 tokens a second, where the Mac
+above loses a tenth with them, and are the default on a CUDA device since. No kind of answer loses to the build
+before: with 8 clients and three guesses a client's function completions come at 87 tokens a second from 49 and its
+translations at 60 from 48, and for prose two guesses do as well as three (translations at 61). One client alone, and
+both builds without guesses, are where they were. The head's block alone costs several clients 3 to 4% here. A first
+token takes 11 ms longer at the median with one guess beside 7 others and 25 ms longer with three, and the longest
+wait inside an answer is the prompt hold's in every set-up, 59 to 71 ms at the median. No request failed, of 147 to
+615 a pool.
+
+With several clients on CUDA two runs of one build give the same text for about three answers in five, since which
+sessions share a pass turns on their timing and a row's logits on its pass (Phase 3's build against its own repeat on
+its card: 188 of 301 with 4 clients, 237 of 414 with 8). Both builds without guesses agree that often here, and one
+client's answers are the same in all 145. With guesses beside others about half are the undrafted text, as with one
+client and three guesses (71 of 147 in the build before).
+
+The engine's tests ran on that card for both trees. On the small models the build before passes 546 tests and subtests
+and fails 4 (`TestHostRouting` on the tiny models, as it did); this build failed those and, as it was sent,
+`TestTogetherWindows` on the tiny models, where a kept row moved by 0.003 in a logit with the tokens that were dropped
+beside it and the test asked for the same bits. That is the tiny models on CUDA, whose attention the CPU runs: with a
+part of a prompt in the pass a row's last digits turn on what the other rows hold, for single tokens as well and in
+the build before (0.0016 with 60 rows of a prompt beside 8 tokens, the same figure in both trees), and never on the
+0.8B or on Flash-Next in the passes tried, dense and sparse, with a part of a prompt and without. The test now asks
+for the same bits on Metal and holds other devices to the drift such comparisons are held to there, and passes on the
+card on the four small models. On Flash-Next itself, which only a box with its 120 GB runs, windows together give the
+bits of one by one in the same passes (89 rows), and so do the head's guesses and the model's rows around them
+(`TestTogetherDrafts`, which as sent compared passes of 15 and of 11 rows, and one guess of 22 parted at a near-tie).
+Against each step in a pass of its own 82 of 89 rows pick the same token and the furthest is 0.86 nats apart, over the
+tests' 0.1: `TestTogether` and `TestMixed` are over it there in both builds, as they were (0.24 and 0.37 nats, 63 of
+64 and 33 of 36 rows), and one session's windows of four are 0.04 from passes of one (69 of 72 rows).
+
+One host, one evening, one run of each set-up (Phase 3's repeats on its card were within 0.4%): 94 minutes at $1.53 an
+hour, $2.54. Not run: a ring, `-gpu-weights` beside it, another kind of card.
+
+**Drafts by lookup, and Phase 4's gates** (2026-12-19, Qwen3.8-Flash-Next in Q4_K_M with its MTP head in Q4_0 on one
+RTX PRO 6000 Blackwell on vast.ai, ggml 1.2.0: one consumer of all 48 layers, raw frames, greedy; rounds 1 to 4 of the
+bake-off's requests, 76 a set-up and one at a time, then Phase 3's pools of 4 and 8 clients for 180 s. "Before" is the
+Phase 3 build of 2026-12-17 on the same card; `-lookup` was off by default that day, and a column that does not name
+it ran without it. Tokens a second after an answer's first token, the median of a kind's
+answers, four of each and the sixteen turns of the chat; the last column lets lookup go before the head after a run of
+6 tokens, where the default is 16):
+
+| | before, `-draft 0` | `-draft 0` | `-draft 3`, the default then | `-draft 0 -lookup 7` | `-draft 3 -lookup 7`, the default now | with a run of 6 |
+|---|---|---|---|---|---|---|
+| Code edits | 141.9 | 141.8 | 298.6 | 420.5 | 450.3 | 472.0 |
+| Completing a function | 141.6 | 141.7 | 292.6 | 288.3 | 382.3 | 393.3 |
+| JSON | 138.6 | 141.5 | 289.5 | 154.0 | 291.0 | 272.0 |
+| SQL | 138.4 | 140.9 | 270.8 | 141.9 | 270.1 | 270.3 |
+| Word problems | 141.8 | 141.8 | 275.4 | 143.6 | 275.5 | 272.0 |
+| A translation | 139.6 | 141.6 | 241.5 | 142.4 | 247.5 | 246.7 |
+| A summary of 4,080 tokens | 131.2 | 131.3 | 192.4 | 132.0 | 192.7 | 187.7 |
+| A chat's turns | 140.7 | 141.7 | 204.9 | 142.5 | 204.8 | 204.5 |
+| Stories | 140.4 | 141.8 | 179.2 | 142.6 | 179.0 | 179.1 |
+| All answers of 16 tokens or more, 68 of the 76: their tokens over their seconds | 138.7 | 139.9 | 207.3 | 151.5 | 212.4 | 211.2 |
+| 4 and 8 clients, tokens a second together | 273.1, 390.8 | 281.8, 403.6 | 427.7, 556.5 | | 424.7, 540.7 | |
+
+Lookup alone, on a model with or without a head, triples a code edit and doubles a function's completion, where the
+answer copies the prompt: its windows there land 7.5 and 7.7 tokens, 93% and 96% of its guesses right. Elsewhere it
+finds few runs of six tokens that stood before, guesses right a third of the time in JSON and a quarter to a sixth in
+a summary, and costs nothing that shows: every other kind runs within 1.5% of what it does without it, mostly a little
+above. A window of eight rows takes 14.5 ms where a token takes 7.0 and a window of four 11.55, so seven wrong guesses
+cost one token's time.
+
+Beside the head, with the default run of 16, a code edit runs at 450 tokens a second for 299 and a completion at 382
+for 293; lookup makes 69% and 40% of their windows, and 98% of its guesses are right. No other kind moves by more than
+a run moves it: their medians are within 0.7% of the head's alone but for a translation, 247.5 for 241.5 with lookup
+in 3% of its windows, a single request is within 3% either way, and all 76 answers are the text the head alone gives.
+With a run of 6 before the head a code edit gains another 5% and a completion 3%, and JSON loses 6% (lookup takes 18%
+of its windows there and is right in a third of its guesses, where the head's three are right 93 to 98% of the time),
+a summary 3%, a word problem 1%: over all answers 211.2 tokens a second for 212.4. Of the two run lengths, 16 is the
+default. Lookup itself was off by default in these runs and is on since 2026-12-20 (the block after this one).
+
+The plan's gates for the phase, on this card: with drafting off the build is the build before (141.7 tokens a second
+for 140.5 on prompts under 500 tokens, 129.9 for 128.0 after a 16k prompt, first tokens and the 87,820 MiB of GPU
+memory alike, 72 of 72 answers the same text, and 4 of 4 of the 16k ones). A window of four rows takes 11.55 ms (the
+gate was 13) and one of eight 14.0 to 14.7. The set-ups that ran the rounds alone peak at 85,244 MiB of GPU memory
+with nothing pending, at 85,814 with lookup alone and its eight rows, and at 88,002 to 88,102 with the head, whose
+file is 2.19 GB. The head lands 2.76 tokens a window and gives 228.7 tokens a second on prompts under 500 tokens and
+187.1 after a 16k prompt (gates: 2, about 200, about 165). With 4 and 8 clients that day's defaults give 427.7 and
+556.5 tokens a second where the build before gave 273.1 and 390.8 without guesses and 266.7 and 387.8 at its own
+defaults, as the block above found on another card that evening (427.0 and 555.6). With `-lookup 7` beside them, as
+the defaults are now, the clients get 424.7 and 540.7: there lookup sends no more guesses than the head, the pools
+hold no code edits and about one request in ten is a function's completion, and the passes of 8 clients compute for
+88% of the time where they did for 91%, with 8.3 s of 182 s spent before a pass computes for 4.1 s. A pass itself
+computes as long: 33.33 ms for 33.26 with 32 rows of 8 sessions, and 22.40 for 22.36 with 16 rows of 4. What takes the
+time between the passes was not looked into.
+
+The same tokens is the gate that does not hold as it was written, on either device. On the card a drafted answer is
+another text as often as on 2026-12-15: 30 of 72 answers are the undrafted text with the head, 53 of 72 with lookup
+alone, 30 of 72 with both, and with a temperature of 0.7 and one seed 11 of 36 with head and lookup. What can be
+checked comes out alike: in the greedy set-ups MMLU's letter is right in 2 of 4 in each, GSM8K's number in 1 of 4
+without guesses and in 2 of 4 with any, HotpotQA's answer in 3 of 4 and the JSON parses in 4 of 4, and the sampled
+pair has 1 of 2, 0 of 2, 1 of 2 and 2 of 2 on both sides. HumanEval's tests were not run. Both trees' engine tests ran
+on that card first: 546 pass in the build before and 559 in this one, and `TestHostRouting` fails in both.
+
+On the M1 Pro the same day (Qwen4-35B-A3B in Q2_K, one consumer, raw frames, `server -keep 0`; three answers of each
+of six kinds, each set-up after one unmeasured cycle of its requests; tokens a second, the median of a kind's
+answers):
+
+| | `-draft 0` | `-draft 3` | `-draft 0 -lookup 7` | `-draft 3 -lookup 7` | with a run of 6 |
+|---|---|---|---|---|---|
+| Code edits | 26.6 | 41.0 | 32.6 | 45.9 | 44.0 |
+| Completing a function | 26.5 | 47.6 | 46.5 | 61.0 | 59.5 |
+| JSON | 25.7 | 46.9 | 25.2 | 47.9 | 43.2 |
+| SQL | 24.7 | 43.9 | 24.2 | 44.3 | 43.5 |
+| A summary of 600 to 1,000 tokens | 26.6 | 34.9 | 25.8 | 35.0 | 34.5 |
+| Stories of 768 tokens | 25.8 | 22.4 | 26.1 | 22.5 | 21.7 |
+| All 18, the median of the answers | 26.2 | 42.3 | 26.4 | 43.9 | 41.6 |
+| All 18, their tokens over their seconds | 25.9 | 29.4 | 28.7 | 30.4 | 30.0 |
+
+There a row costs 8 to 9 ms in any pass (a pass of one, four and eight rows takes 37, 65 and 97 ms), so seven wrong
+guesses cost over a token and a half's time: with a run of 6 before the head JSON lost a tenth, which is why the
+default is not 6, and a story is slower with the head's three guesses than without any, under a third of them being
+right. The stories are most of the tokens, so over all tokens the head gains 14% where the median answer gains 61%,
+and lookup alone gains 11%. The 0.8B, which has no head, runs its code edits at 326 tokens a second with `-lookup 7`
+for 115. Short chats of 1, 4 and 8 clients come to 30.1, 48.0 and 52.7 tokens a second with lookup beside the head for
+29.6, 47.8 and 53.9. The table is of the build as it stood an hour before it went into the tree, without the guesses
+that go on repeating and with lookup's guesses beside others held to `-draft-beside`; the tree's build gave the same
+texts on these requests and the same counts of guesses but for one window of a story, where a guess that went on
+repeating made seven of six, and 26.6 and 42.6 tokens a second at the median answer in the first two columns.
+
+What moves a drafted text was measured there with a build that logs every sampled token's three likeliest and their
+logits. The undrafted set-up run twice with a temperature gives the same logits to the last digit, 3,373 tokens of 12
+answers, and every greedy set-up gave its own again from the tree's build hours later, drafted or not, 4,778 tokens of
+18 answers each. With lookup alone an answer's logits are the undrafted run's to the last digit up to its first
+window, 0.0001 to 0.0005 from them in the rows right after it, and up to 2.9 later in some answers, as far as with the
+head; 17 of 18 stay the undrafted text, and the one that parts does so 214 tokens after its first window, at a token
+whose two likeliest were 0.73 apart in the undrafted run and 0.95 the other way in this one. With the head the logits
+differ from an answer's first token on, the prompt's passes running its block too: by 0.0002 to 0.1 at the median of
+an answer and by up to 2.9, and 15 of 18 answers are the undrafted text. The three that part are the stories of 768
+tokens, at tokens 119, 264 and 294, with lookup beside the head as without. With a temperature of 0.7 and one seed a
+repeat of the undrafted run gives its text in 12 of 12, the head in 9 and head and lookup in 8. So "on Metal it was
+the undrafted text" holds for the short chats of 2026-12-15 and not for long or sampled answers: a pass of several
+rows rounds otherwise than passes of one, and in this model those last digits become tenths of a logit, and more,
+within a few hundred tokens. Which of its layers does that was not measured.
+
+Two rings ran that night through a throwaway bridge on a rented box in France, with this Mac's server behind it (fp4
+frames, as rings run; round 1 of the bake-off's requests, 19 of them one at a time, then four clients for 180 s; every
+consumer of a ring with the same flags; ms a token after an answer's first, on the client's clock):
+
+| | no guesses | `-draft 3` | `-draft 3 -lookup 7` |
+|---|---|---|---|
+| Two consumers of 24 layers, in Utah and Texas: ms a token | 58.1 | 24.2 | 23.8 |
+| Their tokens a round trip, over the round | 1 | 2.77 | 2.85 |
+| The round's one code edit and one function completion, ms a token | 57.8, 57.2 | 17.7, 18.2 | 10.7, 14.2 |
+| Four clients on them, tokens a second | 56.4 | 116.9 | 120.5 |
+| Four consumers of 12 layers, in Germany, Finland, Belgium and Czechia: ms a token | 120.9 | 51.4 | 47.9 |
+| Their tokens a round trip, over the round | 1 | 2.78 | 2.88 |
+| The round's one code edit and one function completion, ms a token | 121.8, 120.9 | 35.2, 39.3 | 23.6, 28.5 |
+| Four clients on them, tokens a second | 25.7 | 68.2 | 68.5 |
+
+A token on a ring is a trip round it, and the links are most of a trip: 83% of the 120 ms the ring of four takes,
+whose four stages compute for 20 ms of them. A window of four rows makes the trip 137 ms, the stages taking 6.6 to 9.6
+ms each where they took 3.8 to 6.5, and lands 2.78 tokens: a token takes 51.4 ms where it took 120.9, and 24.2 for
+58.1 on the ring of two. So the plan's two gates for a ring hold on both, two tokens a round trip and half the
+undrafted time. Lookup adds what a round holds of copied text: its code edit comes at 23.6 ms a token on the ring of
+four and at 10.7 on the ring of two, 6.06 tokens a trip. Four clients get 68.2 tokens a second for 25.7, and 116.9 for
+56.4. The head's guesses are right 84%, 66% and 53% of the time by place on the ring of four. A long prompt's first
+token comes no sooner with guesses, and later in most of these runs: 70, 90 and 69 s for 16,187 tokens on the ring of
+four in the table's order, 27, 34 and 31 s on the ring of two, and without guesses 0.8, 2.8 and 17.9 s for 27, 488 and
+4,073 tokens on the ring of four and 1.4, 2.7 and 7.9 s on the ring of two. Drafted answers are the undrafted text in
+6 or 7 of the 19, about as often as on one card.
+
+The ring of two is an RTX 6000 Ada and an RTX PRO 6000, 44 ms apart there and back, both links direct. The ring of
+four is two RTX 6000 Ada, an A40 and an A100, 26 to 33 ms apart, and two of its links ran through the bridge in every
+run: those into the Czech box and out of it, which took 29 and 48 ms by the stages' clocks where the direct ways are
+16 and 14. Why no hole was punched there was not looked into. That ring is the second of the night. The first had a
+box in Bulgaria as its third stage: its link back to the first stage was direct in the undrafted run, 119.9 ms a
+token, and relayed in every run after the consumers were started again, 55.5 with head and lookup, and then that box's
+connection to the bridge timed out again and again and took its sessions with it. The box was replaced and all three
+variants were run again. None of the 260 requests of the ring of four in the table failed, and none of the 409 of the
+ring of two.
+
+One card and two rings, one night, one run of each set-up. Three boxes were rented for the card: the first never
+started, and the host of the second had set the card's power limit to 500 W of its 600, which held its clock at 27% of
+the maximum under load and made a token's pass take 15.7 ms for 7.0 (the session's `box.sh burn` now tells that in 12
+seconds, before anything is built). $13.19 in all by the account's credit: by their hours $3.61 for the card's two
+boxes that ran and $7.87 for the rings' eight, and the rest for what they downloaded. Every instance is destroyed. Not
+run: Qwen4-35B-A3B on CUDA, a ring with `-gpu-weights`, HumanEval's tests, and the Mac's timed runs with lookup from
+the tree as it stands.
+
+**`-lookup 7` by default** (2026-12-20). A consumer that loads its weights takes `-lookup 7` when its command line
+does not name the flag, so by the tables above a model with a head runs as the columns `-draft 3 -lookup 7` do and one
+without a head as `-draft 0 -lookup 7` does; a seeder takes none. Checked on the M1 Pro that day with the tree's
+build: started without the flag, Qwen4-35B-A3B with its head gives the 18 answers of the 19th's `-draft 3 -lookup 7`
+run, text for text and with the same share of lookup's windows in every kind, and the 0.8B gives the 6 answers of a
+run with `-draft 0 -lookup 7`, as one consumer and as three through a bridge, its head behind two stages, with 7.57
+tokens a window on its code edits each time.
+
+What the default costs is the rows every consumer now keeps pending: eight, where a model with a head kept four and
+one without a head none. On the card that costs nothing a pass shows. A single token's pass takes 6.96 ms with eight
+rows pending for 7.01 with none, the pools' passes of 16 and 32 rows take 22.40 and 33.33 ms with eight pending for
+22.36 and 33.26 with four, and after the load the consumer holds 81,500 MiB of GPU memory for 81,452 with none, and
+83,598 for 83,576 with the head and four. On Metal a consumer that keeps rows pending computes every pass slower, with
+nothing pending and no guess sent. The 0.8B, which has no head, with short chats of 1, 4 and 8 clients for 30 s each,
+three runs of each set-up, in none of which lookup found a run to guess from (ms: the median compute time of the
+passes in which that many sessions ran a token each):
+
+| | 1 session | 4 sessions | 8 sessions |
+|---|---|---|---|
+| A pass with `-lookup 0`, no rows pending, ms | 8.38, 8.51, 8.41 | 16.51, 16.92, 17.04 | 20.75, 21.28, 21.58 |
+| A pass at the default, eight rows pending | 8.71, 8.68, 8.68 | 18.09, 18.08, 17.72 | 23.71, 23.53, 22.93 |
+| A pass with `-lookup 1` and with `-lookup 3`, two and four rows pending, a run each | 8.65, 8.63 | 17.67, 17.76 | 22.95, 23.06 |
+| The clients' tokens a second together with `-lookup 0` | 110.1, 106.6, 107.0 | 210.5, 206.4, 202.1 | 307.7, 306.9, 301.4 |
+| At the default | 101.5, 101.3, 107.4 | 192.4, 190.9, 195.5 | 272.1, 277.7, 284.7 |
+
+So a pass costs 3% more with one session, 7% with four and 10% with eight, whatever the number of rows kept, and the
+clients get 4%, 6.5% and 9% fewer tokens a second. Qwen4-35B-A3B's single token took 37.54 ms with
+`-draft 0 -lookup 7` for 36.80 with `-draft 0` on the 19th, 2%. A model with a head has paid that since `-draft 3`
+became its default. A model without a head pays it for this one, and with several clients for nothing, since lookup
+sends no guesses beside other sessions where no head guesses. What in a chunk's way of keeping rows costs it was not
+found: a scratch build that leaves the delta rule's replay inputs out computes those passes in 8.74, 18.18 and 23.22
+ms, and the same build with them in 8.74, 18.26 and 23.70. A fourth run of the default is not in the table: its
+single-session passes took 12.08 ms and its one client got 69.9 tokens a second, with 17.74 and 22.96 ms for four and
+eight sessions as in the other three, and what slowed its first half minute was not looked into. Not run: several
+clients of a model without a head on a card, and several sessions of a larger model without one on Metal.

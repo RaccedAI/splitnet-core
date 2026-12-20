@@ -47,7 +47,7 @@ four: an app runs sessions on tokens of its own tokenizer, as a server does, and
 
 | Method | Argument | Reply | What |
 |---|---|---|---|
-| `Bridge.Run` | `RunArgs` | `RunReply` | Start a session, or continue a kept one |
+| `Bridge.Run` | `RunArgs` | `RunReply` | Start a session, continue a kept one, or start a copy of another |
 | `Bridge.Next` | `NextArgs` | `NextReply` | Long-poll a session's tokens |
 | `Bridge.Keep` | `uint64` | `KeepReply` | End a session's run, and keep its state on its consumers |
 | `Bridge.Free` | `uint64` | `Empty` | End a session |
@@ -105,10 +105,27 @@ at those positions during the run: at most 2, ascending, past `At` and not past 
 frees a kept session when a consumer of its path leaves or drops its state, and when nobody continued it for
 `-session-idle` (10 min), which is also when it frees a live one that nobody polls.
 
+**Prefix, and copy.** A long start that many sessions share, such as a system prompt, runs once. `RunArgs.Prefix` asks
+every stage for one more mark at that position, which the session holds until it ends and which counts toward no limit
+of `Marks`: past `At`, before the end of `Tokens`, and not one of `Marks`. The bridge passes it on (`Assign.Prefix`)
+only when every consumer of the path says `Info.Fork`; `RunReply.Prefix` is the position it asked for, or 0 when it
+did not. A continue may ask for a prefix too; without one, the session keeps the prefix it has if `At` is not before it.
+`Keep` says where the stages hold the mark (`Kept.Prefix`): `KeepReply.Prefix` is the position they all agree on, 0 when
+they do not.
+
+Another session may then start as a copy: `Run` with a new `Session`, `From` the session whose prefix mark it copies, and
+`At` that mark's position, with the `Tokens` from there on. The source must be of the same connection, kept or still
+running, with its prefix mark at `At`, on consumers that all say `Info.Fork`. The copy runs on the source's path, so it
+is never routed anew: a consumer at its session limit, or one that fails, fails the copy (`pipeline busy` or the
+consumer's text), which is freed; the source stays as it was, running or kept. The copy asks for no `Prefix` and has
+none, and the source counts as used, so that it does not idle out. A `Run` with `From` and `Prefix` or without `At`
+is an error, as is a `Prefix` that is not inside the tokens.
+
 **Errors.** `net/rpc` carries an error as its text, so the ones a server acts on start with fixed words:
 `pipeline incomplete` (the consumers do not tile the model), `no such model`, `pipeline busy` (every chain has a
 consumer at its session limit), `session lost` (replay it), `bad steering` (the caller's mistake) and
-`no pending request`.
+`no pending request`. One says `no source to copy` somewhere in its text when a copy was refused for its source: that
+is gone, or holds no prefix mark at `At`, so there is no use in asking again.
 
 **Events.** `Events` returns up to 256 events with a `Seq` above `After`, and `Next`, the `After` of the next call. It
 waits like `Next`. The bridge holds the last 1024. `Lost` says that some after `After` are gone: read the composition
@@ -150,8 +167,10 @@ vocabulary or `ConfigHash`.
 layer 0), `HasHead` (it has the last layer), `MaxSessions`, `ServesFiles`, `Seed` (files only: no sessions), `Arch`,
 `Context`, `Experts`, `ExpertsUsed`, `Encs` (the encodings of hidden states it reads besides raw, a bit each, bit 7 when
 it reads as many rows as a frame holds in its encoding, where an older consumer stops at what fits raw, and bit 6 when
-it marks its state at a row inside a pass), `Keep` (the sessions it keeps) and `Window` (the rows of a pass it keeps
-pending, 0 from a consumer that keeps none: `-draft 0`, no MTP head beside its model, or built before windows). `ID`, `Key`, `Addr` and `Host` are the
+it marks its state at a row inside a pass), `Keep` (the sessions it keeps), `Window` (the rows of a pass it keeps
+pending, 0 from a consumer that keeps none: `-draft 0 -lookup 0`, a seeder, or built before windows) and
+`Fork` (it takes a prefix mark and starts a session as a copy of another's state there; like `Keep` it says that every
+bridge on the way passes both on). `ID`, `Key`, `Addr` and `Host` are the
 bridge's to fill in, from the connection.
 
 **Messages.**
@@ -167,7 +186,7 @@ bridge's to fill in, from the connection.
 | Consumer | `Token{Session, Step, ID, Why, Hops}` | The head: a sampled token. `Why` on the last one: `stop` or `length` |
 | Consumer | `Fail{Session, Err}` | It cannot go on with the session, or dropped the state it kept |
 | Bridge | `Keep{Session, Pos}` | Stop the run and keep the state, at `Pos` when it is not 0 and the stage's last pass was a window that reaches back there: the position the session's reported tokens end at. Answered with `Kept` |
-| Consumer | `Kept{Session, Pos, Marks, Err}` | Where its state is and which marks it holds; or why it keeps nothing (`Err`) |
+| Consumer | `Kept{Session, Pos, Marks, Prefix, Err}` | Where its state is, which marks it holds and where its prefix mark is (0: none); or why it keeps nothing (`Err`) |
 | Bridge | `End{Session}` | The session is over: release its state |
 | Consumer | `Links{RTT}` | The round trips of its direct links that are up, by peer. It replaces the report before |
 | Bridge | `MoE`, `Steer` | Calls, answered with `Stats` within 5 s |
@@ -184,8 +203,8 @@ bridge's to fill in, from the connection.
    path of one stage hands on none), `Enc` (how it sends hidden states: `-hidden`, or raw when `Succ` does not read
    that), `Sampling` (the head's), `Inner` (every stage says bit 6 of `Encs`: the first stage then ends no pass at a
    mark), `Window` (the least `Info.Window` of the path's stages, 0 when one keeps no rows pending: a head sends
-   guesses with its tokens only on a path with one), and `At`, `Marks` and `Run` (see Keep). It also sends a `Link` to
-   both ends of every edge that can have one.
+   guesses with its tokens only on a path with one), and `At`, `Marks` and `Run` (see Keep), and `Prefix` and `From` (see
+   Prefix, and copy). It also sends a `Link` to both ends of every edge that can have one.
 2. When every stage has answered `Assigned`, the first one gets the prompt: a `Relay` without `From`, holding a frame
    of token ids at position `At`. So no frame reaches a stage before its `Assign`. On a path of several stages with a
    `Window`, the head gets the same frame, before the first stage does: its guesses read the tokens of the rows it
@@ -323,7 +342,9 @@ dialed, and the other is refused with `twin connection`. Each bridge sends a `Re
 session counts, `Announce`, round trips) when it changes, and every 5 s. A session's home bridge, the one whose server
 started it, sends `Assign`, `End`, `Keep`, `Link` and `Relay` with `To` a consumer of its peer, and the peer passes them
 on, with the home's fingerprint in `Assign.Home`. What that consumer reports comes back with `From`. A bridge speaks
-only for its own consumers, and relays only along the edges of sessions it was told of.
+only for its own consumers, and relays only along the edges of sessions it was told of. An `Assign` with `From` is
+passed on only when `From` is a session of that peer in which the consumer is a stage or keeps state; else the peer is
+answered at once with an `Assigned` that has an `Err`, and the consumer hears nothing.
 
 ## STUN
 

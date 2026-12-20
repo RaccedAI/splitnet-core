@@ -40,9 +40,10 @@ part:
 
 It refuses an `Assign` with `Assigned.Err` when: it only seeds files; `First` and `Head` are not what its layers make
 it; `Pass` is not 1 to 4096 or `Index` not 0 to 255; it does not know `Enc`; a head gets no usable `Sampling`; `At` is
-negative or past `-max-pos`; `Marks` are more than 2, do not ascend from past `At`, or go past `-max-pos`; `At` is set
-and it cannot continue the session (Kept sessions, below); or it has the session already. At `-max-sessions` it answers
-`Busy`, and the bridge tries another consumer of the range.
+negative or past `-max-pos`; `Marks` are more than 2, do not ascend from past `At`, or go past `-max-pos`; `Prefix` is
+negative, past `-max-pos` or one of `Marks`; `From` is set without `At`, with a `Prefix` or to the session itself; `At`
+is set and it cannot continue the session (Kept sessions, below) or copy `From` (Copies, below); or it has the session
+already. At `-max-sessions` it answers `Busy`, and the bridge tries another consumer of the range.
 
 ## A session
 
@@ -56,9 +57,18 @@ last stage, the head, is the first. One frame is under way per session at any ti
 | Head (it has the last layer) | Hidden states | After a pass that is not the prompt's last: `Progress` to the bridge and `next` to the first stage. Else it samples: `Token` to the bridge, and the token to the first stage, with its guesses of the next ones when it drafts |
 
 - **Passes.** The first stage cuts the tokens it holds into passes of at most `Assign.Pass`. A pass holds one of
-  `Assign.Marks` at most: it ends at the first of two. Without `Assign.Inner`, a first stage that is not the whole path
-  ends a pass at every mark, as every first stage did before stages marked inside a pass. The pass that takes the last
-  token it holds is flagged last. On `next` it runs the next one.
+  `Assign.Marks` and `Assign.Prefix` at most: it ends at the first of two. Without `Assign.Inner`, a first stage that
+  is not the whole path ends a pass at every mark, as every first stage did before stages marked inside a pass. The pass
+  that takes the last token it holds is flagged last. On `next` it runs the next one.
+- **Holding a prompt.** While another session of its consumer is mid-answer, a first stage cuts a prompt into passes of
+  the consumer's hold rows at most, so that the other session's next token waits about `-prompt-hold` for a pass, not as
+  long as a pass of `Assign.Pass` takes. The hold is 128 rows at first and `-prompt-rows` at least: the consumer takes a
+  quarter off it after a pass of a prompt of that many rows that took longer than `-prompt-hold`, and adds a quarter
+  after one that took less than three quarters as long. A session is mid-answer from its first pass of one row (or
+  window) after its prompt to its next pass of a prompt, or its end. Where the engine takes no more rows in a pass than
+  the experts on the GPU allow, each pass runs alone; else a pass of a prompt shares the engine's pass with the steps
+  of other sessions, single tokens and windows, as those share one with each other. With several prompts at once, one has a pass in each in
+  turn.
 - **Positions.** A stage counts the rows it has run, and every frame says the position of its first row; the head's
   `next` and its token say the position after the pass. A frame behind the stage's position is a copy of one it has
   had, and is dropped, unless it starts inside a window (below). A frame ahead of it fails the session.
@@ -66,16 +76,26 @@ last stage, the head, is the first. One frame is under way per session at any ti
   are pending. The frame after it may start at any position past the window's first row. One that starts before the
   window's end says that only the rows before it count: the stage goes on from there, as if the rows from there on had
   never run, and writes over their rows of its caches. One that starts where the window did is a copy of the window's
-  frame, and is dropped. A consumer keeps rows pending with `-draft` (by default where the model's MTP head is beside
-  the model), and says how many in `Info.Window`; `Assign.Window` is the least on the path, so one stage without it means no windows.
+  frame, and is dropped. A consumer keeps rows pending with `-draft` or `-lookup` (both by default: `-lookup 7` where
+  it loads its weights, `-draft 3` where the model's MTP head is beside the model), and says how many in
+  `Info.Window`; `Assign.Window` is the least on the path, so one stage that keeps none (`-draft 0 -lookup 0`) means
+  no windows.
 - **Drafts.** A head whose consumer has the model's MTP head (`-draft` with an `mtp-*.gguf` beside the model) sends
   each token with up to `-draft` guesses of the tokens after it, as one frame of token ids, no longer than
   `Assign.Window` or `Assign.Pass`: the stages run it as a window. When it comes round, the head samples for every
   row in turn and reports each token, as long as the row after it ran the token just sampled; the next frame starts
   behind the last row that did. The sampling of a step is as ever, so the tokens are those of a head that sends one a
-  pass, as far as a pass of several rows computes what passes of one do. A head makes no guesses while its consumer
-  is a stage of another session, nor in the last tokens of a budget, which a window would overrun. The engine's
+  pass, as far as a pass of several rows computes what passes of one do. A head makes no guesses in the last tokens
+  of a budget, which a window would overrun. The windows of several sessions share an engine pass as single tokens
+  do, and the engine guesses for several heads at once; there every session runs as many rows as the longest window
+  has, so while another session of its consumer is mid-answer a head sends `-draft-beside` guesses at most. Only
+  where a window runs alone (`-gpu-weights`, Limits) a head guesses just while its consumer is a stage of one session. The engine's
   guesses read the tokens of every row the head has run: its own, and the prompt's, which the bridge sends it.
+  With `-lookup`, 7 by default, a head first looks for the session's last tokens earlier among the tokens it holds of the session,
+  the prompt's and those it sampled, and sends the ones that followed them there as its guesses, up to `-lookup`:
+  after a run of 16 tokens instead of the engine's guesses, after a run of 6 where the engine makes none. A head that
+  is the first stage keeps the session's tokens for it. While another session of its consumer is mid-answer these are
+  no more guesses than the engine's then, and none where no engine guesses.
 - **Runs.** Every frame carries its `Assign.Run`. A stage drops the frames of another run: late ones, from before a
   continue.
 - **Senders.** A stage takes frames from its `Pred` only. The first stage also takes token ids that come with no
@@ -195,17 +215,37 @@ one at once, a changed one every 2 s.
 - **Marks.** A stage whose pass reaches one of `Assign.Marks`, at its end or at a row inside it, keeps a copy of the
   session's state as it is at that position, in device memory. It holds a session's last two marks, which count toward
   `-max-kv-bytes` with the session.
+- **The prefix mark.** With `Assign.Prefix`, a stage also marks the session there: where the part of the prompt ends
+  that other sessions may start from (Copies, below). It holds this mark apart from the others, so neither their limit
+  nor later marks push it out, and keeps it until the session goes or is continued from before it.
 - **Keep.** On `Keep` a stage stops at once and takes no more frames. A pass under way still runs to its end: its
-  result goes nowhere, but it counts in the answer, `Kept{Pos, Marks}`: where the state is, and where its marks are.
-  So the stages of a session that was stopped in the middle of a step can be at different positions. A stage whose
-  last pass was a window keeps its state at `Keep.Pos`, where the bridge counts the session's tokens to end, when that
-  lies among the window's rows or right before them: the head kept some of those rows, and may not have said so yet.
+  result goes nowhere, but it counts in the answer, `Kept{Pos, Marks, Prefix}`: where the state is, where its marks
+  are, and where its prefix mark is (0: it has none). So the stages of a session that was stopped in the middle of a
+  step can be at different positions. A stage whose last pass was a window keeps its state at `Keep.Pos`, where the
+  bridge counts the session's tokens to end, when that lies among the window's rows or right before them: the head kept
+  some of those rows, and may not have said so yet.
 - **Continue.** An `Assign` with `At` for a session the consumer keeps: the stage puts its mark at `At` back, or stays
-  as it is when its state is at `At`, drops the marks past `At`, and only then answers `Assigned`. A stage whose state
-  is gone, or is neither at `At` nor marked there, answers with `Err` and releases what it has.
+  as it is when its state is at `At`, drops the marks past `At`, the prefix mark too, and only then answers `Assigned`.
+  It never goes back to the prefix mark: what starts there is a copy. A `Prefix` past `At` is marked on the way, as on
+  a new session. A stage whose state is gone, or is neither at `At` nor marked there, answers with `Err` and releases
+  what it has.
 - **Eviction.** A consumer keeps `-keep-sessions` sessions (8), and drops the least recently used one for one more.
   A live session that needs memory takes it from the kept ones, and state that nothing used for an hour goes too. A
   consumer that drops a kept state tells its bridge with a `Fail`, and the bridge frees the session.
+
+## Copies
+
+A consumer with an engine says `Info.Fork`: it takes `Assign.Prefix` and `Assign.From`.
+
+- **Copy.** An `Assign` with `From` and `At` starts the session as a copy of the session `From`, kept or running, at
+  its prefix mark, which must be at `At`. Before it answers `Assigned`, the stage copies `From`'s state there into a
+  new state of the session; then it runs from `At` as a continued stage does. `From` stays as it is, and counts as just
+  used, so that a source in use is evicted late.
+- **Limits.** A copy is one session more: at `-max-sessions` the stage answers `Busy`. Its positions up to `At` count
+  toward `-max-kv-bytes`: kept sessions go for it as for a live one, least recently used first, but never `From`; when
+  that is not enough the copy is refused.
+- **Refusals.** No state of `From`, or no prefix mark of it at `At`, and the stage answers `Assigned` with `Err` and
+  leaves; `From` is untouched.
 
 ## Files
 
@@ -241,7 +281,10 @@ the way in for one. What a browser lacks sets it apart:
 | Sessions it keeps | `-keep-sessions` | 8 |
 | Positions of a session | `-max-pos` | 65536, and the model's context at most |
 | GPU memory of all sessions | `-max-kv-bytes` | 4 GiB, marks included. Kept sessions go first; then the pass is refused |
-| Single-token steps of different sessions in one engine pass | `-batch` | 8 |
-| How long such a pass waits for the steps of the sessions it is the whole path of | `-batch-wait` | 500µs |
+| Sessions whose steps share an engine pass, a single token or a window each | `-batch` | 8, and with them one pass of a prompt, where the engine mixes (Holding a prompt); without that a window runs alone |
+| How long a pass of a prompt may take while another session is mid-answer, and the fewest rows it has | `-prompt-hold`, `-prompt-rows` | 70ms, 128, and never fewer rows than it keeps pending (`-draft`); with `-prompt-hold 0` it has `Assign.Pass` rows |
+| How long such a pass, or the guesses before it, waits for the sessions it is the whole path of | `-batch-wait` | 500µs, and eight times as long with a pass of a prompt in it |
 | Rows of a pass it keeps pending, and guesses a head sends with a token | `-draft` | 3 where the model's `mtp-*.gguf` is beside it, else 0: none. With `-draft n`, n+1 rows and n guesses, 7 at most |
+| Guesses a head sends from the session's own tokens, where its last ones stood before | `-lookup` | 7; 0: none. With `-lookup n`, up to n guesses, 7 at most, after a run of 16 tokens, or of 6 where the MTP head makes no guesses; the rows a pass keeps pending are the larger of `-draft` and `-lookup`, and one more. While another session is mid-answer: as many as the MTP head's then |
+| Guesses a head sends while another session of its consumer is mid-answer | `-draft-beside` | as many as `-draft` on a CUDA device, else 1; never more than `-draft` |
 | An engine pass | | 5 min, then the process exits: the device hangs |

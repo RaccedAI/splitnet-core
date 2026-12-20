@@ -103,16 +103,8 @@ func (c *Chunk) SetExpertBias(bias float32) {
 	if !c.paged() {
 		return
 	}
-	c.reroute()
+	c.dropGraphs() // they route on the side the routing may leave
 	c.bias = bias
-}
-
-// reroute drops the last pass's graph before the routing changes sides: it routes on the other one.
-func (c *Chunk) reroute() {
-	if c.prev != nil {
-		C.ggml_free(c.prev.ctx)
-		c.prev = nil
-	}
 }
 
 // Steer sets how the chunk's routers are steered, all of it: the bias as SetExpertBias takes it, and offsets to the
@@ -146,7 +138,7 @@ func (c *Chunk) Steer(s wire.Steer) error {
 	default:
 		return nil
 	}
-	c.reroute()
+	c.dropGraphs()
 	c.bias, c.steer = s.Bias, steer
 	return nil
 }
@@ -403,13 +395,11 @@ func (c *Chunk) pickOnHost(i int, p *pagedLayer, K, rows int) {
 }
 
 // rowOf finds the lane and the place in it of row r of a stop with that many rows. The last layer of a pass that
-// returns logits routes its one lane's last row only (builder.crop).
+// returns logits routes the wanted rows only, the pass's last ones (builder.crop).
 func (b *builder) rowOf(r, rows int) (*lane, int) {
-	if rows < b.T {
-		return b.lanes[0], b.lanes[0].T - 1
-	}
+	r += b.T - rows
 	for _, l := range b.lanes {
-		if r >= l.t0 && r < l.t0+l.T {
+		if r >= l.t0 && r < l.t0+l.g.T {
 			return l, r - l.t0
 		}
 	}

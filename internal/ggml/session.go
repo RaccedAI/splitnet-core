@@ -40,15 +40,17 @@ type state struct {
 
 // Session is one sequence's recurrent state and KV cache on the device. Release frees it.
 type Session struct {
-	c *Chunk
-	state
+	c        *Chunk
+	state          // where it lives now: its own tensors, or its seat in the chunk's bank
+	own      state // its own tensors, which it keeps while it sits in the bank
+	seat     int   // its seat there, -1: none
 	pos      int
-	kvCtx    *C.struct_ggml_context
-	kvBuf    C.ggml_backend_buffer_t
-	k, v     []tensor // per chunk layer, attention ones: [headDim, nHeadKV, kvCap]
-	idx      []tensor // per chunk layer, sparse attention ones: the raw indexer keys of the positions passed while dense, idxType [idxDim, idxRows(kvCap)]
-	pooled   []tensor // per chunk layer, sparse attention ones: each block's pooled key, idxType [idxDim, poolRows(kvCap)]; nil in a cache too short to turn sparse
+	kvCtx    *C.struct_ggml_context // of the views below
+	k, v     []tensor               // per chunk layer, attention ones: [headDim, nHeadKV, kvCap], rows of the chunk's pool from row
+	idx      []tensor               // per chunk layer, sparse attention ones: the raw indexer keys of the positions passed while dense, idxType [idxDim, idxRows(kvCap)], from raw
+	pooled   []tensor               // per chunk layer, sparse attention ones: each block's pooled key, idxType [idxDim, poolRows(kvCap)], from row/kpool; nil in a cache too short to turn sparse
 	kvCap    int
+	row, raw int     // the first rows of the session's two runs of the pool, of kvCap and idxRows(kvCap) rows, while kvCap > 0
 	pleTail  []int32 // qwen4exp: the last pleNgram-1 tokens, for the n-gram hash of the next pass
 	marks    []*Mark // its marks that are not released
 	released bool
@@ -64,9 +66,9 @@ type Session struct {
 
 var sessionIDs, markIDs atomic.Uint64
 
-// newState allocates a sequence's state, with whatever the memory held; a chunk whose layers all attend, picking no
-// rows, has none.
-func (c *Chunk) newState() (state, error) {
+// newState allocates a sequence's state, with whatever the memory held, or with seats a bank of as many, each tensor
+// with one dimension more; a chunk whose layers all attend, picking no rows, has none.
+func (c *Chunk) newState(seats int) (state, error) {
 	layers := c.stateful()
 	n := len(layers)
 	st := state{conv: make([]tensor, n), ssm: make([]tensor, n), open: make([]tensor, n), pk: make([]tensor, n), pv: make([]tensor, n), pgb: make([]tensor, n)}
@@ -75,9 +77,13 @@ func (c *Chunk) newState() (state, error) {
 	}
 	hp, W := c.hp, i64(c.window)
 	st.ctx = C.new_ctx(C.size_t(6*n+3), 0)
-	f32 := func(ne ...C.int64_t) tensor {
-		return C.ggml_new_tensor(st.ctx, C.GGML_TYPE_F32, C.int(len(ne)), &ne[0])
+	typed := func(t C.enum_ggml_type, ne ...C.int64_t) tensor {
+		if seats > 0 {
+			ne = append(ne, i64(seats))
+		}
+		return C.ggml_new_tensor(st.ctx, t, C.int(len(ne)), &ne[0])
 	}
+	f32 := func(ne ...C.int64_t) tensor { return typed(C.GGML_TYPE_F32, ne...) }
 	for i, L := range layers {
 		if L.recurrent {
 			st.conv[i] = f32(i64(hp.convK-1), i64(hp.convDim()))
@@ -92,7 +98,7 @@ func (c *Chunk) newState() (state, error) {
 			if W > 0 {
 				keys = c.ringRows()
 			}
-			st.open[i] = C.ggml_new_tensor_2d(st.ctx, idxType, i64(hp.idxDim), i64(keys))
+			st.open[i] = typed(idxType, i64(hp.idxDim), i64(keys))
 		}
 		if L.ple != nil {
 			hist, hcd := i64((hp.pleConvK-1)*hp.pleNgram), i64(hp.hc*hp.embd)
@@ -145,7 +151,7 @@ func (st *state) free() {
 
 // NewSession allocates zeroed recurrent state; the KV cache grows on demand.
 func (c *Chunk) NewSession() (*Session, error) {
-	st, err := c.newState()
+	st, err := c.newState(0)
 	if err != nil {
 		return nil, err
 	}
@@ -153,19 +159,19 @@ func (c *Chunk) NewSession() (*Session, error) {
 		C.ggml_backend_buffer_clear(st.buf, 0)
 	}
 	n := len(c.stateful())
-	return &Session{c: c, state: st, k: make([]tensor, n), v: make([]tensor, n), idx: make([]tensor, n), pooled: make([]tensor, n),
-		id: sessionIDs.Add(1)}, nil
+	s := &Session{c: c, state: st, own: st, seat: -1, k: make([]tensor, n), v: make([]tensor, n), idx: make([]tensor, n), pooled: make([]tensor, n),
+		id: sessionIDs.Add(1)}
+	c.sessions = append(c.sessions, s)
+	return s, nil
 }
 
 func (s *Session) Pos() int { return s.pos }
 
-// Bytes is the session's device memory, its marks' included.
+// Bytes is the session's device memory, its marks' included: its state, and its runs' rows of the pool.
 func (s *Session) Bytes() int64 {
-	var n int64
-	for _, b := range []C.ggml_backend_buffer_t{s.buf, s.kvBuf} {
-		if b != nil {
-			n += int64(C.ggml_backend_buffer_get_size(b))
-		}
+	n := s.c.kvBytes(s.kvCap)
+	if s.own.buf != nil {
+		n += int64(C.ggml_backend_buffer_get_size(s.own.buf))
 	}
 	for _, m := range s.marks {
 		n += m.Bytes()
@@ -182,28 +188,36 @@ func (s *Session) BytesAt(n int) int64 {
 }
 
 // kvBytes is what a session's caches of n positions hold: K and V of every attention layer, and of every sparse one
-// the raw indexer keys of the positions passed while dense and, in a cache long enough to turn sparse, a pooled key
-// per block.
+// the raw indexer keys of the positions passed while dense and a pooled key per block, whether the cache is long
+// enough to turn sparse or not: these are its runs' rows of the pool.
 func (c *Chunk) kvBytes(n int) int64 {
 	b := int64(n) * int64(2*c.nAttn*c.kvRow())
-	if c.nQSA == 0 || n == 0 {
+	if c.nQSA == 0 {
 		return b
 	}
-	rows := c.idxRows(n)
-	if n >= c.sparseFrom() {
-		rows += c.poolRows(n)
-	}
-	return b + int64(rows)*int64(c.nQSA*c.idxRow())
+	return b + int64(c.idxRows(n)+n/c.hp.kpool)*int64(c.nQSA*c.idxRow())
 }
 
-// Release frees the session's device memory, and the marks of it that are not released yet; a second Release does
+// Release frees the session's device memory, and the marks of it that are not released yet; the last live session's
+// also frees what the chunk's sessions share, the pool of their caches and the bank. A second Release does
 // nothing.
 func (s *Session) Release() {
 	for len(s.marks) > 0 {
 		s.marks[0].Release()
 	}
 	s.freeKV()
-	s.state.free()
+	if s.seat >= 0 {
+		s.c.bank.seats[s.seat], s.seat = nil, -1
+	}
+	s.own.free()
+	if c := s.c; !s.released {
+		if c.sessions = slices.DeleteFunc(c.sessions, func(x *Session) bool { return x == s }); len(c.sessions) == 0 {
+			c.dropGraphs()
+			c.bank.free()
+			c.pool.free()
+			c.bank, c.pool = nil, pool{}
+		}
+	}
 	s.released = true
 }
 
@@ -247,7 +261,7 @@ func (m *Mark) Release() {
 // after a rewind pools the whole block, into a key that no token sees until the block is complete (sparseMask) but
 // that is scored all the same, so it must be a number.
 func (s *Session) newMark(pos int) (*Mark, error) {
-	st, err := s.c.newState()
+	st, err := s.c.newState(0)
 	if err != nil {
 		return nil, err
 	}
@@ -324,14 +338,24 @@ func (s *Session) Rollback(pos int) error {
 // Pending is how many rows before the session's position can still be dropped (Rollback).
 func (s *Session) Pending() int { return s.pend }
 
+// freeKV gives the session's runs back to the pool.
 func (s *Session) freeKV() {
-	if s.kvBuf != nil {
-		C.ggml_backend_buffer_free(s.kvBuf)
+	if s.kvCap > 0 {
+		s.c.pool.rows.release(s.row, s.kvCap)
+		s.c.pool.raw.release(s.raw, s.c.rawRows(s.kvCap))
 	}
 	if s.kvCtx != nil {
 		C.ggml_free(s.kvCtx)
 	}
-	s.kvBuf, s.kvCtx = nil, nil
+	s.kvCtx, s.kvCap = nil, 0
+}
+
+// rawRows is how many raw indexer keys a cache of n positions holds, in a chunk with sparse attention layers or not.
+func (c *Chunk) rawRows(n int) int {
+	if c.nQSA == 0 {
+		return 0
+	}
+	return c.idxRows(n)
 }
 
 // kvCapFor is the KV capacity for need positions: it starts at 256 and doubles, never past the limit, which counts
@@ -345,67 +369,37 @@ func kvCapFor(need, have, limit int) int {
 	return (min(n, max(need, limit)) + 255) / 256 * 256
 }
 
-// growKV makes every cache hold need positions, with the rows it has filled copied on the device.
+// growKV makes every cache hold need positions: the session's runs of the pool are extended in place where the rows
+// after them are free, else moved to runs that hold it, with the rows they have filled copied on the device; when there
+// are none, every session moves to a larger pool. On an error the session and the pool are as they were.
 func (s *Session) growKV(need int) error {
 	c := s.c
 	if c.nAttn == 0 || need <= s.kvCap {
 		return nil
 	}
 	n := kvCapFor(need, s.kvCap, c.maxPos)
-	hp := c.hp
-	ctx := C.new_ctx(C.size_t(2*c.nAttn+2*c.nQSA), 0)
-	layers := c.stateful()
-	k, v, idx, pooled := make([]tensor, len(layers)), make([]tensor, len(layers)), make([]tensor, len(layers)), make([]tensor, len(layers))
-	for i, L := range layers {
-		if !L.recurrent {
-			k[i] = C.ggml_new_tensor_3d(ctx, c.kvType, C.int64_t(hp.headDim), C.int64_t(hp.nHeadKV), C.int64_t(n))
-			v[i] = C.ggml_new_tensor_3d(ctx, c.kvType, C.int64_t(hp.headDim), C.int64_t(hp.nHeadKV), C.int64_t(n))
+	p, have, raws := &c.pool, c.rawRows(s.kvCap), c.rawRows(n)
+	row, raw := p.rows.find(s.row, s.kvCap, n), p.raw.find(s.raw, have, raws)
+	if row < 0 || raw < 0 {
+		if !c.growPool(s, n) {
+			return fmt.Errorf("ggml: out of device memory growing a KV cache to %d positions", n)
 		}
-		if L.qsa {
-			idx[i] = C.ggml_new_tensor_2d(ctx, idxType, C.int64_t(hp.idxDim), C.int64_t(c.idxRows(n)))
-			if n >= c.sparseFrom() {
-				pooled[i] = C.ggml_new_tensor_2d(ctx, idxType, C.int64_t(hp.idxDim), C.int64_t(c.poolRows(n)))
-			}
-		}
+		return nil
 	}
-	buf := C.ggml_backend_alloc_ctx_tensors(ctx, backend)
-	if buf == nil {
-		C.ggml_free(ctx)
-		return fmt.Errorf("ggml: out of device memory growing a KV cache to %d positions", n)
+	if s.kvCap > 0 {
+		c.copyRuns(p, p, s.row, row, s.pos, s.raw, raw, min(s.pos, have))
 	}
-	// Each cache takes the rows the old one has filled, copied on the device, and zeros after them: a pass attends over
-	// padded rows (see kvLen) and scores padded blocks (poolRows), which their masks hide and which must be finite.
-	// ponytail: every new row is zeroed at once, half the cache at each doubling; zero rows as kvLen reaches them if the
-	// step that grows a long cache still stalls.
-	views := C.new_ctx(C.size_t(4*c.nAttn+4*c.nQSA), 0)
-	head := func(t tensor, w, rows int) tensor { // t's first rows, of w values each
-		h := C.ggml_view_2d(views, t, C.int64_t(w), C.int64_t(rows), C.ggml_row_size(t._type, C.int64_t(w)), 0)
-		C.ggml_backend_view_init(h)
-		return h
-	}
-	move := func(from, to tensor, w, rows int) {
-		if to == nil {
+	take := func(sp *space, at, have, to, n int) {
+		if have > 0 && to == at {
+			sp.carve(at+have, n-have)
 			return
 		}
-		if from == nil {
-			rows = 0
-		}
-		if rows > 0 {
-			C.ggml_backend_tensor_copy(head(from, w, rows), head(to, w, rows))
-		}
-		held := C.size_t(rows) * C.ggml_row_size(to._type, C.int64_t(w))
-		C.ggml_backend_tensor_memset(to, 0, held, C.ggml_nbytes(to)-held)
+		sp.carve(to, n)
+		sp.release(at, have)
 	}
-	for i := range k {
-		move(s.k[i], k[i], hp.headDim*hp.nHeadKV, s.pos)
-		move(s.v[i], v[i], hp.headDim*hp.nHeadKV, s.pos)
-		if idx[i] != nil {
-			move(s.idx[i], idx[i], hp.idxDim, min(s.pos, c.idxRows(s.kvCap)))
-			move(s.pooled[i], pooled[i], hp.idxDim, s.pos/hp.kpool)
-		}
-	}
-	C.ggml_free(views)
-	s.freeKV()
-	s.kvCtx, s.kvBuf, s.k, s.v, s.idx, s.pooled, s.kvCap = ctx, buf, k, v, idx, pooled, n
+	take(&p.rows, s.row, s.kvCap, row, n)
+	take(&p.raw, s.raw, have, raw, raws)
+	s.row, s.raw, s.kvCap = row, raw, n
+	s.view()
 	return nil
 }

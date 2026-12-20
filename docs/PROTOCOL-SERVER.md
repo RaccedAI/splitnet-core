@@ -65,7 +65,8 @@ its author writes the whole prompt.
 
 `finish_reason` is `stop` (the model ended its turn, or a stop string) or `length` (`max_tokens`). `reasoning_content`
 is there when the model thought. `cached_tokens` are the prompt tokens that did not run, because a kept session
-already held them. `/v1/completions` answers the same with `"object": "text_completion"`, an id of `cmpl-…` and
+already held them, or because the session started as a copy of one that held the prompt's system turns (see Shared
+system prompts). `/v1/completions` answers the same with `"object": "text_completion"`, an id of `cmpl-…` and
 `choices[0].text` in place of `message`.
 
 ### Stream
@@ -155,6 +156,14 @@ starts with the tokens of a kept one continues it and runs only the rest, which 
 client sends the whole conversation every turn, unchanged, and for Qwen3.8 each answer's `reasoning_content` with it.
 A seeded request can come out differently with and without a kept session: the logits differ in rounding. Kept
 sessions are the server's, not a client's: see Trust in the README.
+
+**Shared system prompts.** A chat completion whose system turns (from the start of the prompt up to the first turn that is
+not a system one) are at least 1,024 tokens asks the bridge for a mark at the end of them. Another chat that starts with
+the same tokens, while the first is kept or still running, starts as a copy of that session's state there and runs only
+the rest: `cached_tokens` counts the shared part, and the trace's `cached` on its first step. A kept session that the
+prompt can be continued from at or past the end of the system turns is continued instead, and the first chat's own next
+turn continues its own session, not the copy. A copy the bridge refuses, such as one whose source went, is as if there
+were no source: the prompt runs as it would without one, and the source is not freed. Only chat completions do this, and only with `-keep`.
 
 **Cancelling.** Closing the connection ends the generation. The consumers may have sampled a few tokens more.
 

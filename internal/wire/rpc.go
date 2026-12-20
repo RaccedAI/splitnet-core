@@ -55,13 +55,22 @@ type Sampling struct {
 // Marks are positions, at most MaxMarks of them, past At and up to the end of Tokens, at which every stage takes a mark
 // (Assign.Marks). At > 0 continues the session Session that Keep kept, on the path it ran on, from one of the marks or
 // the end that Keep reported: Tokens are what comes from position At on.
+//
+// Prefix > 0, past At and before the end of Tokens, asks every stage for one more mark there, which the session holds
+// until it ends, whatever marks come after it: the end of what other sessions may share, such as a long system prompt.
+// The reply says whether the path's stages take it. From > 0 starts the new session Session as a copy of the same
+// owner's session From, one that Keep kept or one that is still running, at From's prefix mark, which is at At: every
+// stage copies its state there, and Tokens are what comes from At on. The copy runs on From's path and asks for no
+// Prefix; From stays as it is, also when the copy fails.
 type RunArgs struct {
 	Session uint64 `json:",string"`
 	Model   string
 	Tokens  []int32
 	Sampling
-	At    int
-	Marks []int
+	At     int
+	Marks  []int
+	From   uint64 `json:",string,omitempty"`
+	Prefix int    `json:",omitempty"`
 }
 
 // SessionID is a session's number where it is the whole argument of a call (Bridge.Keep, Bridge.Free). As JSON it may
@@ -75,16 +84,20 @@ func (s *SessionID) UnmarshalJSON(b []byte) error {
 }
 
 // KeepReply is what a kept session can be continued from (RunArgs.At): the marks every stage holds, and End, the
-// position every stage is at, when they all are at the same one (0: they are not).
+// position every stage is at, when they all are at the same one (0: they are not). Prefix is where every stage holds the
+// session's prefix mark, from which other sessions can start as copies (RunArgs.From); 0: nowhere.
 type KeepReply struct {
-	Marks []int
-	End   int
+	Marks  []int
+	End    int
+	Prefix int `json:",omitempty"`
 }
 
-// RunReply names the model and the consumers the session runs on, in pipeline order.
+// RunReply names the model and the consumers the session runs on, in pipeline order. Prefix is RunArgs.Prefix when every
+// one of them takes a mark there, which they all have once the session's first token is out; 0 when one does not.
 type RunReply struct {
-	Model string
-	Path  []string
+	Model  string
+	Path   []string
+	Prefix int `json:",omitempty"`
 }
 
 // Hop is one stage's part in a pass, as its consumer measured it: when the frame arrived, when its engine pass began

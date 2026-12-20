@@ -26,11 +26,12 @@ type table struct {
 }
 
 type entry struct {
-	s     Session
-	last  time.Time
-	use   uint64
-	kept  bool
-	marks []Mark // the last wire.MaxMarks taken, ascending, none past the session's position
+	s      Session
+	last   time.Time
+	use    uint64
+	kept   bool
+	marks  []Mark // the last wire.MaxMarks taken, ascending, none past the session's position
+	prefix Mark   // the prefix mark (Assign.Prefix), apart from marks: it stays until the session goes or is continued from before it
 }
 
 func newTable(max, maxKept int, idle time.Duration, now func() time.Time, evicted func(uint64)) *table {
@@ -59,6 +60,9 @@ func (t *table) drop(id uint64) {
 		for _, m := range e.marks {
 			m.Release()
 		}
+		if e.prefix != nil {
+			e.prefix.Release()
+		}
 		e.s.Release()
 	}
 }
@@ -86,12 +90,12 @@ func (t *table) sweep() {
 	}
 }
 
-// lru is the least recently used live session, or kept one (0 when there is none). ponytail: a linear scan, fine for
-// the handful of sessions a GPU holds; a container/list LRU if they ever reach the thousands.
-func (t *table) lru(kept bool) uint64 {
+// lru is the least recently used live session, or kept one, but spare (0 when there is none). ponytail: a linear
+// scan, fine for the handful of sessions a GPU holds; a container/list LRU if they ever reach the thousands.
+func (t *table) lru(kept bool, spare uint64) uint64 {
 	lru, oldest := uint64(0), uint64(math.MaxUint64)
 	for id, e := range t.m {
-		if e.kept == kept && e.use < oldest {
+		if e.kept == kept && id != spare && e.use < oldest {
 			lru, oldest = id, e.use
 		}
 	}
@@ -113,7 +117,7 @@ func (t *table) count(kept bool) int {
 // not come yet. Kept sessions have a limit of their own (keep).
 func (t *table) makeRoom() {
 	for t.count(false) >= t.max {
-		t.drop(t.lru(false))
+		t.drop(t.lru(false, 0))
 	}
 }
 
@@ -123,10 +127,10 @@ func (t *table) reclaim() int64 {
 	if t.count(false) < t.max {
 		return 0
 	}
-	return t.m[t.lru(false)].s.Bytes()
+	return t.m[t.lru(false, 0)].s.Bytes()
 }
 
-// bytes is the device memory all sessions hold, and keptBytes the kept ones'.
+// bytes is the device memory all sessions hold.
 func (t *table) bytes() int64 {
 	var n int64
 	for _, e := range t.m {
@@ -135,14 +139,27 @@ func (t *table) bytes() int64 {
 	return n
 }
 
-func (t *table) keptBytes() int64 {
-	var n int64
-	for _, e := range t.m {
-		if e.kept {
-			n += e.s.Bytes()
+// fit evicts kept sessions but spare, least recently used first, until more bytes fit beside used within budget (0:
+// no limit). It evicts none, and reports false, when not even all of them would make room.
+func (t *table) fit(used, more, budget int64, spare uint64) bool {
+	if budget <= 0 || used+more <= budget {
+		return true
+	}
+	kept := int64(0)
+	for id, e := range t.m {
+		if e.kept && id != spare {
+			kept += e.s.Bytes()
 		}
 	}
-	return n
+	if used-kept+more > budget {
+		return false
+	}
+	for used+more > budget {
+		id := t.lru(true, spare)
+		used -= t.get(id).s.Bytes()
+		t.evict(id)
+	}
+	return true
 }
 
 // clear drops every session, kept ones without telling anyone: they go with the connection, which their bridge sees.
@@ -152,14 +169,14 @@ func (t *table) clear() {
 	}
 }
 
-// keep keeps a session's state for a continue after its run, and reports where it is and the positions of its marks.
-// The least recently used kept session beyond the limit is evicted. at, when it is not 0, is where the session's
-// tokens end by its bridge's count: a state whose last pass left rows pending goes back there, as far as they reach,
-// and one that cannot stays where it is, and says so.
-func (t *table) keep(id uint64, at int, eng Engine) (pos int, marks []int, err error) {
+// keep keeps a session's state for a continue after its run, and reports where it is, the positions of its marks and
+// that of its prefix mark (0: none). The least recently used kept session beyond the limit is evicted. at, when it is
+// not 0, is where the session's tokens end by its bridge's count: a state whose last pass left rows pending goes back
+// there, as far as they reach, and one that cannot stays where it is, and says so.
+func (t *table) keep(id uint64, at int, eng Engine) (pos int, marks []int, prefix int, err error) {
 	e := t.m[id]
 	if e == nil {
-		return 0, nil, errors.New("the session has no state here")
+		return 0, nil, 0, errors.New("the session has no state here")
 	}
 	if at > 0 && at != e.s.Pos() {
 		eng.Rollback(e.s, at)
@@ -167,19 +184,22 @@ func (t *table) keep(id uint64, at int, eng Engine) (pos int, marks []int, err e
 	e.kept = true
 	t.touch(e)
 	for t.count(true) > t.maxKept {
-		t.evict(t.lru(true))
+		t.evict(t.lru(true, 0))
 	}
 	if t.m[id] == nil {
-		return 0, nil, errors.New("this consumer keeps no sessions")
+		return 0, nil, 0, errors.New("this consumer keeps no sessions")
 	}
 	for _, m := range e.marks {
 		marks = append(marks, m.Pos())
 	}
-	return e.s.Pos(), marks, nil
+	if e.prefix != nil {
+		prefix = e.prefix.Pos()
+	}
+	return e.s.Pos(), marks, prefix, nil
 }
 
 // resume takes a kept session back for a continue at at: its state goes back to its mark there, or stays as it is when
-// it is at at already, and the marks past at go, since they are of tokens the continue replaces.
+// it is at at already, and the marks past at go, the prefix mark too, since they are of tokens the continue replaces.
 func (t *table) resume(id uint64, at int, eng Engine) error {
 	e := t.m[id]
 	switch {
@@ -196,14 +216,25 @@ func (t *table) resume(id uint64, at int, eng Engine) error {
 		}
 	}
 	e.dropMarks(func(m Mark) bool { return m.Pos() > at })
+	if e.prefix != nil && e.prefix.Pos() > at {
+		e.prefix.Release()
+		e.prefix = nil
+	}
 	e.kept = false
 	t.touch(e)
 	return nil
 }
 
 // mark adds a mark taken at the session's position: it replaces those at or past it, and the oldest goes beyond
-// wire.MaxMarks.
-func (e *entry) mark(m Mark) {
+// wire.MaxMarks. A prefix mark replaces the prefix mark, and is no other's concern.
+func (e *entry) mark(m Mark, prefix bool) {
+	if prefix {
+		if e.prefix != nil {
+			e.prefix.Release()
+		}
+		e.prefix = m
+		return
+	}
 	e.dropMarks(func(x Mark) bool { return x.Pos() >= m.Pos() })
 	e.marks = append(e.marks, m)
 	if n := len(e.marks); n > wire.MaxMarks {

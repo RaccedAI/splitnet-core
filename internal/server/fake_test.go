@@ -70,6 +70,8 @@ type fakeBridge struct {
 	onKeep   func(session uint64, r *wire.KeepReply) error
 	runs     []wire.RunArgs
 	live     map[uint64]*fakeRun
+	held     map[uint64]int // the sessions kept, with their prefix marks
+	noFork   bool           // its consumers take no prefix mark and copy nothing
 	frees    []uint64
 	keeps    []uint64
 	comp     wire.Composition
@@ -97,7 +99,7 @@ type fakeRun struct {
 }
 
 func newFake(t *testing.T) *fakeBridge {
-	f := &fakeBridge{events: make(chan wire.EventsReply), quit: make(chan struct{}), gone: make(chan struct{}), freed: make(chan uint64, 64), live: map[uint64]*fakeRun{}}
+	f := &fakeBridge{events: make(chan wire.EventsReply), quit: make(chan struct{}), gone: make(chan struct{}), freed: make(chan uint64, 64), live: map[uint64]*fakeRun{}, held: map[uint64]int{}}
 	t.Cleanup(func() {
 		close(f.quit)
 		f.hangup()
@@ -117,8 +119,14 @@ func (f *fakeBridge) Run(a wire.RunArgs, r *wire.RunReply) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, kept := f.held[a.From]; a.From > 0 && (f.noFork || f.live[a.From] == nil && !kept) {
+		return fmt.Errorf("unknown session %x", a.From)
+	}
 	f.live[a.Session] = &fakeRun{args: a}
 	r.Model = a.Model
+	if !f.noFork {
+		r.Prefix = a.Prefix
+	}
 	return nil
 }
 
@@ -173,8 +181,14 @@ func (f *fakeBridge) Keep(session uint64, r *wire.KeepReply) error {
 	f.keeps = append(f.keeps, session)
 	run, onKeep := f.live[session], f.onKeep
 	delete(f.live, session)
+	if run != nil {
+		f.held[session] = run.args.Prefix
+	}
 	if run != nil && onKeep == nil {
-		r.Marks = run.args.Marks
+		r.Marks, r.Prefix = run.args.Marks, f.held[session]
+		if f.noFork {
+			r.Prefix = 0
+		}
 		if run.end != nil && run.given > 0 {
 			r.End = run.args.At + len(run.args.Tokens) + run.given - 1
 		}
@@ -193,6 +207,7 @@ func (f *fakeBridge) Free(session uint64, _ *wire.Empty) error {
 	f.mu.Lock()
 	f.frees = append(f.frees, session)
 	delete(f.live, session)
+	delete(f.held, session)
 	f.mu.Unlock()
 	f.freed <- session
 	return nil

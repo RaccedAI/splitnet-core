@@ -7,7 +7,7 @@
 # runs with 4 CPU threads, as the engine's CPU backend does: what ggml-cuda leaves to the CPU (the tiny models'
 # attention, whose heads are 32 wide) sums in an order that depends on the thread count when a pass has one row.
 #
-#   uv run --with tokenizers python3 internal/ggml/testdata/refs.py OUT_DIR [--models DIR] [--bin llama-debug]
+#   uv run --with 'tokenizers<1' python3 internal/ggml/testdata/refs.py OUT_DIR [--models DIR] [--bin llama-debug]
 #       [--cuda] [--old] [--only 0.8B,tiny,tiny-merged,35B,tiny-wide,qwen4] [--dump-full DIR]
 #
 # The MTP heads' references (llamacpp*-mtp.json, see mtp_test.go) are made only when --only names them (tiny-mtp,

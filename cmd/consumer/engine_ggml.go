@@ -29,32 +29,54 @@ func (e engine) Rewind(s consumer.Session, m consumer.Mark) error {
 	return s.(*ggml.Session).Rewind(m.(*ggml.Mark))
 }
 
+// Fork starts a new session as a copy of s at its mark m, as for a session that starts from another's prefix.
+func (e engine) Fork(s consumer.Session, m consumer.Mark) (consumer.Session, error) {
+	fs, err := e.c.Fork(s.(*ggml.Session), m.(*ggml.Mark))
+	if err != nil {
+		return nil, err // not a nil *ggml.Session, which would be a Session that is not nil
+	}
+	return fs, nil
+}
+
 // Rollback has a session go on from a position among the rows its last pass left pending.
 func (e engine) Rollback(s consumer.Session, pos int) error { return s.(*ggml.Session).Rollback(pos) }
 
 // drafter is the engine of a chunk with the model's MTP head, which makes it a consumer.Drafter.
 type drafter struct{ engine }
 
-func (e drafter) Draft(s consumer.Session, pos int, token int32, n int) ([]int32, error) {
-	gs := s.(*ggml.Session)
-	if err := gs.Rollback(pos); err != nil {
-		return nil, err
+func (e drafter) Draft(batch []*consumer.Draft) {
+	var ss []*ggml.Session
+	var tokens []int32
+	var n []int
+	var of []*consumer.Draft
+	for _, d := range batch {
+		s := d.Session.(*ggml.Session)
+		if d.Err = s.Rollback(d.Pos); d.Err == nil {
+			ss, tokens, n, of = append(ss, s), append(tokens, d.Token), append(n, d.N), append(of, d)
+		}
 	}
-	return e.c.Draft(gs, token, n)
+	if len(ss) == 0 {
+		return
+	}
+	ids, err := e.c.Draft(ss, tokens, n)
+	for i, d := range of {
+		d.IDs, d.Err = ids[i], err
+	}
 }
 
 // MoE and Steer make the engine a consumer.Router: the report of the chunk's routed experts, and their steering.
 func (e engine) MoE() wire.MoE            { return e.c.MoE() }
 func (e engine) Steer(s wire.Steer) error { return e.c.Steer(s) }
 
-// Forward runs a batch in one pass (single-token steps of several sessions share it), with the candidates picked on
-// the device and the marks the requests ask for taken on it. A batch the engine refuses before running anything runs
-// request by request, so only the one at fault fails.
+// Forward runs a batch in one pass (single-token steps of several sessions share it, and their windows and a part of a
+// prompt with them where the chunk has no cap on a pass's rows), with the candidates picked on the device and the marks
+// the requests ask for taken on it. A batch the engine refuses before running anything runs request by request, so only the one at fault
+// fails.
 func (e engine) Forward(batch []*consumer.Request) error {
 	steps := make([]ggml.Step, len(batch))
 	for i, r := range batch {
 		steps[i] = ggml.Step{S: r.Session.(*ggml.Session), Tokens: r.Tokens, X: r.X, T: r.T, Head: r.Head, TopK: r.TopK, MaxID: r.MaxToken,
-			MarkAt: r.MarkAt, Window: r.Window, Rows: r.Rows, IDs: r.IDs}
+			MarkAt: r.MarkAt, Window: r.Window, Rows: r.Rows, IDs: r.IDs, Quiet: r.Quiet}
 	}
 	res, err := e.c.Forward(steps)
 	switch {
@@ -79,6 +101,9 @@ func (e engine) Forward(batch []*consumer.Request) error {
 	}
 	return nil
 }
+
+// device names the device the engine runs on, such as MTL0 or CUDA0, once a model is loaded.
+func device() string { return ggml.Device() }
 
 // loadEngine loads the layers o names of the GGUF model file at path onto the device, and returns with the engine the
 // positions a session may reach, the tokens a pass may carry (0: any) and the rows one may leave pending (0: none).

@@ -103,20 +103,20 @@ type echoDrafter struct {
 	asked atomic.Int32
 }
 
-func (d *echoDrafter) Draft(s cons.Session, pos int, token int32, n int) ([]int32, error) {
-	if err := d.Rollback(s, pos); err != nil {
-		return nil, err
-	}
-	d.asked.Add(1)
-	var out []int32
-	for p := pos + 1; p <= pos+n && p < len(d.truth); p++ {
-		g := d.truth[p]
-		if d.wrong != nil && d.wrong(p) {
-			g = (g + 1) % e2eVocab
+func (d *echoDrafter) Draft(batch []*cons.Draft) {
+	for _, r := range batch {
+		if r.Err = d.Rollback(r.Session, r.Pos); r.Err != nil {
+			continue
 		}
-		out = append(out, g)
+		d.asked.Add(1)
+		for p := r.Pos + 1; p <= r.Pos+r.N && p < len(d.truth); p++ {
+			g := d.truth[p]
+			if d.wrong != nil && d.wrong(p) {
+				g = (g + 1) % e2eVocab
+			}
+			r.IDs = append(r.IDs, g)
+		}
 	}
-	return out, nil
 }
 
 type echoMark struct {
@@ -137,6 +137,14 @@ func (e *echoEngine) Rewind(s cons.Session, m cons.Mark) error {
 	}
 	es.pos, es.run = em.pos, em.run
 	return nil
+}
+
+// Fork copies a session at its mark: with memory, the running value it had there.
+func (e *echoEngine) Fork(s cons.Session, m cons.Mark) (cons.Session, error) {
+	if em := m.(*echoMark); em.s == s.(*echoSession) {
+		return &echoSession{pos: em.pos, run: em.run}, nil
+	}
+	return nil, errors.New("echo: a mark of another session")
 }
 
 func (s *echoSession) Pos() int            { s.mu.Lock(); defer s.mu.Unlock(); return s.pos }

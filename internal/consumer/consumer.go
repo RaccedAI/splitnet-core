@@ -2,8 +2,8 @@
 // bridge then makes it a stage of sessions (stage.go): it takes each session's frames from the stage before it, runs
 // them through the chunk and hands the result to the stage after it, over a direct link to that consumer or through
 // the bridges (edge.go). One worker goroutine, on a thread of its own, owns the engine and the sessions' state: it runs
-// the queued passes in order and lets single-token steps of different sessions share an engine pass. A consumer without an engine is a
-// seeder: it serves its chunk's files to pull clients and takes no session.
+// the queued passes in order and lets the steps of different sessions share an engine pass. A consumer without an engine
+// is a seeder: it serves its chunk's files to pull clients and takes no session.
 package consumer
 
 import (
@@ -14,7 +14,9 @@ import (
 	"io"
 	"log"
 	"net"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"splitmeshai/internal/auth"
@@ -34,10 +36,24 @@ type Config struct {
 	MaxPos       int           // most positions a session may reach
 	MaxKVBytes   int64         // device memory all sessions together may hold (0: no limit)
 	Pass         int           // for measurements: a stage that is the whole path cuts passes of this many tokens whatever Assign.Pass says (0: as assigned)
-	MaxBatch     int           // most single-token steps of different sessions in one engine pass (at least 1)
-	BatchWait    time.Duration // how long such a pass waits for the steps of sessions that are about to step again (0: it takes what is queued)
+	MaxBatch     int           // most steps of different sessions in one engine pass, single tokens and with Mix windows, and most sessions' guesses in one draft (at least 1)
+	BatchWait    time.Duration // how long such a pass waits for the steps of sessions that are about to step again, with a part of a prompt in it eight times as long (0: it takes what is queued)
 	Window       int           // rows a pass may leave pending, as the engine takes them (Request.Window); 0: none, and no session here is drafted for
 	Draft        int           // tokens a head guesses after each one it samples, when its engine drafts (Drafter) and the path keeps as many rows pending; 0: none
+	DraftBeside  int           // of those, the most while another session of this consumer is mid-answer, whose steps run as many rows in the passes they share
+	Lookup       int           // tokens a head guesses from the session's own tokens, where its last ones stood before (lookup), before it asks its engine; 0: none. While another session is mid-answer, no more than the engine's guesses then
+	LookupMin    int           // how many tokens must have stood before for that where the engine makes no guesses (0: lookupMin)
+	LookupSure   int           // and how many where it does, whose guesses lookup's then replace (0: lookupSure)
+	Mix          bool          // the engine takes windows of several sessions, and one other request of several rows, in a pass with single-row steps of other sessions (Engine.Forward)
+
+	// PromptHold is how long an engine pass that carries a part of a prompt may take while another session of this
+	// consumer is mid-answer (0: as long as it takes). A first stage then cuts a prompt into passes of the consumer's
+	// hold rows at most: 128 at first, of which the worker takes off a quarter after such a pass of that many rows that
+	// took longer, down to PromptRows, and to which it adds a quarter after one that took less than three quarters as
+	// long. A pass of few rows takes nearly as long as one of many, and on a ring each is a trip round it, so a device
+	// that cannot meet the hold does better to miss it than to read a prompt a few rows at a time.
+	PromptHold time.Duration
+	PromptRows int // the fewest hold rows, and no fewer than Window: a head's token and its guesses stay one pass
 
 	// Direct is the UDP address the consumer's direct links to other consumers use (":0" for any port); "" keeps every
 	// frame on the relay. Gateway is the NAT to ask for a port mapping: its address, "auto" to find it, "" not to ask.
@@ -66,6 +82,9 @@ const (
 
 	// routerWait is how long a call about the routed experts may wait for the worker, behind the passes queued before it.
 	routerWait = time.Minute
+
+	// startHold is how many hold rows there are at first (Config.PromptHold).
+	startHold = 128
 )
 
 // errEvicted is why a kept session's state went without its bridge asking.
@@ -91,6 +110,9 @@ type Consumer struct {
 	stages map[uint64]*stage // the sessions it is a stage of, by session
 	dead   error             // the engine failed: nothing is served any more
 
+	holdRows  atomic.Int64 // the most rows a first stage puts in a pass of a prompt while another session is mid-answer (Config.PromptHold); the worker sets it
+	answering atomic.Int32 // stages that are mid-answer (stage.mid)
+
 	markOnce  sync.Once // logs the size of a mark
 	draftOnce sync.Once // logs why the engine gave no drafts
 }
@@ -99,18 +121,31 @@ type Consumer struct {
 func New(cfg Config) (*Consumer, error) {
 	cfg.MaxSessions = max(cfg.MaxSessions, 1)
 	cfg.MaxBatch = max(cfg.MaxBatch, 1)
+	cfg.PromptRows = max(cfg.PromptRows, cfg.Window, 1)
 	cfg.Info.MaxSessions = cfg.MaxSessions
 	cfg.Info.ServesFiles = cfg.Files != nil
 	cfg.Info.Seed = cfg.Engine == nil
 	cfg.Info.Encs = wire.Encs
 	cfg.KeepSessions = max(cfg.KeepSessions, 0)
+	if cfg.LookupMin <= 0 {
+		cfg.LookupMin = lookupMin
+	}
+	if cfg.LookupSure <= 0 {
+		cfg.LookupSure = lookupSure
+	}
+	cfg.LookupMin, cfg.LookupSure = min(cfg.LookupMin, lookupCap), min(cfg.LookupSure, lookupCap) // no run counts as longer
+	if cfg.Lookup > 0 && cfg.Engine != nil && cfg.Info.HasHead {
+		log.Printf("lookup: up to %d guesses after a run of %d tokens or more that stood before in a session, of %d where the engine guesses too",
+			cfg.Lookup, cfg.LookupMin, cfg.LookupSure)
+	}
 	if cfg.Engine != nil {
-		cfg.Info.Keep, cfg.Info.Window = cfg.KeepSessions, cfg.Window
+		cfg.Info.Keep, cfg.Info.Window, cfg.Info.Fork = cfg.KeepSessions, cfg.Window, true
 	}
 	if cfg.Wire == nil {
 		cfg.Wire = wire.NewConn
 	}
 	c := &Consumer{cfg: cfg, jobs: make(chan *job, queueLen), now: time.Now, redial: 2 * time.Second, stages: map[uint64]*stage{}}
+	c.holdRows.Store(int64(max(startHold, cfg.PromptRows)))
 	if cfg.Direct != "" && cfg.Engine != nil {
 		var err error
 		if c.mesh, err = mesh.Listen(cfg.Direct, func(peer string, b []byte) { c.deliver(peer, b, true) }); err != nil {
@@ -319,7 +354,8 @@ func (c *Consumer) read(a *wire.ReadArgs) ([]byte, error) {
 
 // assign makes the consumer a stage of a session and says so, or says why not: a seeder takes none, an assignment
 // that does not fit the chunk is refused, and so is one more session than MaxSessions (Busy: another consumer of the
-// range may have room). A stage that continues a kept session answers itself, once its state is back at At.
+// range may have room); a copy counts as one more. A stage that continues a kept session, or starts as a copy of
+// another (From), answers itself, once its state is at At.
 func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
 	in := &c.cfg.Info
 	reply := &wire.Assigned{Session: a.Session}
@@ -345,10 +381,14 @@ func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
 	case a.Head && (s == nil || s.MaxNew < 1 || s.Step0 < 0 || s.TopK < 0 || s.MaxToken < 0 || int(s.MaxToken) > in.Vocab):
 		reply.Err = "a head without usable sampling parameters"
 		return
-	case a.At < 0 || a.At > c.cfg.MaxPos || !marksFit(a.At, a.Marks, c.cfg.MaxPos):
-		reply.Err = fmt.Sprintf("a session at %d with marks %v", a.At, a.Marks)
+	case a.At < 0 || a.At > c.cfg.MaxPos || !marksFit(a.At, a.Marks, c.cfg.MaxPos) ||
+		a.Prefix < 0 || a.Prefix > c.cfg.MaxPos || a.Prefix > 0 && slices.Contains(a.Marks, a.Prefix):
+		reply.Err = fmt.Sprintf("a session at %d with marks %v and a prefix at %d", a.At, a.Marks, a.Prefix)
 		return
-	case a.At > 0 && c.cfg.KeepSessions == 0:
+	case a.From > 0 && (a.At == 0 || a.Prefix != 0 || a.From == a.Session):
+		reply.Err = fmt.Sprintf("a copy of session %x at %d with a prefix at %d", a.From, a.At, a.Prefix)
+		return
+	case a.At > 0 && a.From == 0 && c.cfg.KeepSessions == 0:
 		reply.Err = "this consumer keeps no sessions to continue"
 		return
 	}
@@ -362,7 +402,7 @@ func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
 	default:
 		st := newStage(c, wc, *a)
 		c.stages[a.Session] = st
-		answer = a.At == 0
+		answer = a.At == 0 // a continue or a copy answers once its state is at At
 		go st.run()
 	}
 }
@@ -396,6 +436,16 @@ func (c *Consumer) keep(wc *wire.Conn, k *wire.Keep) {
 		st.keep.Store(true)
 		st.cancel()
 	}
+}
+
+// othersAnswering reports whether a stage of this consumer but the asking one is mid-answer; self says whether that
+// one is.
+func (c *Consumer) othersAnswering(self bool) bool {
+	n := c.answering.Load()
+	if self {
+		n--
+	}
+	return n > 0
 }
 
 // alone reports whether the consumer is a stage of one session only.

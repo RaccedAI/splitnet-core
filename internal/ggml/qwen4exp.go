@@ -191,7 +191,8 @@ func (t *hostTable) gather(rows []int32) []float32 {
 }
 
 // buildHC runs the layers on the hc-stream residual: the embedding repeated into every stream on the first chunk,
-// else the previous chunk's streams. It returns the streams, or with head the logits (of the last row when crop).
+// else the previous chunk's streams. It returns the wanted rows' streams, or with head their logits; nil when none is
+// wanted.
 func (b *builder) buildHC(x tensor) tensor {
 	c, ctx, hp, T := b.c, b.ctx, &b.c.hp, b.T
 	D, hc := i64(hp.embd), i64(hp.hc)
@@ -210,18 +211,22 @@ func (b *builder) buildHC(x tensor) tensor {
 	if b.catchUp { // the MTP head's block, over every row
 		b.mtpRows(res)
 	}
-	if !b.head {
-		return C.ggml_reshape_2d(ctx, res, D*hc, i64(T))
+	if b.want == 0 {
+		return nil
 	}
-	mixed, _ := b.hcMix(b.headRows(res, 2), &c.hcHead, false) // the final mixer is the output norm
+	if res = b.wanted(res, 2); !b.head {
+		return C.ggml_reshape_2d(ctx, res, D*hc, i64(b.want))
+	}
+	mixed, _ := b.hcMix(res, &c.hcHead, false) // the final mixer is the output norm
 	return C.ggml_mul_mat(ctx, c.output, mixed)
 }
 
 // layerHC is one block: the PLE where it sits, then each of the token mixer and the FFN reads a mix of the streams and
 // is added back into every stream with that stream's weight. In the last layer of a cropping pass the token mixer
-// still runs every row, for the session's state, and the rest runs the last row only, as in llama.cpp.
+// still runs every row, for the sessions' state, and the rest runs the wanted rows only, as in llama.cpp, or nothing
+// (nil) when no row is wanted.
 func (b *builder) layerHC(i int, res tensor, last bool) tensor {
-	ctx, L, T := b.ctx, &b.c.layers[i], b.T
+	L := &b.c.layers[i]
 	if L.ple != nil {
 		res = b.ple(i, L.ple, res)
 	}
@@ -232,9 +237,10 @@ func (b *builder) layerHC(i int, res tensor, last bool) tensor {
 		cur = b.attention(i, L, cur)
 	}
 	if last && b.crop {
-		lastRow := func(t tensor) tensor { return C.ggml_view_2d(ctx, t, t.ne[0], 1, t.nb[1], C.size_t(T-1)*t.nb[1]) }
-		cur, inject = lastRow(cur), lastRow(inject)
-		res = C.ggml_view_3d(ctx, res, res.ne[0], res.ne[1], 1, res.nb[1], res.nb[2], C.size_t(T-1)*res.nb[2])
+		if b.want == 0 {
+			return nil
+		}
+		cur, inject, res = b.wanted(cur, 1), b.wanted(inject, 1), b.wanted(res, 2)
 	}
 	res = b.hcCombine(res, cur, inject)
 	cur, inject = b.hcMix(res, &L.hcFFN, true)
@@ -308,28 +314,29 @@ func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
 	w3 := C.ggml_reshape_3d(ctx, w.conv, i64(kern), 1, hcd)            // a [kern, 1] kernel per channel
 	kshape := C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(kern), 1) // im2col reads its shape only
 	var convs []tensor
-	for _, ln := range b.lanes {
-		Tl, hs := i64(ln.T), ln.S.pleConv
-		var padded tensor                  // the conv's input: its history, then the lane's rows, [hist+Tl, hcd, 1]
-		var past func(rows int, to tensor) // writes a state the conv's history once it has taken rows of the lane's
+	for _, g := range b.groups {
+		Tl, n := i64(g.T), i64(len(g.lanes))
+		rows := C.ggml_reshape_3d(ctx, b.rowsOf(normalized, g, 1), hcd, Tl, n)
+		var padded tensor                  // the conv's input: its history, then the group's rows, [hist+Tl, hcd, n]
+		var past func(rows int, to tensor) // writes a state the conv's history once it has taken rows of each lane's
 		if b.c.window == 0 {
-			padded = C.ggml_concat(ctx, C.ggml_reshape_3d(ctx, hs, hist, hcd, 1), C.ggml_transpose(ctx, C.ggml_reshape_3d(ctx, b.cols(normalized, ln, 1), hcd, Tl, 1)), 0)
+			padded = C.ggml_concat(ctx, C.ggml_reshape_3d(ctx, g.pleConv, hist, hcd, n), C.ggml_transpose(ctx, rows), 0)
 			past = func(rows int, to tensor) {
-				b.expand(C.ggml_cpy(ctx, C.ggml_view_3d(ctx, padded, hist, hcd, 1, padded.nb[1], padded.nb[2], C.ggml_row_size(padded._type, i64(rows))), to))
+				b.expand(C.ggml_cpy(ctx, C.ggml_view_3d(ctx, padded, hist, hcd, n, padded.nb[1], padded.nb[2], C.ggml_row_size(padded._type, i64(rows))), to))
 			}
-		} else { // columns, read behind the pending rows the session keeps, as the delta net's conv history is
-			cols := C.ggml_concat(ctx, C.ggml_get_rows(ctx, hs, ln.repColsP), b.cols(normalized, ln, 1), 1) // [hcd, hist+Tl]
-			padded = C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, cols)), hist+Tl, hcd, 1)
-			past = func(rows int, to tensor) { b.storeCols(cols, rows, hist, to, ln.Window && to == hs) }
+		} else { // columns, read behind the pending rows the sessions keep, as the delta net's conv history is
+			cols := C.ggml_concat(ctx, C.ggml_get_rows(ctx, g.pleConv, g.repColsP), rows, 1) // [hcd, hist+Tl, n]
+			padded = C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, cols)), hist+Tl, hcd, n)
+			past = func(rows int, to tensor) { b.storeCols(cols, rows, hist, to, g.window && to == g.pleConv) }
 		}
-		past(ln.T, hs)
-		if ln.mk != nil { // a mark inside the pass: what a pass that ended there would leave the session
-			past(ln.MarkAt, ln.mk.pleConv)
+		past(g.T, g.pleConv)
+		if g.mk != nil { // a mark inside the pass: what a pass that ended there would leave the session
+			past(g.lanes[0].MarkAt, g.mk.pleConv)
 		}
 		// each row's kern inputs, dil apart, side by side, times the channel's kernel
-		im := C.ggml_im2col(ctx, kshape, C.ggml_reshape_3d(ctx, padded, hist+Tl, 1, hcd), 1, 0, 0, 0, C.int(dil), 0, false, C.GGML_TYPE_F32)
-		y := C.ggml_mul_mat(ctx, w3, C.ggml_reshape_4d(ctx, im, i64(kern), Tl, hcd, 1)) // [1, Tl, hcd]
-		convs = append(convs, C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, y, 2, 1, 0, 3)), hcd, Tl, 1))
+		im := C.ggml_im2col(ctx, kshape, C.ggml_reshape_3d(ctx, padded, hist+Tl, 1, hcd*n), 1, 0, 0, 0, C.int(dil), 0, false, C.GGML_TYPE_F32)
+		y := C.ggml_mul_mat(ctx, w3, C.ggml_reshape_4d(ctx, im, i64(kern), Tl, hcd, n)) // [1, Tl, hcd, n]
+		convs = append(convs, C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, y, 2, 1, 0, 3)), hcd, Tl*n, 1))
 	}
 	conv := C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_silu(ctx, b.cat(convs, 1))), D, hc, T)
 	return C.ggml_add(ctx, res, C.ggml_add(ctx, gated, conv))
@@ -580,17 +587,18 @@ func (b *builder) pooledKeys(L *layer, rows, pos tensor) tensor {
 // token is its last. Before that it is the key of nothing, in a row whose block no token sees yet, as none sees the
 // rows past it, which hold zeros or what a rewound session left: the pool mask hides them all, and each is written
 // again by the pass that completes its block.
-func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) tensor {
+func (b *builder) sparseMask(i int, L *layer, g *group, keys, queries tensor) tensor {
+	ln := g.lanes[0]
 	ctx, hp, s := b.ctx, &b.c.hp, ln.S
 	d, kp := i64(hp.idxDim), i64(hp.kpool)
-	kl := b.cols(keys, ln, 1)
+	kl := b.rowsOf(keys, g, 1)
 	q := ln.qsa
 	if q == nil {
 		b.setRows(s.idx[i], kl, ln.rows)
 		return ln.mask
 	}
 	if b.c.window > 0 {
-		return b.pick(i, ln, b.sparseBlocksW(i, L, ln, kl), L, queries)
+		return b.pick(i, ln, b.sparseBlocksW(i, L, ln, kl), L, b.rowsOf(queries, g, 2))
 	}
 	open := s.open[i]
 	var blocks tensor // [d, kpool, q.blocks]
@@ -623,11 +631,12 @@ func (b *builder) sparseMask(i int, L *layer, ln *lane, keys, queries tensor) te
 			}
 		}
 	}
-	return b.pick(i, ln, blocks, L, queries)
+	return b.pick(i, ln, blocks, L, b.rowsOf(queries, g, 2))
 }
 
 // pick stores the pooled keys of the blocks a lane's pass completes ([idxDim, kpool, blocks] raw keys, nil for none)
-// and returns the lane's mask: for each of its tokens the cells of the blocks that score best, and its tail.
+// and returns the lane's mask: for each of its tokens, whose queries are given, the cells of the blocks that score best,
+// and its tail.
 func (b *builder) pick(i int, ln *lane, blocks tensor, L *layer, queries tensor) tensor {
 	ctx, hp, q, pooled := b.ctx, &b.c.hp, ln.qsa, ln.S.pooled[i]
 	d := i64(hp.idxDim)
@@ -638,7 +647,7 @@ func (b *builder) pick(i int, ln *lane, blocks tensor, L *layer, queries tensor)
 	// ggml-metal's indexer kernel and ggml-cuda's for 4 heads read either into the same values (its kernel for 32 or 64
 	// heads on tensor cores takes float16 keys only: a model with so many would need the keys cast here, to score alike).
 	k := C.ggml_view_3d(ctx, pooled, d, 1, i64(q.n), pooled.nb[1], pooled.nb[1], 0)
-	score := C.ggml_lightning_indexer(ctx, b.cols(queries, ln, 2), k, q.weights, q.poolMask) // [n, T]
+	score := C.ggml_lightning_indexer(ctx, queries, k, q.weights, q.poolMask) // [n, T]
 	top := C.ggml_top_k(ctx, score, C.int(min(q.n, hp.idxTop)))
 	return C.ggml_top_k_mask(ctx, q.keep, top, score, q.cells, q.tail)
 }

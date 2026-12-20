@@ -89,6 +89,12 @@ func exists(path string) bool {
 	return err == nil
 }
 
+// draftOne is Chunk.draft for one session.
+func draftOne(c *Chunk, s *Session, token int32, n, k int) ([][]int32, [][]float32, error) {
+	ids, logits, err := c.draft([]*Session{s}, []int32{token}, []int{n}, k)
+	return ids[0], logits[0], err
+}
+
 // TestMTP drafts as llama.cpp does, round for round: after a prompt run in the reference's passes, each round guesses
 // three tokens after the last one with the MTP head, runs that token and the guesses as a window, takes the model's
 // own pick for each row, and goes on behind the rows whose guess was the pick before. Every draft's likeliest tokens
@@ -147,7 +153,7 @@ func mtpRounds(t *testing.T, what string, chunks []*Chunk, cases []mtpCase, tol 
 		s := ss[len(ss)-1]
 		last, drafted, kept := mc.Tokens[n], 0, 0
 		for r, round := range mc.Rounds {
-			ids, logits, err := head.draft(s, last, len(round.Drafts), 10)
+			ids, logits, err := draftOne(head, s, last, len(round.Drafts), 10)
 			if err != nil || len(ids) != len(round.Drafts) {
 				t.Fatalf("%s, %s, round %d: %d drafts of %d: %v", what, mc.Name, r, len(ids), len(round.Drafts), err)
 			}

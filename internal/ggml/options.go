@@ -5,6 +5,9 @@ package ggml
 type Options struct {
 	Layer0, Layer1 int // the layer range; negative bounds mean every layer the files hold
 	MaxPos         int // most positions a session may reach; the model's context length if that is less
+	// KVBytes is the device memory the caches of all the chunk's sessions may take together (0: no limit): their pool
+	// has room to spare as it grows, but not past it, and goes past it only as far as the caches themselves do.
+	KVBytes int64
 
 	// WeightsMem is the most device memory the weights may take; 0 puts every weight on the device. Of each layer's
 	// routed experts only as many as fit are then on the device, and the others are copied there from the mapped files

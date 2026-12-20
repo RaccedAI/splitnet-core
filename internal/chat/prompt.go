@@ -78,6 +78,19 @@ func (p Prompt) Tokens(tk *tok.Tokenizer) ([]int32, error) {
 	return ids, nil
 }
 
+// System is the leading system turns of the prompt: its segments from the start up to the <|im_start|> that opens the
+// first turn that is not a system one, none when the prompt does not start with a system turn. Every turn begins with a
+// control token, so the tokens of System are the first tokens of the whole prompt, and their number is where the part
+// that chats with the same system turns share ends.
+func (p Prompt) System() Prompt {
+	for i, s := range p {
+		if s.Control && s.Text == "<|im_start|>" && !(i+1 < len(p) && strings.HasPrefix(p[i+1].Text, "system\n")) {
+			return p[:i]
+		}
+	}
+	return p
+}
+
 // lit appends template text, splitting it into text and control segments.
 func (p *Prompt) lit(s string) {
 	for {

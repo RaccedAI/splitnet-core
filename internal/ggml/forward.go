@@ -16,8 +16,9 @@ import (
 )
 
 // graphSize bounds the nodes of one pass, and the tensors its graph is made of. A layer takes some 130 nodes for one
-// session and 35 more for each further one: eight sessions that attend sparsely through all 48 layers of
-// Qwen3.8-Flash-Next come to about 17500 (the tiny qwen4exp's counts, times six, with ten experts a token).
+// session, or for several that step together, and 35 more for each further one where they cannot: eight sessions that
+// attend sparsely through all 48 layers of Qwen3.8-Flash-Next then come to about 17500 (the tiny qwen4exp's counts,
+// times six, with ten experts a token).
 const graphSize = 32768
 
 // Step is one session's share of a pass: T tokens at the session's position, ids on the first chunk, else T rows of
@@ -30,10 +31,12 @@ type Step struct {
 	Head   bool  // the last row's logits (a chunk with the output layer), else every row's hidden state
 	TopK   int   // with Head: the TopK best ids and their logits, best first, instead of the logits
 	MaxID  int32 // with Head: ids at or above it are padding rows, never returned (0: none)
-	MarkAt int   // a mark of the session as it is after this many of the T rows (0: none): T, or fewer in a pass of one step
+	MarkAt int   // a mark of the session as it is after this many of the T rows (0: none)
+	Quiet  bool  // return nothing for the step: a part of a prompt, on the chunk with the output layer, before its last
 
 	// Window leaves the step's rows pending: the session's next pass goes on from any of them (Session.Rollback). It
-	// takes 2 to Chunk.Window rows, alone in its pass and with no mark.
+	// takes 2 to Chunk.Window rows and no mark. Beside the windows of other sessions a single token's row stays pending
+	// too (grouped).
 	Window bool
 	// Rows, with Head, returns every row's logits or candidates, one row after the other, not the last row's alone.
 	Rows bool
@@ -52,11 +55,12 @@ type Result struct {
 	Mark           *Mark
 }
 
-// Forward runs one pass: one step of any T, or single-token steps of distinct sessions that share Head and MaxID,
-// which share every weight read of the pass. Candidates come from the device sorted by logit; at the TopK-th place a
-// tie may go to either id. An error other than ErrDevice leaves every session as it was.
+// Forward runs one pass: one step of any T, or steps of distinct sessions that share Head and MaxID, each a single token
+// or a window, with at most one step among them that brings a part of a prompt, of any T or Quiet. They share every
+// weight read of the pass. Candidates come from the device sorted by logit; at the TopK-th place a tie may go to either
+// id. An error other than ErrDevice leaves every session as it was.
 //
-// A mark at a row inside the pass (Step.MarkAt) is written by the pass's graph, where each layer's state passes that
+// A mark at a row inside a step (Step.MarkAt) is written by the pass's graph, where each layer's state passes that
 // row: the session's state itself is only what the whole pass leaves. So the mark's tensors come first, and the graph
 // is that mark's alone.
 func (c *Chunk) Forward(steps []Step) ([]Result, error) {
@@ -72,46 +76,46 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 			return nil, err
 		}
 	}
-	key := c.passKey(steps)
-	var inner *Mark
-	if st := steps[0]; st.MarkAt > 0 && st.MarkAt < st.T {
-		var err error
-		if inner, err = st.S.newMark(st.S.pos + st.MarkAt); err != nil {
-			log.Printf("ggml: no mark at position %d: %v", st.S.pos+st.MarkAt, err)
-		} else {
-			key += fmt.Sprint("|mark ", inner.id)
+	b := &builder{c: c, catchUp: c.catchesUp(steps)}
+	lanes := make([]*lane, len(steps))
+	for i, st := range steps {
+		ln := &lane{Step: st, at: i, pos: st.S.pos, rep: st.S.rep}
+		if st.MarkAt > 0 && st.MarkAt < st.T {
+			var err error
+			if ln.mk, err = st.S.newMark(ln.pos + st.MarkAt); err != nil {
+				log.Printf("ggml: no mark at position %d: %v", ln.pos+st.MarkAt, err)
+				ln.mk = nil
+			}
+		}
+		lanes[i] = ln
+		if b.k = max(b.k, st.TopK); !st.Quiet {
+			b.head, b.maxID = st.Head, st.MaxID
 		}
 	}
-	lanes := make([]*lane, len(steps))
-	T := 0
-	for i, st := range steps {
-		lanes[i] = &lane{Step: st, t0: T, pos: st.S.pos, rep: st.S.rep}
-		T += st.T
-	}
-	lanes[0].mk = inner
-	b, built, err := c.graph(c.sched, &c.prev, key, lanes, func(b *builder) {
-		b.head, b.catchUp = steps[0].Head, c.catchesUp(steps)
-		b.crop = b.head && len(steps) == 1 && b.T > 1 && !steps[0].Rows && !b.catchUp
-	})
+	b.lay(c.grouped(lanes))
+	b.crop = b.want < b.T && !b.catchUp
+	slot := c.slotFor(b)
+	b, built, err := c.graph(slot, b)
 	if err != nil {
-		if inner != nil {
-			inner.Release()
+		for _, ln := range lanes {
+			if ln.mk != nil {
+				ln.mk.Release()
+			}
 		}
 		return nil, err
 	}
 	c.passStart(b)
-	if st := C.ggml_backend_sched_graph_compute(c.sched, b.gf); st != C.GGML_STATUS_SUCCESS || c.pageErr != nil {
-		C.ggml_free(b.ctx)
-		c.prev = nil
+	if st := C.ggml_backend_sched_graph_compute(slot.sched, b.gf); st != C.GGML_STATUS_SUCCESS || c.pageErr != nil {
+		slot.drop()
 		return nil, fmt.Errorf("%w: graph compute returned %d (%v)", ErrDevice, int(st), c.pageErr)
 	}
 	c.passEnd(b)
 	res := b.results()
 	var ids []uint64
-	for i, ln := range b.lanes {
-		s := ln.S
-		before := s.pleTail
-		s.pos += ln.T
+	for _, ln := range b.lanes {
+		s, g := ln.S, ln.g
+		before, toks := s.pleTail, ln.filled(ln.Tokens)
+		s.pos += g.T
 		if b.pleEmb != nil {
 			tail := func(tokens []int32) []int32 { // the n-gram hash's tokens once the session has run these too
 				all := append(slices.Clone(before), tokens...)
@@ -120,17 +124,18 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 			if ln.mk != nil {
 				ln.mk.pleTail = tail(ln.Tokens[:ln.MarkAt])
 			}
-			s.pleTail = tail(ln.Tokens)
+			s.pleTail = tail(toks)
 		}
-		if s.pend, s.rep, s.win, s.tail0 = 0, 0, nil, nil; ln.Window { // the rows are pending: all of them count until a rollback says fewer
-			s.pend, s.rep, s.win, s.tail0 = ln.T, ln.T, slices.Clone(ln.Tokens), before
+		if s.pend, s.rep, s.win, s.tail0 = 0, 0, nil, nil; g.window { // the rows are pending: all of them count until a rollback says fewer
+			s.pend, s.rep, s.win, s.tail0 = g.T, g.T, slices.Clone(toks), before
+			s.Rollback(ln.pos + ln.T) // as it does at once for the rows that only filled the lane up to its group's
 		}
 		switch {
 		case ln.mk != nil:
-			res[i].Mark = ln.mk
+			res[ln.at].Mark = ln.mk
 		case ln.MarkAt == ln.T: // at the pass's end: the session's state as it is now
 			var err error
-			if res[i].Mark, err = s.Mark(); err != nil {
+			if res[ln.at].Mark, err = s.Mark(); err != nil {
 				log.Printf("ggml: no mark at position %d: %v", s.pos, err)
 			}
 		}
@@ -144,38 +149,93 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 	return res, nil
 }
 
-// graph returns the graph of a pass of lanes, ready to compute with its inputs set: the one *prev holds on sched when
-// its key is key, only its inputs changed, else a new one, which set finishes describing before it is built. *prev
-// is that graph from then on, allocated on sched until another one is.
-func (c *Chunk) graph(sched C.ggml_backend_sched_t, prev **builder, key string, lanes []*lane, set func(*builder)) (b *builder, built bool, err error) {
-	b = *prev
-	if built = b == nil || b.key != key; !built { // the last pass's graph fits this one: only its inputs change
-		for i, ln := range lanes {
-			b.lanes[i].Step, b.lanes[i].pos, b.lanes[i].rep = ln.Step, ln.pos, ln.rep
+// graphSlot is a scheduler with the graph allocated on it last, which the next pass with that graph's key reruns: only
+// its inputs change. A scheduler holds one graph, so graphs that are to outlive one another have a slot each.
+type graphSlot struct {
+	sched C.ggml_backend_sched_t
+	prev  *builder
+}
+
+// drop forgets the slot's graph.
+func (sl *graphSlot) drop() {
+	if sl.prev != nil {
+		C.ggml_free(sl.prev.ctx)
+		sl.prev = nil
+	}
+}
+
+func (sl *graphSlot) free() {
+	sl.drop()
+	if sl.sched != nil {
+		C.ggml_backend_sched_free(sl.sched)
+		sl.sched = nil
+	}
+}
+
+// dropGraphs forgets every graph: something they hold by its place has moved, or is built otherwise from now on.
+func (c *Chunk) dropGraphs() {
+	for i := range c.graphs {
+		c.graphs[i].drop()
+	}
+	if c.mtp != nil {
+		c.mtp.slot.drop()
+	}
+}
+
+// slotFor is where a pass's graph is kept: decode passes, steps of one token or a window, of one session in the slot of
+// their rows and of up to MaxWindow sessions in that of their number, so that the passes of as many sessions find the
+// graph of the last such pass whatever ran in between; and any other pass, one with a part of a prompt or one of which
+// only some sessions step together, in slot 0. Each slot in use holds the memory of its graph's tensors.
+func (c *Chunk) slotFor(b *builder) *graphSlot {
+	first, last, n := b.lanes[0], b.groups[len(b.groups)-1], len(b.lanes) // a part of a prompt comes first (grouped)
+	switch {
+	case first.prompt() == 1, n > MaxWindow, len(b.groups) > 1 && len(last.lanes) > 1:
+		return &c.graphs[0]
+	case n > 1:
+		return &c.graphs[MaxWindow+n]
+	}
+	return &c.graphs[b.T]
+}
+
+// graph returns the graph of the pass that b describes, ready to compute with its inputs set: the one the slot holds
+// when its key is b's, only its inputs changed, else b, built and allocated there.
+func (c *Chunk) graph(sl *graphSlot, b *builder) (_ *builder, built bool, err error) {
+	prev := sl.prev
+	if g := b.groups[len(b.groups)-1]; len(g.lanes) > 1 { // lengths that the graph there is has room for stay as they are
+		need, have := 0, 0
+		if need, b.bankSparse = c.bankNeed(g.lanes); prev != nil {
+			have, b.k = prev.bankN, max(b.k, min(b.k, 1)*prev.k)
 		}
+		b.bankN = bankRows(need, have)
+	}
+	b.key = c.passKey(b)
+	if built = prev == nil || prev.key != b.key; !built {
+		for i, ln := range b.lanes {
+			p := prev.lanes[i]
+			p.Step, p.at, p.pos, p.rep = ln.Step, ln.at, ln.pos, ln.rep
+		}
+		b = prev
 	} else {
-		if b != nil {
-			C.ggml_free(b.ctx)
-			*prev = nil
+		sl.drop()
+		if sl.sched == nil {
+			if sl.sched = C.new_sched(backend, cpu, graphSize); c.watch && !b.draft { // a draft has no layer of the model's
+				C.watch_routed(sl.sched, C.uintptr_t(c.handle))
+			}
 		}
-		ctx := C.new_ctx(graphSize, graphSize)
-		b = &builder{ctx: ctx, gf: C.ggml_new_graph_custom(ctx, graphSize, false), c: c, key: key, lanes: lanes}
-		for _, ln := range lanes {
-			b.T += ln.T
-		}
-		set(b)
+		b.ctx = C.new_ctx(graphSize, graphSize)
+		b.gf = C.ggml_new_graph_custom(b.ctx, graphSize, false)
 		b.build()
 		if i := C.first_unsupported(backend, b.gf); i >= 0 && cpu != nil && !c.fellBack {
 			c.fellBack = true
 			t := C.ggml_graph_node(b.gf, i)
 			log.Printf("ggml: %s cannot run %s (%s), so the CPU runs it, slowly", Device(), C.GoString(C.ggml_op_desc(t)), C.GoString(&t.name[0]))
 		}
-		C.ggml_backend_sched_reset(sched)
-		if !C.ggml_backend_sched_alloc_graph(sched, b.gf) {
-			C.ggml_free(ctx)
+		C.ggml_backend_sched_reset(sl.sched)
+		if !C.ggml_backend_sched_alloc_graph(sl.sched, b.gf) {
+			C.ggml_free(b.ctx)
 			return nil, false, errors.New("ggml: out of device memory for the pass")
 		}
-		*prev = b
+		sl.prev = b
 	}
 	b.setInputs()
 	return b, built, nil
@@ -198,8 +258,17 @@ func (c *Chunk) check(steps []Step) error {
 		return errors.New("ggml: no steps")
 	}
 	seen := map[*Session]bool{}
+	prompts, first := 0, steps[0] // the first step that asks for something, which the others must ask for too
+	for _, st := range steps {
+		if first.Quiet {
+			first = st
+		}
+	}
 	for _, st := range steps {
 		s := st.S
+		if st.T > 1 && !st.Window || st.Quiet {
+			prompts++
+		}
 		switch {
 		case s == nil || s.c != c || s.released:
 			return errors.New("ggml: the session is released or belongs to another chunk")
@@ -207,11 +276,15 @@ func (c *Chunk) check(steps []Step) error {
 			return errors.New("ggml: the steps of one pass need distinct sessions")
 		case st.T <= 0:
 			return errors.New("ggml: T must be positive")
-		case len(steps) > 1 && st.T != 1:
-			return errors.New("ggml: a pass of several sessions steps each by one token")
+		case len(steps) > 1 && prompts > 1:
+			return errors.New("ggml: a pass of several sessions steps each by one token or a window, but for one")
 		case c.paged() && len(steps) > c.MaxRows():
 			return fmt.Errorf("ggml: %d sessions in a pass, and the device holds the experts of %d tokens", len(steps), c.MaxRows())
-		case st.Head != steps[0].Head || st.MaxID != steps[0].MaxID:
+		case c.MaxRows() > 0 && len(steps) > 1 && st.T > 1:
+			return fmt.Errorf("ggml: a step of %d tokens in a pass of %d sessions, where a pass holds %d rows", st.T, len(steps), c.MaxRows())
+		case st.Quiet && (st.Head || st.Rows || st.Window):
+			return errors.New("ggml: a quiet step returns nothing")
+		case !st.Quiet && (st.Head != first.Head || st.MaxID != first.MaxID):
 			return errors.New("ggml: the steps of one pass need the same Head and MaxID")
 		case s.pos+st.T > c.maxPos:
 			return fmt.Errorf("ggml: position %d exceeds the cap %d", s.pos+st.T, c.maxPos)
@@ -225,11 +298,10 @@ func (c *Chunk) check(steps []Step) error {
 			return errors.New("ggml: negative TopK or MaxID")
 		case st.MarkAt < 0 || st.MarkAt > st.T:
 			return fmt.Errorf("ggml: a mark after %d of %d rows", st.MarkAt, st.T)
-		case st.Window && (st.T < 2 || st.T > c.Window() || st.MarkAt > 0 || len(steps) > 1):
-			return fmt.Errorf("ggml: a pass leaves 2 to %d rows of one session pending, with no mark: not %d of %d sessions, with one after %d",
-				c.Window(), st.T, len(steps), st.MarkAt)
-		case st.Rows && !st.Head, st.Rows && st.T > 1 && len(steps) > 1:
-			return errors.New("ggml: every row's candidates come from the head, for one session")
+		case st.Window && (st.T < 2 || st.T > c.Window() || st.MarkAt > 0):
+			return fmt.Errorf("ggml: a pass leaves 2 to %d rows of a session pending, with no mark: not %d, with one after %d", c.Window(), st.T, st.MarkAt)
+		case st.Rows && !st.Head:
+			return errors.New("ggml: every row's candidates come from the head")
 		case st.IDs != nil && len(st.IDs) != st.T:
 			return fmt.Errorf("ggml: got %d ids for the MTP head and T=%d", len(st.IDs), st.T)
 		}
@@ -248,17 +320,25 @@ func (c *Chunk) check(steps []Step) error {
 	return nil
 }
 
-// passKey names the graph steps need: everything its shape and its tensors depend on. Inputs carry the rest (token
-// ids, hidden states, positions, masks, cache rows), so a graph serves every pass with its key, as long as no other
-// graph was allocated in between (the scheduler keeps one allocation). A session's single-token passes keep a key
-// while the rows they attend over (kvLen) and the blocks they score (poolRows) keep their padded lengths: for 256
-// positions less the one by which the two paddings step apart.
-func (c *Chunk) passKey(steps []Step) string {
-	k := fmt.Sprint(steps[0].Head, steps[0].MaxID, c.catchesUp(steps))
-	for _, st := range steps {
-		s, p := st.S, c.qsaPlan(st.S.pos, st.T)
-		k += fmt.Sprintf("|%d %d %d %d %d %t %t %d %d %t %t", s.id, s.kvCap, st.T, c.kvLen(s, st.S.pos+st.T), p.n, p.ring, p.dense, p.held, st.TopK,
-			st.Window, st.Rows)
+// passKey names the graph a pass needs: everything its shape and its tensors depend on. Inputs carry the rest (token
+// ids, hidden states, positions, masks, cache rows), so a graph serves every pass with its key for as long as its slot
+// holds it. A session's single-token passes keep a key while the rows they attend over (kvLen) and the blocks they
+// score (poolRows) keep their padded lengths: for 256 positions less the one by which the two paddings step apart. Of
+// several sessions that step together the key says how many they are, by how many rows, and how long the longest is,
+// and not who.
+func (c *Chunk) passKey(b *builder) string {
+	k := fmt.Sprint(b.draft, b.head, b.maxID, b.catchUp, b.want, b.k)
+	for _, g := range b.groups {
+		if len(g.lanes) > 1 {
+			k += fmt.Sprintf("|%d together by %d %d %t", len(g.lanes), g.T, b.bankN, b.bankSparse)
+			continue
+		}
+		ln := g.lanes[0]
+		s, p := ln.S, c.qsaPlan(ln.pos, ln.T)
+		k += fmt.Sprintf("|%d %d %d %d %d %d %t %t %d %t", s.id, s.seat, s.kvCap, ln.T, c.kvLen(s, ln.pos+ln.T), p.n, p.ring, p.dense, p.held, ln.Window)
+		if ln.mk != nil {
+			k += fmt.Sprint(" mark ", ln.mk.id)
+		}
 	}
 	return k
 }
@@ -278,7 +358,7 @@ func (c *Chunk) forwardInParts(st Step, m int) ([]Result, error) {
 	h, out := c.Hidden(), Result{}
 	for i := 0; i < st.T; i += m {
 		j := min(i+m, st.T)
-		part := Step{S: st.S, T: j - i, Head: st.Head && j == st.T, TopK: st.TopK, MaxID: st.MaxID}
+		part := Step{S: st.S, T: j - i, Head: st.Head && j == st.T, TopK: st.TopK, MaxID: st.MaxID, Quiet: st.Quiet || st.Head && j < st.T}
 		if i < st.MarkAt && st.MarkAt <= j {
 			part.MarkAt = st.MarkAt - i
 		}

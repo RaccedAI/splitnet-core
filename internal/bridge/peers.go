@@ -241,10 +241,10 @@ func (b *Bridge) fromPeer(p *peer, m *wire.Msg) {
 }
 
 // toNode takes what a peer sent for a consumer. For one of this bridge's own, the peer may assign it to its sessions,
-// continue those it keeps, have it keep them or end them, ask it for direct links, and send it the frames of the stage
-// before it. A frame for a consumer of
-// another peer is passed on when its session is this bridge's own: two bridges that do not peer with each other reach
-// one another through the session's home.
+// also to one that starts as a copy of another of the peer's sessions there, continue those it keeps, have it keep them
+// or end them, ask it for direct links, and send it the frames of the stage before it. A frame for a consumer of another
+// peer is passed on when its session is this bridge's own: two bridges that do not peer with each other reach one
+// another through the session's home.
 func (b *Bridge) toNode(p *peer, m *wire.Msg) {
 	n := b.registry.get(m.To)
 	if n == nil {
@@ -271,7 +271,9 @@ func (b *Bridge) toNode(p *peer, m *wire.Msg) {
 	case m.Assign != nil:
 		a := *m.Assign
 		a.Home = p.fp
-		if b.edges.learn(a.Session, p, n, a.Pred, a.Succ) {
+		if a.From > 0 && (a.From == a.Session || !b.edges.source(a.From, p, n)) { // checked before learn, which counts the new session
+			p.conn.Send(&wire.Msg{From: n.id, Assigned: &wire.Assigned{Session: a.Session, Err: "not a stage of the session to copy"}})
+		} else if b.edges.learn(a.Session, p, n, a.Pred, a.Succ) {
 			n.conn.Send(&wire.Msg{Assign: &a})
 		}
 	case m.End != nil:

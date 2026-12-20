@@ -240,3 +240,43 @@ func TestQwen4Tokens(t *testing.T) {
 		t.Errorf("a text that starts with a line break: %v, want %d %d %d in it", got, user, nl, nl)
 	}
 }
+
+// System is the leading system turns of every golden render, found in its text as the turns before the first that is
+// not a system one: the effort turn of Qwen4 and its system messages, a Qwen3.8 effort sentence in the system turn, and
+// nothing for a prompt that starts with another turn or a system turn that comes later. The tokens of those turns are
+// the first of the whole prompt's.
+func TestSystem(t *testing.T) {
+	tk := loadTokenizer(t)
+	renders := goldenRenders(t)
+	for name, p := range renders {
+		want := ""
+		for rest := p.String(); strings.HasPrefix(rest, "<|im_start|>system\n"); {
+			end := strings.Index(rest, "<|im_end|>\n") + len("<|im_end|>\n")
+			want, rest = want+rest[:end], rest[end:]
+		}
+		sys := p.System()
+		if got := sys.String(); got != want {
+			t.Errorf("%s: System %q, want %q", name, got, want)
+		}
+		ids, err := p.Tokens(tk)
+		sysIDs, serr := sys.Tokens(tk)
+		if err != nil || serr != nil || len(sysIDs) > len(ids) || !slices.Equal(ids[:len(sysIDs)], sysIDs) {
+			t.Errorf("%s: System's ids %v are not the start of %v (%v, %v)", name, sysIDs, ids, err, serr)
+		}
+	}
+	for name, want := range map[string]string{
+		"qwen3.5_user":         "",
+		"qwen3.5_system":       "<|im_start|>system\nBe terse.<|im_end|>\n",
+		"qwen3.5_empty_system": "<|im_start|>system\n<|im_end|>\n",
+		"qwen4_user":           "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n",
+		"qwen4_late_system":    "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
+		"qwen4_system":         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe terse.<|im_end|>\n",
+	} {
+		if got := renders[name].System().String(); got != want {
+			t.Errorf("%s: System %q, want %q", name, got, want)
+		}
+	}
+	if got := renders["qwen3.8_effort_low"].System().String(); !strings.Contains(got, "Be terse.") || strings.Count(got, "<|im_start|>") != 1 {
+		t.Errorf("qwen3.8_effort_low: System %q, want the one turn with the effort sentence and the message", got)
+	}
+}

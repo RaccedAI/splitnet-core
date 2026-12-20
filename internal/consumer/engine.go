@@ -15,14 +15,15 @@ type Session interface {
 // floats of X) at the session's position, and what to return for the last row. Head asks the chunk with the output
 // layer for it: the TopK best candidates below MaxToken (0: no limit) when TopK > 0, in falling order of logit, else
 // every logit. The engine fills Hidden (Head false), Logits (Head, TopK 0) or TopIDs and TopLogits (Head, TopK > 0),
-// or Err when it rejected this request. MarkAt > 0 asks for a mark of the session's state after that many of its T
-// rows (T for the end of the pass; fewer only when the request is alone in its batch): the engine sets Mark to it, or
-// leaves it nil when it rejected the request or could not take the mark. The consumer owns a Mark it is handed.
+// or Err when it rejected this request. Quiet asks for none of these: nothing reads what the pass gives, as on the
+// head's chunk before a prompt's last pass. MarkAt > 0 asks for a mark of the session's state after that many of its T
+// rows (T for the end of the pass; fewer only in a request of several rows): the engine sets Mark to it, or leaves it
+// nil when it rejected the request or could not take the mark. The consumer owns a Mark it is handed.
 //
 // Window leaves the request's rows pending: the session's next pass may go on from any of them (Engine.Rollback). It
-// comes alone in its batch, with 2 to Config.Window rows and no mark. Rows, with Head, asks for what the last row
-// gets for every row, one row's after the other's. IDs, for an engine that drafts (Drafter) on a chunk without the
-// embedding, are the rows' token ids.
+// has 2 to Config.Window rows and no mark, and comes alone in its batch unless Config.Mix says the engine takes it with
+// others. Rows, with Head, asks for what the last row gets for every row, one row's after the other's. IDs, for an
+// engine that drafts (Drafter) on a chunk without the embedding, are the rows' token ids.
 type Request struct {
 	Session  Session
 	Tokens   []int32
@@ -35,6 +36,7 @@ type Request struct {
 	Window   bool
 	Rows     bool
 	IDs      []int32
+	Quiet    bool
 
 	Mark           Mark
 	Hidden, Logits []float32
@@ -55,10 +57,16 @@ type Mark interface {
 type Engine interface {
 	// NewSession allocates the state of a new sequence at position 0.
 	NewSession() (Session, error)
-	// Forward runs every request of batch in one pass and advances each session by its T. len(batch) > 1 only when
-	// every T == 1, the sessions are distinct and they share Head and MaxToken. A request the engine rejects gets Err; a
-	// non-nil return means the device failed (the sessions are undefined then), and the consumer stops.
+	// Forward runs every request of batch in one pass and advances each session by its T. A batch of several holds
+	// distinct sessions: single-row steps that share Head and MaxToken, and, where Config.Mix says the engine takes
+	// them, windows beside those, and one request of several rows (or a session's first) before them, which is no
+	// window and asks for no row's candidates but its last's, with their MaxToken when it has Head. A request the
+	// engine rejects gets Err; a non-nil return means the device failed (the sessions are undefined then), and the
+	// consumer stops.
 	Forward(batch []*Request) error
+	// Fork starts a new session as a copy of s at its mark m, at m's position with the state s had there; s and m stay
+	// as they are.
+	Fork(s Session, m Mark) (Session, error)
 	// KVBytesPerPos is the device memory one more position costs a session.
 	KVBytesPerPos() int64
 	// Rewind puts a mark of the session back: the session is at the mark's position again, with the state it had
@@ -70,12 +78,24 @@ type Engine interface {
 	Rollback(s Session, pos int) error
 }
 
-// Drafter is what an Engine whose chunk has the model's MTP head offers besides: guesses of a session's next tokens,
+// Drafter is what an Engine whose chunk has the model's MTP head offers besides: guesses of sessions' next tokens,
 // which cost a fraction of a pass. The consumer calls it from the goroutine that calls Forward, between two passes.
 type Drafter interface {
-	// Draft rolls the session back to pos (Engine.Rollback) and guesses the n tokens that follow token there, where
-	// token is what the session's next pass runs first. It returns as many as it has, in order.
-	Draft(s Session, pos int, token int32, n int) ([]int32, error)
+	// Draft rolls each session of batch, distinct ones, back to its Pos (Engine.Rollback) and guesses the N tokens that
+	// follow its Token there, where Token is what the session's next pass runs first: IDs gets as many as the engine
+	// has, in order, or Err why it has none.
+	Draft(batch []*Draft)
+}
+
+// Draft is one session's share of a Drafter's pass.
+type Draft struct {
+	Session Session
+	Pos     int
+	Token   int32
+	N       int
+
+	IDs []int32
+	Err error
 }
 
 // Router is what an Engine whose chunk has routed experts offers besides: a report of them, and a way to steer their

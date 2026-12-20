@@ -36,6 +36,8 @@ const (
 	ErrSessionLost = "session lost"
 	// ErrBusy: every consumer of some range is at its session limit.
 	ErrBusy = "pipeline busy"
+	// ErrNoSource, anywhere in a refused copy's error: its source (RunArgs.From) is gone, or has no prefix mark there.
+	ErrNoSource = "no source to copy"
 	// ErrNoModel: no consumer hosts the requested model.
 	ErrNoModel = "no such model"
 	// ErrTwin: a bridge refuses a peer's connection because the two keep the one that the other of them dialed.
@@ -73,7 +75,8 @@ func (r Range) Valid(n int) bool { return 0 <= r.Layer0 && r.Layer0 < r.Layer1 &
 // does not know the field either, so it never passes it on to its peers: Keep > 0 also says that every bridge between
 // the consumer and the one that reads it forwards Keep. Window is how many rows of a pass it keeps pending, so that
 // the pass after it may go on from any of them: 0 from one that keeps none, started without -draft or built before
-// windows, and from behind a bridge that old.
+// windows, and from behind a bridge that old. Fork says that it marks a prefix (Assign.Prefix) and starts a session as a
+// copy of another's state there (Assign.From); like Keep it also says that every bridge on the way passes both on.
 type Info struct {
 	ID          string `json:"id"`
 	Key         string `json:"key,omitempty"`
@@ -97,6 +100,7 @@ type Info struct {
 	Encs        uint8  `json:"encs,omitempty"`
 	Keep        int    `json:"keep,omitempty"`
 	Window      int    `json:"window,omitempty"`
+	Fork        bool   `json:"fork,omitempty"`
 }
 
 // FileInfo describes one file a consumer serves.

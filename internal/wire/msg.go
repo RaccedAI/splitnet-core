@@ -110,6 +110,12 @@ type Registry struct {
 // token for each row, keeps the rows whose guess was the pick before, and starts its next frame behind them. To a
 // head that is not the first stage, the bridge sends the session's tokens as it sends them to the first, since the
 // head's guesses read them.
+//
+// Prefix > 0 is a position at which every stage takes a mark besides Marks, which it holds until the session ends and
+// counts toward no limit: where the part of the prompt ends that other sessions may share. A pass holds no mark of
+// Marks besides it. From > 0 starts the session as a copy of the session From's state at From's prefix mark, which is
+// at At: the stage holds From, running or kept, copies it before it answers, and leaves it as it is. A bridge sets
+// either only when every stage of the path says Info.Fork.
 type Assign struct {
 	Session     uint64 `json:",string"`
 	Home        string // the bridge that runs the session, as the forwarding bridge fills it in
@@ -124,6 +130,8 @@ type Assign struct {
 	Inner       bool
 	Run         uint16
 	Window      int
+	From        uint64 `json:",string,omitempty"`
+	Prefix      int    `json:",omitempty"`
 }
 
 // MaxMarks is the most marks a run asks for, and the most a stage holds for a session.
@@ -152,13 +160,15 @@ type Keep struct {
 	Pos     int    `json:",omitempty"`
 }
 
-// Kept answers a Keep, from the stage in From: the position its state is at, and the positions of the marks it holds
-// (ascending, none past Pos). Err says why the stage keeps nothing; its state is gone then.
+// Kept answers a Keep, from the stage in From: the position its state is at, the positions of the marks it holds
+// (ascending, none past Pos), and where its prefix mark is (0: it has none). Err says why the stage keeps nothing; its
+// state is gone then.
 type Kept struct {
 	Session uint64 `json:",string"`
 	Pos     int
 	Marks   []int
 	Err     string
+	Prefix  int `json:",omitempty"`
 }
 
 // Relay carries a frame for the stage To through the bridges, when the two stages have no direct link or the frame is

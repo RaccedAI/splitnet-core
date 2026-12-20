@@ -15,10 +15,11 @@ import (
 	"splitmeshai/internal/auth"
 	"splitmeshai/internal/consumer"
 	"splitmeshai/internal/ggml"
+	"splitmeshai/internal/wire"
 )
 
 const (
-	maxBatch    = 8               // most sessions' single-token steps in one pass
+	maxBatch    = 8               // most sessions' steps in one pass
 	maxPosCap   = 65536           // default cap on a session's positions
 	passTimeout = 5 * time.Minute // an engine pass longer than this has hung the device
 	sessionIdle = time.Hour       // the bridge ends sessions itself; this sweep only catches leaks
@@ -37,10 +38,14 @@ func main() {
 	maxKV := int64(4 << 30)
 	flag.Func("max-kv-bytes", "GPU memory all sessions together may hold, e.g. 4GiB or 512MiB (default 4GiB)",
 		func(s string) (err error) { maxKV, err = parseSize(s); return err })
-	batch := flag.Int("batch", maxBatch, "most single-token steps of different sessions per GPU pass (1: no batching)")
+	batch := flag.Int("batch", maxBatch, "most sessions whose steps share a GPU pass, a token or with -draft a token and its guesses each (1: no batching)")
 	batchWait := flag.Duration("batch-wait", 500*time.Microsecond, "on a consumer that hosts every layer: how long a GPU pass waits for the "+
 		"steps of the other sessions that are mid-answer, which follow their last token at once, so that they share it (0: it takes "+
 		"the steps that are queued)")
+	promptHold := flag.Duration("prompt-hold", 70*time.Millisecond, "how long a GPU pass that carries a part of a prompt may take while "+
+		"another session of this consumer is mid-answer, whose next token waits for it: the prompt is then cut into passes that take "+
+		"about that long (0: passes as long as the bridge says)")
+	promptRows := flag.Int("prompt-rows", 128, "the fewest prompt tokens in a pass that -prompt-hold cuts, however long they take")
 	serveFiles := flag.Bool("serve-files", true, "let pull clients download this chunk through the bridge")
 	seedOnly := flag.Bool("seed-only", false, "only seed this chunk's files to pull clients through the bridge: load no weights and "+
 		"host no sessions (needs no ggml build)")
@@ -62,26 +67,43 @@ func main() {
 		"e.g. 0.5, so that tokens pick fewer experts that must be loaded; 100 loads none. A token's output then depends on which experts "+
 		"were there (default 0: the router's own picks)")
 	draft := flag.Int("draft", 0, "tokens to guess after each sampled one, 0 to 7 (default 3 where the model's MTP head, an mtp-*.gguf "+
-		"file, is beside the model or -mtp names one, else 0: none; -draft 0 turns drafting off). The consumer with the output layer "+
+		"file, is beside the model or -mtp names one, else 0: none; -draft 0 turns these guesses off). The consumer with the output layer "+
 		"makes the guesses, with the model's MTP head, and sends them on with the token; every consumer then runs them in one pass, of "+
 		"which the session keeps the tokens that were right. So every consumer of a session's path needs the flag: it has them keep a pass "+
-		"of up to that many rows and one more pending. Guesses are made for a session only while its head runs no other")
+		"of up to that many rows and one more pending")
+	beside := flag.Int("draft-beside", 0, "-draft: the most tokens to guess while other sessions are answered beside this one (default: as "+
+		"many as -draft on a CUDA device, else 1; -draft-beside 0: none then). Their steps share its GPU passes and run as many rows as it "+
+		"does, so every guess costs each of them a row: little beside what a pass costs on a card, as much as a token of its own on an M1")
 	flag.StringVar(&o.MTP, "mtp", "", "-draft, on the consumer with the output layer: the model's MTP head, a GGUF file (default: the one "+
 		"mtp-*.gguf file beside the model, as the model's repo names it)")
+	lookup := flag.Int("lookup", 0, "tokens to guess after each sampled one, 0 to 7, from the session's own text: where its last tokens "+
+		"stood before, in the prompt or the answer, the consumer with the output layer guesses what followed them there, which is right "+
+		"for as long as an answer repeats, as an edited function repeats its prompt. After a run of 16 such tokens these guesses go "+
+		"instead of the MTP head's, and after a run of 6 where no head guesses. It needs no MTP head, and every consumer of a session's "+
+		"path needs the flag, as with -draft: each keeps a pass of the larger of the two and one more pending. While other sessions are "+
+		"answered beside this one these guesses are no more than the MTP head's would be (-draft-beside), since every session of a pass "+
+		"runs as many rows as the longest window in it, and none without a head (default 7 on a consumer that loads its weights; "+
+		"-lookup 0 turns these guesses off, and with -draft 0 beside it a consumer keeps no rows pending)")
 	flag.BoolVar(&o.Watch, "expert-stats", false, "count every router pick for the web UI's MoE screen also when every routed expert is on "+
 		"the GPU: each layer's picks are then read back from it, which costs about as much per token as -gpu-weights' own stops do (with "+
 		"-gpu-weights the picks are counted anyway)")
 	flag.Parse()
-	draftSet := false
-	flag.Visit(func(f *flag.Flag) { draftSet = draftSet || f.Name == "draft" })
+	draftSet, besideSet, lookupSet := false, false, false
+	flag.Visit(func(f *flag.Flag) {
+		draftSet, besideSet, lookupSet = draftSet || f.Name == "draft", besideSet || f.Name == "draft-beside", lookupSet || f.Name == "lookup"
+	})
 	if !draftSet {
 		*draft = defaultDraft(*model, o.MTP, *seedOnly)
+	}
+	if !lookupSet {
+		*lookup = defaultLookup(*seedOnly)
 	}
 	var err error
 	if o.Layer0, o.Layer1, err = parseLayers(*layers); err != nil {
 		log.Fatal(err)
 	}
 	o.ExpertBias = float32(*bias)
+	o.KVBytes = maxKV
 	switch {
 	case *model == "":
 		log.Fatal("-model is required")
@@ -93,16 +115,24 @@ func main() {
 		log.Fatalf("-batch takes 1..%d; -max-sessions and -max-pos must be positive, -keep-sessions not negative", maxBatch)
 	case *batchWait < 0 || *batchWait > 10*time.Millisecond:
 		log.Fatal("-batch-wait takes 0 to 10ms: every pass of several sessions may wait that long")
+	case *promptHold < 0 || *promptHold > 10*time.Second || *promptRows < 1 || *promptRows > wire.MaxT:
+		log.Fatalf("-prompt-hold takes 0 to 10s, -prompt-rows 1 to %d", wire.MaxT)
 	case *seedOnly && !*serveFiles:
 		log.Fatal("-seed-only serves the chunk's files, so it takes no -serve-files=false")
-	case *draft < 0 || *draft >= ggml.MaxWindow, *draft == 0 && o.MTP != "", *draft > 0 && *seedOnly:
-		log.Fatalf("-draft takes 0 to %d, on a consumer that loads its weights; -mtp goes with it", ggml.MaxWindow-1)
+	case *draft < 0 || *draft >= ggml.MaxWindow, *draft == 0 && o.MTP != "", *draft > 0 && *seedOnly, *beside < 0:
+		log.Fatalf("-draft takes 0 to %d, on a consumer that loads its weights; -mtp goes with it, and -draft-beside is not negative", ggml.MaxWindow-1)
+	case *lookup < 0 || *lookup >= ggml.MaxWindow, *lookup > 0 && *seedOnly:
+		log.Fatalf("-lookup takes 0 to %d, on a consumer that loads its weights", ggml.MaxWindow-1)
 	}
-	if *draft > 0 {
-		o.Window = *draft + 1 // the token and its guesses
-		if !draftSet {
-			log.Printf("-draft %d by default: the model's MTP head is beside it (-draft 0 turns drafting off)", *draft)
-		}
+	if *draft > 0 && !draftSet {
+		log.Printf("-draft %d by default: the model's MTP head is beside it (-draft 0 turns its guesses off)", *draft)
+	}
+	if *lookup > 0 && !lookupSet {
+		log.Printf("-lookup %d by default: guesses from a session's own text, where it repeats (-lookup 0 turns them off)", *lookup)
+	}
+	guesses := max(*draft, *lookup)
+	if guesses > 0 {
+		o.Window = guesses + 1 // the token and its guesses
 	}
 	// For measurements (splitnet-moe-research reads the first two files): every router pick, a line per pass with what
 	// its routers loaded, a line per pass with its sessions and whether its graph was built, a cap on a pass's tokens,
@@ -112,12 +142,14 @@ func main() {
 	o.MaxRows, _ = strconv.Atoi(os.Getenv("SPLITMESH_MAX_ROWS"))
 	o.KV = os.Getenv("SPLITMESH_KV")
 	ownPass, _ := strconv.Atoi(os.Getenv("SPLITMESH_PASS"))
+	lookupMin, _ := strconv.Atoi(os.Getenv("SPLITMESH_LOOKUP_MIN"))   // and how many tokens must have stood before for -lookup to guess,
+	lookupSure, _ := strconv.Atoi(os.Getenv("SPLITMESH_LOOKUP_SURE")) // and to guess before the MTP head does
 
 	key, err := auth.LoadKey(*keyFile) // before the model, so a key problem shows at once
 	if err != nil {
 		log.Fatal(err)
 	}
-	l, err := load(*model, *modelID, *serveFiles, *seedOnly, o)
+	l, err := load(*model, *modelID, *serveFiles, *seedOnly, *draft > 0, o)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -127,14 +159,20 @@ func main() {
 	if l.maxRows > 0 { // a pass holds no more sessions than the experts on the GPU allow
 		*batch = min(*batch, l.maxRows)
 	}
-	if *draft > 0 && l.window < *draft+1 { // nor more rows
-		log.Printf("a pass holds %d rows with these experts on the GPU: -draft %d comes to windows of %d rows", l.maxRows, *draft, l.window)
+	if !besideSet { // by the device, which is known once the model is loaded
+		if *beside = defaultBeside(device(), *draft); *draft > 0 && l.info.HasHead {
+			log.Printf("-draft-beside %d by default on %s: that many guesses at most while other sessions are answered beside one", *beside, device())
+		}
+	}
+	if guesses > 0 && l.window < guesses+1 { // nor more rows
+		log.Printf("a pass holds %d rows with these experts on the GPU: -draft %d and -lookup %d come to windows of %d rows", l.maxRows, *draft, *lookup, l.window)
 	}
 	host, _ := os.Hostname()
 	l.info.Host = auth.SanitizeName(host)
 	cfg := consumer.Config{Engine: l.eng, Info: l.info, Files: l.files, MaxSessions: *maxSessions, KeepSessions: *keepSessions, SessionIdle: sessionIdle,
 		MaxPos: l.maxPos, MaxKVBytes: maxKV, Pass: ownPass, MaxBatch: *batch, BatchWait: *batchWait, PassTimeout: passTimeout,
-		Window: l.window, Draft: min(*draft, max(l.window-1, 0)),
+		Window: l.window, Draft: min(*draft, max(l.window-1, 0)), DraftBeside: *beside, Lookup: min(*lookup, max(l.window-1, 0)), LookupMin: lookupMin, LookupSure: lookupSure,
+		Mix: l.maxRows == 0, PromptHold: *promptHold, PromptRows: *promptRows,
 		OnHang: func(d time.Duration) {
 			log.Fatalf("an engine pass has run for %v: the device hangs; exiting, to be restarted", d)
 		}}

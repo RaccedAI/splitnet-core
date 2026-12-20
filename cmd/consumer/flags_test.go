@@ -27,6 +27,23 @@ func TestDefaultDraft(t *testing.T) {
 	}
 }
 
+func TestDefaultLookup(t *testing.T) {
+	if on, seed := defaultLookup(false), defaultLookup(true); on != 7 || seed != 0 {
+		t.Errorf("defaultLookup = %d, and %d for a seeder: want 7 and 0", on, seed)
+	}
+}
+
+func TestDefaultBeside(t *testing.T) {
+	for _, tc := range []struct {
+		device      string
+		draft, want int
+	}{{"CUDA0", 3, 3}, {"CUDA1", 7, 7}, {"CUDA0", 0, 0}, {"MTL0", 3, 1}, {"CPU", 3, 1}, {"", 3, 1}} {
+		if got := defaultBeside(tc.device, tc.draft); got != tc.want {
+			t.Errorf("defaultBeside(%q, %d) = %d, want %d", tc.device, tc.draft, got, tc.want)
+		}
+	}
+}
+
 func TestParseLayers(t *testing.T) {
 	for _, tc := range []struct {
 		in     string

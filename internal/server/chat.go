@@ -12,6 +12,10 @@ import (
 	"splitmeshai/internal/chat"
 )
 
+// minPrefix is the fewest tokens a system prompt has for a chat to ask for a copy of another's state at its end: a
+// shorter one saves less than a pass of the prompt costs to hold a mark for and to copy.
+const minPrefix = 1024
+
 // chatCompletions serves POST /v1/chat/completions: messages rendered with the model's chat template (message text is
 // never read as control tokens), and the answer as one document or, with stream, as chunks (plus trace chunks with
 // trace).
@@ -47,13 +51,24 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, invalid(err.Error()))
 		return
 	}
-	ids, err := prompt.Tokens(s.tk)
+	// The system turns and the rest are encoded apart: they meet at a control token, so the ids are the whole prompt's.
+	sys := prompt.System()
+	ids, err := sys.Tokens(s.tk)
+	shared := len(ids)
+	if err == nil {
+		var rest []int32
+		rest, err = prompt[len(sys):].Tokens(s.tk)
+		ids = append(ids, rest...)
+	}
 	if e := s.checkPrompt(ids, err); e != nil {
 		writeError(w, e)
 		return
 	}
 	if gen, err := s.tmpl.Generation(p.thinking).Tokens(s.tk); err == nil {
 		p.mark = len(ids) - len(gen)
+	}
+	if s.keep != nil && shared >= minPrefix && shared != p.mark { // after a prompt of system turns alone comes the mark
+		p.prefix = shared
 	}
 	t0 := time.Now()
 	var g *gen
@@ -155,7 +170,7 @@ func (s *Server) answerChat(w http.ResponseWriter, r *http.Request, ids []int32,
 func logGen(kind string, g *gen, t0 time.Time, err error) {
 	d, cached, failed := time.Since(t0), "", ""
 	if g.at > 0 {
-		cached = fmt.Sprintf(" cached=%d from=%s", g.at, map[bool]string{true: "end", false: "mark"}[g.fromEnd])
+		cached = fmt.Sprintf(" cached=%d from=%s", g.at, g.from)
 	}
 	if err != nil {
 		failed = fmt.Sprintf(" err=%q", err.Error())
