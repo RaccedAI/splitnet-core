@@ -17,7 +17,7 @@ import (
 func (b *builder) experts(L *layer, h tensor) tensor {
 	ctx, hp := b.ctx, &b.c.hp
 	K, D, T := i64(hp.nExpertUsed), h.ne[0], h.ne[1]
-	logits := C.ggml_mul_mat(ctx, L.router, h)
+	logits := b.mm(L.router, h)
 	var ids, w tensor
 	if L.page != nil && b.c.hostRouted() {
 		// The host routes: with a bias, the picks lean to the experts on the device (SetExpertBias), and the host knows
@@ -37,14 +37,14 @@ func (b *builder) experts(L *layer, h tensor) tensor {
 	x := C.ggml_reshape_3d(ctx, h, D, 1, T)
 	var gate, up tensor
 	if L.gateUpExps != nil {
-		gu := C.ggml_mul_mat_id(ctx, L.gateUpExps, x, ids) // [2F, K, T]: gate rows, then up rows
+		gu := b.mmID(L.gateUpExps, x, ids) // [2F, K, T]: gate rows, then up rows
 		f := gu.ne[0] / 2
 		gate = C.ggml_view_3d(ctx, gu, f, gu.ne[1], gu.ne[2], gu.nb[1], gu.nb[2], 0)
 		up = C.ggml_view_3d(ctx, gu, f, gu.ne[1], gu.ne[2], gu.nb[1], gu.nb[2], C.size_t(f)*gu.nb[0])
 	} else {
-		up, gate = C.ggml_mul_mat_id(ctx, L.upExps, x, ids), C.ggml_mul_mat_id(ctx, L.gateExps, x, ids)
+		up, gate = b.mmID(L.upExps, x, ids), b.mmID(L.gateExps, x, ids)
 	}
-	ex := C.ggml_mul(ctx, C.ggml_mul_mat_id(ctx, L.downExps, C.ggml_swiglu_split(ctx, gate, up), ids), w) // [D, K, T]
+	ex := C.ggml_mul(ctx, b.mmID(L.downExps, C.ggml_swiglu_split(ctx, gate, up), ids), w) // [D, K, T]
 	b.expand(ex)
 	// the views, then the adds, each expanded at once: the node order llama.cpp's build_moe_ffn gives, in which
 	// ggml-metal fuses the weighted sum into one kernel

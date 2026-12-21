@@ -76,7 +76,7 @@ type pagedLayer struct {
 	parts   []part
 }
 
-// part is one stack of a layer's experts (gate, up, down, or gate and up merged).
+// part is one stack of a layer's experts (gate, up, down, or gate and up merged), or a stack's scales, one an expert.
 type part struct {
 	src  []byte // the whole stack in the mapped file
 	size int    // bytes per expert
@@ -84,6 +84,21 @@ type part struct {
 }
 
 func routedExperts(name string) bool { return strings.HasSuffix(name, "_exps.weight") }
+
+// stackAxis is the dimension of the file's tensor t that counts a layer's routed experts, -1 when it holds no part for
+// each of them: the third of their weights, and the last of a scale of theirs that is not one value for all (scale.go).
+// Paging keeps such a tensor's slots on the device, and loads an expert's scales with its weights.
+func (c *Chunk) stackAxis(name string, t tensor) int {
+	if routedExperts(name) {
+		return 2
+	}
+	if weight, _, ok := scaleOf(name); ok && routedExperts(weight) {
+		if d := int(C.ggml_n_dims(t)) - 1; int(t.ne[d]) == c.hp.nExpert {
+			return d
+		}
+	}
+	return -1
+}
 
 func slotsName(il int) string { return fmt.Sprintf("blk.%d.expert_slots", il) }
 
@@ -177,19 +192,20 @@ func (c *Chunk) planSlots(shards []shard, names []string, mem int64, profile str
 	c.slotBytes = make([]int64, c.Layer1-c.Layer0)
 	for _, name := range names {
 		_, t := metaTensor(shards, name)
-		if !routedExperts(name) {
+		d := c.stackAxis(name, t)
+		if d < 0 {
 			c.fixed += int64(C.ggml_nbytes(t))
 			continue
 		}
-		if mem > 0 && (int(t.ne[2]) != hp.nExpert || t.ne[3] != 1) {
+		if mem > 0 && routedExperts(name) && (int(t.ne[2]) != hp.nExpert || t.ne[3] != 1) {
 			return fmt.Errorf("tensor %s is not a stack of %d experts", name, hp.nExpert)
 		}
 		var il int
 		if _, err := fmt.Sscanf(name, "blk.%d.", &il); err != nil || il < c.Layer0 || il >= c.Layer1 {
 			return fmt.Errorf("tensor %s is of no layer in [%d,%d)", name, c.Layer0, c.Layer1)
 		}
-		c.slotBytes[il-c.Layer0] += int64(t.nb[2])
-		c.perSlot += int64(t.nb[2])
+		c.slotBytes[il-c.Layer0] += int64(t.nb[d])
+		c.perSlot += int64(t.nb[d])
 	}
 	if mem <= 0 || c.perSlot == 0 || c.fixed+c.perSlot*int64(hp.nExpert) <= mem {
 		return nil
@@ -250,10 +266,14 @@ func (c *Chunk) startPager(o Options) (err error) {
 		get := func(name string) tensor { return C.ggml_get_tensor(c.ctx, cstr(name)) }
 		p := &pagedLayer{remap: get(slotsName(c.Layer0 + i)), weights: get(weightsName(c.Layer0 + i)),
 			slot: make([]int32, E), expert: make([]int32, c.slots[i]), used: make([]uint64, c.slots[i])}
-		for _, t := range []tensor{L.gateExps, L.upExps, L.gateUpExps, L.downExps} {
-			if t != nil {
-				src := c.stacks[C.GoString(C.ggml_get_name(t))]
-				p.parts = append(p.parts, part{src: src, size: len(src) / E, dst: t})
+		for _, w := range []tensor{L.gateExps, L.upExps, L.gateUpExps, L.downExps} {
+			for _, t := range []tensor{w, c.scale[w].a, c.scale[w].b} { // the stack, and its scales that are one an expert
+				if t == nil {
+					continue
+				}
+				if src, ok := c.stacks[C.GoString(C.ggml_get_name(t))]; ok {
+					p.parts = append(p.parts, part{src: src, size: len(src) / E, dst: t})
+				}
 			}
 		}
 		for s := range p.expert { // the others' slot stays 0, which holds expert 0

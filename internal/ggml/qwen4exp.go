@@ -218,7 +218,7 @@ func (b *builder) buildHC(x tensor) tensor {
 		return C.ggml_reshape_2d(ctx, res, D*hc, i64(b.want))
 	}
 	mixed, _ := b.hcMix(res, &c.hcHead, false) // the final mixer is the output norm
-	return C.ggml_mul_mat(ctx, c.output, mixed)
+	return b.mm(c.output, mixed)
 }
 
 // layerHC is one block: the PLE where it sits, then each of the token mixer and the FFN reads a mix of the streams and
@@ -258,14 +258,14 @@ func (b *builder) hcMix(x tensor, m *hcMixer, fused bool) (mixed, inject tensor)
 	xn = C.ggml_reshape_2d(ctx, xn, D*hc, T)
 	var lo tensor
 	if m.downInject != nil { // one matmul, scaled, then the low-rank rows and the inject rows
-		li := C.ggml_scale(ctx, C.ggml_mul_mat(ctx, m.downInject, xn), inv)
+		li := C.ggml_scale(ctx, b.mm(m.downInject, xn), inv)
 		nlo := li.ne[0] - hc
 		lo = C.ggml_view_2d(ctx, li, nlo, T, li.nb[1], 0)
 		inject = C.ggml_view_2d(ctx, li, hc, T, li.nb[1], C.ggml_row_size(li._type, nlo))
 	} else {
-		lo = C.ggml_scale(ctx, C.ggml_mul_mat(ctx, m.down, xn), inv)
+		lo = C.ggml_scale(ctx, b.mm(m.down, xn), inv)
 	}
-	gate := C.ggml_mul_mat(ctx, m.up, C.ggml_silu(ctx, lo))
+	gate := b.mm(m.up, C.ggml_silu(ctx, lo))
 	if fused {
 		mixed = C.ggml_dsv4_hc_pre_gated(ctx, C.ggml_reshape_3d(ctx, xn, D, hc, T), C.ggml_reshape_3d(ctx, gate, D, hc, T), inv)
 	} else {
@@ -278,7 +278,7 @@ func (b *builder) hcMix(x tensor, m *hcMixer, fused bool) (mixed, inject tensor)
 		mixed = C.ggml_scale(ctx, mixed, inv)
 	}
 	if m.inject != nil {
-		inject = C.ggml_scale(ctx, C.ggml_mul_mat(ctx, m.inject, xn), inv)
+		inject = C.ggml_scale(ctx, b.mm(m.inject, xn), inv)
 	}
 	return mixed, inject
 }
@@ -301,8 +301,8 @@ func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
 	grouped := func(x, g tensor) tensor { // RMS norm per stream, [embd, hc] gains stored flat
 		return C.ggml_mul(ctx, C.ggml_rms_norm(ctx, C.ggml_reshape_3d(ctx, x, D, hc, T), C.float(hp.eps)), C.ggml_reshape_2d(ctx, g, D, hc))
 	}
-	key := grouped(C.ggml_mul_mat(ctx, w.key, b.pleEmb), w.normKey)
-	value := C.ggml_mul_mat(ctx, w.value, b.pleEmb)
+	key := grouped(b.mm(w.key, b.pleEmb), w.normKey)
+	value := b.mm(w.value, b.pleEmb)
 	s := C.ggml_scale(ctx, C.ggml_sum_rows(ctx, C.ggml_mul(ctx, key, grouped(res, w.normQuery))), C.float(1/math.Sqrt(float64(hp.embd))))
 	mag := C.ggml_sqrt(ctx, C.ggml_clamp(ctx, C.ggml_abs(ctx, s), 1e-6, C.float(math.Inf(1))))
 	gate := C.ggml_sigmoid(ctx, C.ggml_mul(ctx, C.ggml_sgn(ctx, s), mag)) // sigmoid of a signed square root, per stream
@@ -335,7 +335,7 @@ func (b *builder) ple(i int, w *pleWeights, res tensor) tensor {
 		}
 		// each row's kern inputs, dil apart, side by side, times the channel's kernel
 		im := C.ggml_im2col(ctx, kshape, C.ggml_reshape_3d(ctx, padded, hist+Tl, 1, hcd*n), 1, 0, 0, 0, C.int(dil), 0, false, C.GGML_TYPE_F32)
-		y := C.ggml_mul_mat(ctx, w3, C.ggml_reshape_4d(ctx, im, i64(kern), Tl, hcd, n)) // [1, Tl, hcd, n]
+		y := b.mm(w3, C.ggml_reshape_4d(ctx, im, i64(kern), Tl, hcd, n)) // [1, Tl, hcd, n]
 		convs = append(convs, C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_permute(ctx, y, 2, 1, 0, 3)), hcd, Tl*n, 1))
 	}
 	conv := C.ggml_reshape_3d(ctx, C.ggml_cont(ctx, C.ggml_silu(ctx, b.cat(convs, 1))), D, hc, T)
@@ -555,8 +555,8 @@ func (q *qsaInputs) set(c *Chunk, ln *lane, n int) {
 // a block's keys are pooled first) and its queries, normed and rotated.
 func (b *builder) indexer(L *layer, cur tensor) (keys, queries tensor) {
 	ctx, hp := b.ctx, &b.c.hp
-	keys = C.ggml_mul_mat(ctx, L.idxK, cur) // [idxDim, T]
-	queries = b.rope(b.norm(C.ggml_reshape_3d(ctx, C.ggml_mul_mat(ctx, L.idxQ, cur), i64(hp.idxDim), i64(hp.idxHeads), i64(b.T)), L.idxQN))
+	keys = b.mm(L.idxK, cur) // [idxDim, T]
+	queries = b.rope(b.norm(C.ggml_reshape_3d(ctx, b.mm(L.idxQ, cur), i64(hp.idxDim), i64(hp.idxHeads), i64(b.T)), L.idxQN))
 	return keys, queries
 }
 

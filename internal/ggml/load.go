@@ -156,10 +156,12 @@ func Load(path string, o Options) (*Chunk, error) {
 	c.ctx = C.new_ctx(C.size_t(len(names)+2*(layer1-layer0)), 0)
 	for _, name := range names {
 		_, t := metaTensor(shards, name)
-		if c.paged() && routedExperts(name) { // the same stack, of its layer's slots
+		if d := c.stackAxis(name, t); c.paged() && d >= 0 { // the same stack, of its layer's slots
 			var il int
 			fmt.Sscanf(name, "blk.%d.", &il) // planSlots checked it
-			C.ggml_set_name(C.ggml_new_tensor_3d(c.ctx, t._type, t.ne[0], t.ne[1], i64(c.slots[il-layer0])), cstr(name))
+			ne := t.ne
+			ne[d] = i64(c.slots[il-layer0])
+			C.ggml_set_name(C.ggml_new_tensor(c.ctx, t._type, 4, &ne[0]), cstr(name))
 		} else {
 			C.ggml_set_name(C.ggml_dup_tensor(c.ctx, t), cstr(name))
 		}
@@ -233,7 +235,7 @@ func (c *Chunk) upload(shards []shard, names []string) error {
 		}
 	}()
 	return copyTensors(c.ctx, shards, names, maps, func(name string, data []byte) {
-		if c.paged() && routedExperts(name) {
+		if _, t := metaTensor(shards, name); c.paged() && c.stackAxis(name, t) >= 0 {
 			c.stacks[name] = data
 		}
 	})

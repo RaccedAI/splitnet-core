@@ -234,9 +234,16 @@ func (f *File) Close() {
 
 // Keep reports whether tensor name belongs to the chunk of layers [l0, l1) of an nlayers-layer model: the layers' own
 // tensors, the token embedding on the first chunk (and on the last when the head is tied to it), the head on the last,
-// and the PLE n-gram table on the chunk with the PLE layer (ple, -1 for none). Anything else is left out, the MTP
-// layers past nlayers among them.
+// and the PLE n-gram table on the chunk with the PLE layer (ple, -1 for none). A weight's scales, which an NVFP4
+// conversion may carry beside it as <name>.scale and <name>.input_scale, go where <name>.weight goes. Anything else is
+// left out, the MTP layers past nlayers among them.
 func Keep(name string, l0, l1, nlayers int, tied bool, ple int) bool {
+	for _, suffix := range []string{".input_scale", ".scale"} {
+		if base, ok := strings.CutSuffix(name, suffix); ok {
+			name = base + ".weight"
+			break
+		}
+	}
 	switch {
 	case name == "token_embd.weight":
 		return l0 == 0 || (tied && l1 == nlayers)

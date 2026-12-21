@@ -57,6 +57,9 @@ type Chunk struct {
 	sessions       []*Session // the live ones, whose views a pool that moves points anew
 	kvLimit        int64      // Options.KVBytes
 	pager                     // routed experts kept on the host, and the stop after each layer's routing (paging.go)
+
+	scale    map[tensor]scales // of the weights that have or need one, the MTP head's too (scale.go); nil: none does
+	neutrals []neutral         // the scales of 1 among them
 }
 
 func (c *Chunk) NLayers() int { return c.hp.nLayer }
@@ -236,7 +239,7 @@ func (c *Chunk) bind(tied bool) error {
 	if bd.missing != "" {
 		return fmt.Errorf("missing tensor %s", bd.missing)
 	}
-	return nil
+	return c.bindScales(c.ctx)
 }
 
 // Close frees the weights and the sessions' pool; sessions must be released first.
@@ -251,6 +254,7 @@ func (c *Chunk) Close() {
 	}
 	c.stopPager()
 	c.mtp.free()
+	c.freeNeutrals()
 	if c.buf != nil {
 		C.ggml_backend_buffer_free(c.buf)
 	}

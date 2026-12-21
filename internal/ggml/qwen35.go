@@ -35,9 +35,9 @@ func (b *builder) layer(i int, x tensor, last bool) tensor {
 // ffn is the dense SwiGLU MLP, or the routed experts plus the shared expert scaled by its sigmoid gate.
 func (b *builder) ffn(L *layer, h tensor) tensor {
 	ctx := b.ctx
-	out := C.ggml_mul_mat(ctx, L.ffnDown, C.ggml_swiglu_split(ctx, C.ggml_mul_mat(ctx, L.ffnGate, h), C.ggml_mul_mat(ctx, L.ffnUp, h)))
+	out := b.mm(L.ffnDown, C.ggml_swiglu_split(ctx, b.mm(L.ffnGate, h), b.mm(L.ffnUp, h)))
 	if L.router != nil { // that was the shared expert
-		out = C.ggml_add(ctx, b.experts(L, h), C.ggml_mul(ctx, out, C.ggml_sigmoid(ctx, C.ggml_mul_mat(ctx, L.shGate, h))))
+		out = C.ggml_add(ctx, b.experts(L, h), C.ggml_mul(ctx, out, C.ggml_sigmoid(ctx, b.mm(L.shGate, h))))
 	}
 	return out
 }
@@ -55,12 +55,12 @@ func (b *builder) attention(i int, L *layer, cur tensor) tensor {
 	if L.qsa {
 		idxK, idxQ = b.indexer(L, cur)
 	}
-	qg := C.ggml_mul_mat(ctx, L.q, cur) // per head: query, then gate
+	qg := b.mm(L.q, cur) // per head: query, then gate
 	es := C.size_t(C.ggml_element_size(qg))
 	q := b.norm(C.ggml_view_3d(ctx, qg, i64(hd), i64(H), i64(T), es*C.size_t(2*hd), es*C.size_t(2*hd*H), 0), L.qNorm)
 	gate := C.ggml_cont_2d(ctx, C.ggml_view_3d(ctx, qg, i64(hd), i64(H), i64(T), es*C.size_t(2*hd), es*C.size_t(2*hd*H), es*C.size_t(hd)), i64(hd*H), i64(T))
-	k := b.norm(C.ggml_reshape_3d(ctx, C.ggml_mul_mat(ctx, L.k, cur), i64(hd), i64(KV), i64(T)), L.kNorm)
-	v := C.ggml_reshape_3d(ctx, C.ggml_mul_mat(ctx, L.v, cur), i64(hd), i64(KV), i64(T))
+	k := b.norm(C.ggml_reshape_3d(ctx, b.mm(L.k, cur), i64(hd), i64(KV), i64(T)), L.kNorm)
+	v := C.ggml_reshape_3d(ctx, b.mm(L.v, cur), i64(hd), i64(KV), i64(T))
 	q, k = b.rope(q), b.rope(k)
 
 	var outs []tensor
@@ -88,7 +88,7 @@ func (b *builder) attention(i int, L *layer, cur tensor) tensor {
 		C.ggml_prec_set_acc(o, C.GGML_PREC_F32)
 		outs = append(outs, C.ggml_reshape_2d(ctx, o, i64(hd*H), Tl)) // from [hd, H, Tl]
 	}
-	return C.ggml_mul_mat(ctx, L.o, C.ggml_mul(ctx, b.cat(outs, 1), C.ggml_sigmoid(ctx, gate)))
+	return b.mm(L.o, C.ggml_mul(ctx, b.cat(outs, 1), C.ggml_sigmoid(ctx, gate)))
 }
 
 func (b *builder) rope(t tensor) tensor { return b.ropeAt(t, b.pos) }
@@ -112,20 +112,20 @@ func (b *builder) deltaNet(i int, L *layer, cur tensor) tensor {
 	sK, hK, sV, hV, cd := hp.sK, hp.hK, hp.sV, hp.hV, hp.convDim()
 	var qkv, z, beta, alpha tensor // [cd, T], [sV*hV, T], [1, hV, T, 1], [hV, T]
 	if L.qkvz != nil {             // one matmul, then the qkv rows and the z rows, as llama.cpp's build_qkvz
-		qkvz := C.ggml_mul_mat(ctx, L.qkvz, cur)
+		qkvz := b.mm(L.qkvz, cur)
 		qkv = C.ggml_view_2d(ctx, qkvz, i64(cd), i64(T), qkvz.nb[1], 0)
 		z = C.ggml_view_2d(ctx, qkvz, i64(sV*hV), i64(T), qkvz.nb[1], C.ggml_row_size(qkvz._type, i64(cd)))
 	} else {
-		qkv, z = C.ggml_mul_mat(ctx, L.qkv, cur), C.ggml_mul_mat(ctx, L.z, cur)
+		qkv, z = b.mm(L.qkv, cur), b.mm(L.z, cur)
 	}
 	if L.betaAlpha != nil { // one matmul, then the beta rows and the alpha rows
-		ba := C.ggml_mul_mat(ctx, L.betaAlpha, cur)
+		ba := b.mm(L.betaAlpha, cur)
 		es := C.size_t(C.ggml_element_size(ba))
 		beta = C.ggml_view_4d(ctx, ba, 1, i64(hV), i64(T), 1, es, ba.nb[1], ba.nb[1]*C.size_t(T), 0)
 		alpha = C.ggml_view_2d(ctx, ba, i64(hV), i64(T), ba.nb[1], es*C.size_t(hV))
 	} else {
-		beta = C.ggml_reshape_4d(ctx, C.ggml_mul_mat(ctx, L.beta, cur), 1, i64(hV), i64(T), 1)
-		alpha = C.ggml_mul_mat(ctx, L.alpha, cur)
+		beta = C.ggml_reshape_4d(ctx, b.mm(L.beta, cur), 1, i64(hV), i64(T), 1)
+		alpha = b.mm(L.alpha, cur)
 	}
 	beta = C.ggml_sigmoid(ctx, beta)
 	g := C.ggml_mul(ctx, C.ggml_softplus(ctx, C.ggml_add(ctx, alpha, L.dt)), L.a) // -exp(A_log) * softplus
@@ -235,7 +235,7 @@ func (b *builder) deltaNet(i int, L *layer, cur tensor) tensor {
 		gate = C.ggml_sigmoid(ctx, zv)
 	}
 	o := C.ggml_mul(ctx, b.norm(out, L.norm), gate)
-	return C.ggml_mul_mat(ctx, L.out, C.ggml_reshape_2d(ctx, o, i64(sV*hV), i64(T)))
+	return b.mm(L.out, C.ggml_reshape_2d(ctx, o, i64(sV*hV), i64(T)))
 }
 
 // storeCols writes a state's conv history, columns (a chunk with a window): of each lane the n columns of cols, its

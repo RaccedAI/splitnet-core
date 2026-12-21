@@ -103,6 +103,10 @@ func (c *Chunk) loadMTP(path string) error {
 		m.free()
 		return fmt.Errorf("missing tensor %s", bd.missing)
 	}
+	if err := c.bindScales(m.ctx); err != nil {
+		m.free()
+		return err
+	}
 	c.mtp = m
 	c.addCaches(&m.L)
 	log.Printf("ggml: %.2f GB of weights for the MTP head, which drafts for windows of up to %d rows", float64(C.ggml_backend_buffer_get_size(m.buf))/1e9, c.Window())
@@ -130,7 +134,7 @@ func (b *builder) mtpBlock(h, e tensor) tensor {
 	D, hc, T := i64(hp.embd), i64(hp.hc), i64(b.T)
 	hn := C.ggml_mul(ctx, C.ggml_rms_norm(ctx, C.ggml_reshape_3d(ctx, h, D, hc, T), C.float(hp.eps)), C.ggml_reshape_2d(ctx, m.hNorm, D, hc))
 	en := C.ggml_repeat_4d(ctx, C.ggml_reshape_3d(ctx, b.norm(e, m.eNorm), D, 1, T), D, hc, T, 1)
-	res := C.ggml_mul_mat(ctx, m.ehProj, C.ggml_concat(ctx, en, hn, 0)) // per stream: the two side by side, projected
+	res := b.mm(m.ehProj, C.ggml_concat(ctx, en, hn, 0)) // per stream: the two side by side, projected
 	L := &m.L
 	cur, inject := b.hcMix(res, &L.hcAttn, true)
 	res = b.hcCombine(res, b.attention(L.i, L, cur), inject)
@@ -189,7 +193,7 @@ func (b *builder) buildDraft() tensor {
 		b.expand(C.ggml_cpy(ctx, b.rowsOf(flat, g, 1), g.chain))
 	}
 	mixed, _ := b.hcMix(res, &m.head, true)
-	return C.ggml_mul_mat(ctx, m.output, mixed)
+	return b.mm(m.output, mixed)
 }
 
 // Draft guesses, for each of the sessions, the n tokens that follow its token, the one the session's next pass runs

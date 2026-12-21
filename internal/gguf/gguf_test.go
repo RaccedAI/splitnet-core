@@ -147,3 +147,20 @@ func TestFindMTP(t *testing.T) {
 		t.Errorf("two heads, and it took %q", p)
 	}
 }
+
+// TestKeepScales checks that a weight's scale tensors go into the chunk that takes the weight, and no other.
+func TestKeepScales(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		l0, l1 int
+		want   bool
+	}{
+		{"blk.3.ffn_gate_exps.scale", 2, 5, true}, {"blk.3.ffn_gate_exps.input_scale", 2, 5, true}, {"blk.3.ffn_gate_exps.scale", 5, 8, false},
+		{"output.scale", 5, 8, true}, {"output.input_scale", 0, 5, false}, {"token_embd.scale", 0, 2, true}, {"token_embd.scale", 2, 8, false},
+		{"output_hc_down.scale", 5, 8, true}, {"per_layer_token_embd.scale", 0, 2, true}, {"per_layer_token_embd.scale", 2, 8, false},
+	} {
+		if got := Keep(c.name, c.l0, c.l1, 8, false, 1); got != c.want {
+			t.Errorf("layers [%d,%d) keep %s: %v, want %v", c.l0, c.l1, c.name, got, c.want)
+		}
+	}
+}

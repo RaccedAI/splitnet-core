@@ -137,7 +137,7 @@ func (b *builder) build() {
 		}
 		if b.want > 0 {
 			if b.out = b.wanted(x, 1); b.head {
-				b.out = C.ggml_mul_mat(ctx, c.output, b.norm(b.out, c.norm))
+				b.out = b.mm(c.output, b.norm(b.out, c.norm))
 			}
 		}
 	}

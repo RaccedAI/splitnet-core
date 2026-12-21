@@ -1561,5 +1561,57 @@ host's 110 MB/s, $4.03 by the account's credit, a first card included, which its
 given up after three minutes, before the record of 2026-12-08 had been read for that day's limit, and the instance
 destroyed; $15.94 with the rings. NVFP4 weights, which the plan let ride in this session if a GGUF of them existed and
 passed a check, did not: one exists, and ggml 1.2.0 refuses a matrix product on an NVFP4 weight that comes without a
-scale, which the engine does not pass (docs/LEFT-OUT.md). While the card waited for a download, with nothing being
-measured, the engine's `TestWindow` and `TestWindowAhead` ran on it, which is the card of the paragraph above.
+scale, which the engine did not pass that day (it does since 2026-12-21: the block after this one). While the card
+waited for a download, with nothing being measured, the engine's `TestWindow` and `TestWindowAhead` ran on it, which is
+the card of the paragraph above.
+
+**NVFP4 weights for Flash-Next, against Q4_K_M** (2026-12-21, a rented RTX PRO 6000 Blackwell with 96 GB whose host
+holds it to 550 W, beside 16 threads of an EPYC 7543: the requests and the sequence of the block above, splitmeshai as
+the tree stood that day on ggml 1.2.0 built there, one consumer of all 48 layers with no flag but the model's folder,
+the model's MTP head in Q4_0 beside both. Q4_K_M is bartowski's file. NVFP4 is WhiskyAKM's conversion: 808 matrices in
+NVFP4 without scale tensors, so every product takes a scale of 1, the token tables in IQ4_NL, and its 48
+`compress_ratios`, which it has at 0, set to the Q4_K_M file's, so that both attend sparsely alike. Medians):
+
+| | Q4_K_M | NVFP4 |
+|---|---|---|
+| Decode, tokens a second | 207 | 201 |
+| The same prompts' decode rate against Q4_K_M's | | 0.98 |
+| Decode with `-draft 0 -lookup 0`, rounds 1 to 4 | 120 | 112 |
+| The first token of a prompt under 500 tokens | 55 ms | 48 ms |
+| The first token of a prompt of 16,200 tokens | 3.03 s | 2.38 s |
+| A prompt's tokens a second, at 4k and at 16k | 5,629 and 5,334 | 7,240 and 6,785 |
+| Tokens a second over whole requests of the eight short kinds of prompt: 1, 4, 8 clients | 220, 412, 536 | 218, 462, 590 |
+| The same over all 16 kinds of prompt, 1 client | 158 | 162 |
+| From the start of the processes to the first answer | 46 s | 46 s |
+| Weights on the card; most GPU memory in use, MiB | 84.4 GB; 91,096 | 71.2 GB; 78,428 |
+| Watts with 1 and with 8 clients | 423 and 499 | 411 and 427 |
+| Round 1 sent again: the same text | 19 of 19 | 19 of 19 |
+| Answer checks passed: MMLU, HotpotQA, JSON, HumanEval | 9, 10, 12, 11 of 12 | 10, 9, 12, 11 of 12 |
+| The next token that Q4_K_M picks, over 2,710 positions of four prompts | | 72.4% |
+
+ggml-cuda 1.2.0 runs every product on NVFP4 weights on the card, and no op of either model went to the CPU. A token's
+own pass is slower on them: 112 tokens a second for 120 with drafting off, and 0.98 of Q4_K_M's rate on the same
+prompts with it on (0.98 to 0.99; 66.0% of the guesses right for 67.0%). A prompt is read 26 to 29% faster, so a 16k
+document's first token comes after 2.38 s for 3.03, four and eight clients get 462 and 590 tokens a second for 412 and
+536, and the card holds 12,668 MiB less. The gain at a prompt is the card's, not the format's: on NVFP4 weights a
+Blackwell card's batched products round their input to 4 bits as well, with instructions it has for that, and the
+engine asks for no other precision. With 8-bit inputs (`GGML_CUDA_MMQ_PREC=q8`, rounds 1 to 4) the same file reads a
+prompt at 5,091 and 4,887 tokens a second, 9% below Q4_K_M, and decodes at 197.
+
+What it costs is the answer's fidelity, which the checks of 12 items a kind do not see. The NVFP4 file picks Q4_K_M's
+next token in 72.4% of 2,710 positions, and in 75.3% with 8-bit inputs; after a prompt of 2,400 tokens the two files'
+distributions are 1.54 nats apart (0.77). Q4_K_M is a quantization too, so the measure was given a scale on
+Qwen3.5-0.8B, whose unquantized file was put on the same card: against it Q8_0 agrees in 98.4% of the same positions,
+Q6_K in 96.4, Q5_K_M in 94.5, Q4_K_M in 90.2, Q4_0 in 85.3, Q3_K_M in 79.9 and Q2_K in 62.9, and NVFP4 as ggml's
+quantizer rounds it in 74.0 without scales (78.1 with 8-bit inputs) and in 77.4 with a scale a matrix (83.6). A
+conversion made that way stands between Q2_K and Q4_0, not beside Q4_K_M. The file is that: two of its tensors are,
+block for block, ggml's own rounding of the values the Q4_K_M file keeps in BF16. A second conversion,
+CompiledThoughts's (the routed experts in NVFP4 with a scale an expert, everything else Q8_0, 127.8 GB, 73.4 GB of it
+on the card), was put in its place for four rounds: it picks Q4_K_M's token in 82.8% of the positions (83.7), reads a
+prompt at 6,176 and 5,938 tokens a second, 11% above Q4_K_M, and decodes at 208 for 207 (113 with drafting off).
+
+One host, one morning, one run of each: 69 minutes at $1.507 an hour and 357 GB of downloads, $2.71 by the account's
+credit, the instance destroyed. Not run: the conversion as published, which attends densely at every length; its own
+MTP head; NVFP4 with `-gpu-weights` or on a ring; a card without the 4-bit instructions; and a calibrated NVFP4 file
+against the unquantized model, which is what would say whether the format, and not this rounding of it, can stand
+beside Q4_K_M. The engine's NVFP4 tests ran on the card as well (docs/LEFT-OUT.md).
