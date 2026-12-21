@@ -84,6 +84,12 @@ func main() {
 		"answered beside this one these guesses are no more than the MTP head's would be (-draft-beside), since every session of a pass "+
 		"runs as many rows as the longest window in it, and none without a head (default 7 on a consumer that loads its weights; "+
 		"-lookup 0 turns these guesses off, and with -draft 0 beside it a consumer keeps no rows pending)")
+	ahead := flag.Int("draft-ahead", 0, "-lookup: windows of further guesses sent behind a token's own, 0 or 1 (default 0: none). After a run of "+
+		"16 tokens that stood before, where an answer copies its prompt, the consumer with the output layer then sends a second window of "+
+		"guesses right behind the first, without waiting for the first to come round, and the consumers before it run it at once, from a "+
+		"copy of the session's state that they go back to when the first window was not right to its end. It pays on a ring, where a "+
+		"window is a trip round it. Every consumer of a session's path needs the flag, as with -draft: those before the one with "+
+		"the output layer each hold room for that copy, as large as a mark, for every session of such a path")
 	flag.BoolVar(&o.Watch, "expert-stats", false, "count every router pick for the web UI's MoE screen also when every routed expert is on "+
 		"the GPU: each layer's picks are then read back from it, which costs about as much per token as -gpu-weights' own stops do (with "+
 		"-gpu-weights the picks are counted anyway)")
@@ -123,6 +129,8 @@ func main() {
 		log.Fatalf("-draft takes 0 to %d, on a consumer that loads its weights; -mtp goes with it, and -draft-beside is not negative", ggml.MaxWindow-1)
 	case *lookup < 0 || *lookup >= ggml.MaxWindow, *lookup > 0 && *seedOnly:
 		log.Fatalf("-lookup takes 0 to %d, on a consumer that loads its weights", ggml.MaxWindow-1)
+	case *ahead < 0 || *ahead > 1, *ahead > 0 && *lookup == 0:
+		log.Fatal("-draft-ahead takes 0 or 1, and goes with -lookup: its windows are of the guesses that one looks up")
 	}
 	if *draft > 0 && !draftSet {
 		log.Printf("-draft %d by default: the model's MTP head is beside it (-draft 0 turns its guesses off)", *draft)
@@ -172,7 +180,8 @@ func main() {
 	cfg := consumer.Config{Engine: l.eng, Info: l.info, Files: l.files, MaxSessions: *maxSessions, KeepSessions: *keepSessions, SessionIdle: sessionIdle,
 		MaxPos: l.maxPos, MaxKVBytes: maxKV, Pass: ownPass, MaxBatch: *batch, BatchWait: *batchWait, PassTimeout: passTimeout,
 		Window: l.window, Draft: min(*draft, max(l.window-1, 0)), DraftBeside: *beside, Lookup: min(*lookup, max(l.window-1, 0)), LookupMin: lookupMin, LookupSure: lookupSure,
-		Mix: l.maxRows == 0, PromptHold: *promptHold, PromptRows: *promptRows,
+		DraftAhead: *ahead,
+		Mix:        l.maxRows == 0, PromptHold: *promptHold, PromptRows: *promptRows,
 		OnHang: func(d time.Duration) {
 			log.Fatalf("an engine pass has run for %v: the device hangs; exiting, to be restarted", d)
 		}}

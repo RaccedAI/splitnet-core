@@ -105,7 +105,7 @@ One token's trip round the ring of consumers:
 | `cached` | On a session's first step: the prompt tokens a kept session already held |
 | `token`, `piece` | The sampled id and its text |
 | `step_ns` | The time from the token before, on the last consumer's clock |
-| `hops` | One per stage and pass, 4096 at most: `chunk` (the stage's place on the path), `consumer`, `layers`, `pos`, `t` (tokens), `in_bytes` and `out_bytes` as sent, `ns` at the stage, `compute_ns` of it in the engine, `link_ns` from the stage before (two machines' clocks: only its sum round the ring is exact), `ping_ns` (the round trip of that edge, when known), `direct` (the frame came over the consumers' UDP link, not through the bridge) |
+| `hops` | One per stage and pass, 4096 at most: `chunk` (the stage's place on the path), `consumer`, `layers`, `pos`, `t` (tokens), `in_bytes` and `out_bytes` as sent, `ns` at the stage, `compute_ns` of it in the engine, `link_ns` from the stage before (two machines' clocks: only its sum round the ring is exact), `ping_ns` (the round trip of that edge, when known), `direct` (the frame came over the consumers' UDP link, not through the bridge). A pass of a prompt that the first stage started by itself, with several under way, has `link_ns` 0 and `direct` false: no frame brought it |
 
 ### Tokens
 
@@ -147,7 +147,7 @@ handshake without an `Origin` is no browser's, and is taken like any request of 
 **Thinking.** With thinking on, the reasoning comes as `reasoning_content` and the rest as `content`. Stop strings are
 looked for in the content only.
 
-**Replay.** A session lost on the way (a consumer left, or nothing moved for the bridge's `-stall`) is started again
+**Replay.** A session lost on the way (a consumer left, nothing moved for the bridge's `-stall`, or a bridge had no room for one of its frames) is started again
 from the prompt and the tokens already sampled, in the same response: up to three times, after 1, 2 and 4 s. The
 client sees a pause, and `attempt` in the trace. Only after that is it a `session_lost`.
 

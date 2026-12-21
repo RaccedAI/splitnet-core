@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	// warmEvery is how often a warm frame goes along each relayed edge. A TCP sender that was idle for a round trip
-	// or so starts over with a small window, which costs a large frame several round trips; a session's steps are
-	// further apart than that.
+	// warmEvery is how often a warm frame goes along each relayed edge, while nothing waits in the connection's queue.
+	// A TCP sender that was idle for a round trip or so starts over with a small window, which costs a large frame
+	// several round trips; a session's steps are further apart than that.
 	warmEvery = 100 * time.Millisecond
 	// keepEvery is how often the links are told which of them the sessions still need.
 	keepEvery = 10 * time.Second
@@ -34,7 +34,11 @@ func (c *Consumer) send(st *stage, f *wire.Frame) error {
 	b := f.Append(make([]byte, 0, f.Size()))
 	succ := st.a.Succ
 	relay := func() error {
-		return st.conn.SendWait(st.ctx, &wire.Msg{To: succ, Relay: &wire.Relay{Session: f.Session, Frame: b}})
+		m := &wire.Msg{To: succ, Relay: &wire.Relay{Session: f.Session, Frame: b}}
+		if len(b) > mesh.MaxMsg { // a pass of a prompt: the next one waits here, not in the connection's queue
+			return st.conn.SendAlone(st.ctx, m)
+		}
+		return st.conn.SendWait(st.ctx, m)
 	}
 	switch {
 	case c.mesh == nil || len(b) > mesh.MaxMsg || !c.mesh.Up(succ):
@@ -43,7 +47,7 @@ func (c *Consumer) send(st *stage, f *wire.Frame) error {
 		go c.mesh.Send(st.ctx, succ, b)
 		return relay()
 	}
-	go func() { // the stage does not wait for the link: its next frame only comes once this one has arrived
+	go func() { // the stage does not wait for the link: its next frame comes once this one has arrived, or is one that the stage after holds for its turn
 		if c.mesh.Send(st.ctx, succ, b) != nil && st.ctx.Err() == nil {
 			relay()
 		}
@@ -53,7 +57,7 @@ func (c *Consumer) send(st *stage, f *wire.Frame) error {
 
 // upkeep looks after the consumer's edges for as long as a bridge connection lasts: it tells the bridge how the socket
 // of the direct links can be reached and what their round trips are, keeps the links the sessions need, and sends a
-// warm frame along every edge that is relayed.
+// warm frame along every edge that is relayed, when the connection has nothing else to write.
 func (c *Consumer) upkeep(wc *wire.Conn, conn net.Conn) {
 	if c.mesh != nil {
 		go c.announce(wc, conn)
@@ -76,7 +80,7 @@ func (c *Consumer) upkeep(wc *wire.Conn, conn net.Conn) {
 		}
 		c.mu.Unlock()
 		for to, session := range succ {
-			if c.mesh == nil || !c.mesh.Up(to) {
+			if (c.mesh == nil || !c.mesh.Up(to)) && wc.Queued() == 0 { // a connection with frames to write is warm
 				f := wire.Frame{Kind: wire.KindWarm, Session: session}
 				wc.Offer(&wire.Msg{To: to, Relay: &wire.Relay{Session: session, Frame: f.Append(nil)}})
 			}

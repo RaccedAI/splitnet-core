@@ -48,18 +48,33 @@ already. At `-max-sessions` it answers `Busy`, and the bridge tries another cons
 ## A session
 
 The stages of a session are a ring: each takes frames from its `Pred` and sends to its `Succ`, and the `Succ` of the
-last stage, the head, is the first. One frame is under way per session at any time.
+last stage, the head, is the first. A stage runs its session's frames one at a time, in the order of their positions.
+One frame is under way per session, but for a prompt's passes (Passes under way) and a window sent ahead (Windows
+ahead).
 
 | Stage | Takes | Sends |
 |---|---|---|
 | First (it has layer 0) | Token ids: the prompt from the bridge, then each sampled token from the head | The hidden states of one pass |
 | Between | Hidden states | Hidden states |
-| Head (it has the last layer) | Hidden states | After a pass that is not the prompt's last: `Progress` to the bridge and `next` to the first stage. Else it samples: `Token` to the bridge, and the token to the first stage, with its guesses of the next ones when it drafts |
+| Head (it has the last layer) | Hidden states | After a pass that is not the prompt's last: `Progress` to the bridge and `next` to the first stage, with the position after the pass. Else it samples: `Token` to the bridge, and the token to the first stage, with its guesses of the next ones when it drafts |
 
 - **Passes.** The first stage cuts the tokens it holds into passes of at most `Assign.Pass`. A pass holds one of
   `Assign.Marks` and `Assign.Prefix` at most: it ends at the first of two. Without `Assign.Inner`, a first stage that
   is not the whole path ends a pass at every mark, as every first stage did before stages marked inside a pass. The pass
-  that takes the last token it holds is flagged last. On `next` it runs the next one.
+  that takes the last token it holds is flagged last. On `next` it runs the next one, unless it has already.
+- **Passes under way.** With `Assign.Ahead` above 1, a first stage runs the next pass of a prompt as soon as it has
+  handed one on, while fewer than that many of its passes are unanswered and no other session of its consumer is
+  mid-answer (Holding a prompt; with `-prompt-hold 0` it does not ask). Beside such a session it has one pass under
+  way, as with `Assign.Ahead` 1: those under way when the session began to answer come round first, and the next one
+  starts on the `next` of the last of them. `next` at a position answers the passes
+  that end there or before, a copy of it none, and the head's token all of them; a `next` for a position the stage
+  has not reached fails the session. The consumer's first stages also keep what they have under way together under
+  56 MiB of frames when one of them runs a pass so, by the size of its last frame; a session's only pass under way is
+  not asked. So the stages work at the same time, and the frames of a prompt, which take the relay, cross it one
+  behind the other. A stage hands its bridge a frame of more than 64 KiB only when no other frame or file piece of
+  that size waits in that connection's queue or is being written, and frames that wait for that go in the order they
+  came: the connection's other messages wait behind one such frame, and the frame behind the smaller ones that were
+  there before it, as when one pass was under way. With `Assign.Ahead` 0 or 1, one pass is under way at a time.
 - **Holding a prompt.** While another session of its consumer is mid-answer, a first stage cuts a prompt into passes of
   the consumer's hold rows at most, so that the other session's next token waits about `-prompt-hold` for a pass, not as
   long as a pass of `Assign.Pass` takes. The hold is 128 rows at first and `-prompt-rows` at least: the consumer takes a
@@ -71,7 +86,10 @@ last stage, the head, is the first. One frame is under way per session at any ti
   turn.
 - **Positions.** A stage counts the rows it has run, and every frame says the position of its first row; the head's
   `next` and its token say the position after the pass. A frame behind the stage's position is a copy of one it has
-  had, and is dropped, unless it starts inside a window (below). A frame ahead of it fails the session.
+  had, and is dropped, unless it starts inside a window (below). A frame ahead of it is held until the frames before
+  it have run: with several passes under way, a small one comes over a link while a large one before it is still on
+  the relay. A stage holds 8 frames so, and one more fails the session; a copy of one it holds is dropped. A consumer
+  says in bit 5 of its `Encs` that it holds such frames, and one older than that fails the session on the first.
 - **Windows.** With `Assign.Window` above 0, a pass of 2 to that many rows that holds no mark is a window: its rows
   are pending. The frame after it may start at any position past the window's first row. One that starts before the
   window's end says that only the rows before it count: the stage goes on from there, as if the rows from there on had
@@ -96,6 +114,26 @@ last stage, the head, is the first. One frame is under way per session at any ti
   after a run of 16 tokens instead of the engine's guesses, after a run of 6 where the engine makes none. A head that
   is the first stage keeps the session's tokens for it. While another session of its consumer is mid-answer these are
   no more guesses than the engine's then, and none where no engine guesses.
+- **Windows ahead.** With `Assign.Spec`, a head whose looked-up guesses are more than a window holds (after a run of
+  16 tokens it asks for as many again as the first window has rows, as far as the tokens and positions left hold
+  them, 2 at least, and not while another session of its consumer is mid-answer) sends them as a second frame of
+  token ids right behind the first, with the flag `ahead`: at the position where the first window ends, on the guess
+  that every row of that one is right. A stage before the head keeps a copy of the session's state before it runs
+  such a window, in place of the copy before, in room it takes with the session's first pass, so that no window runs
+  ahead without a way back; a head runs it like any window, when its turn comes. When the first
+  window comes round right to its last row and the pick after it is the second's first token, the head sends nothing:
+  the second window is under way with that token in it, and its rows are picked for when it comes. Else the head
+  takes rows back, and the second window counts for nothing.
+- **Turns.** A head that sends windows ahead counts its turns in every frame it sends, modulo 64, from 0: one more
+  each time it takes rows back, of the window it had or of the one behind it. Every stage sends on the turn and the
+  `ahead` flag of the frame it ran, and says in bit 4 of its `Encs` that it follows them. A frame of the stage's own
+  turn goes by its position, as above. The first frame of the next turn, one without `ahead`, says that the rows from
+  its position on never counted: it may start past the first row of the stage's last pass, when that was a window, up
+  to the stage's position, and behind a window that ran ahead also among the rows of the window before that one, past
+  its first; the stage then first puts back the state it kept, where the frame starts before the window that ran
+  ahead. Such a frame that starts anywhere else is dropped. A frame of a turn up to 31 after the stage's own that is
+  not that first frame is held, as a frame ahead of its position is; one of a turn before is dropped, by the head
+  too, which runs nothing for it. A head that sends no windows ahead counts no turns, and its frames are of turn 0.
 - **Runs.** Every frame carries its `Assign.Run`. A stage drops the frames of another run: late ones, from before a
   continue.
 - **Senders.** A stage takes frames from its `Pred` only. The first stage also takes token ids that come with no
@@ -108,7 +146,9 @@ last stage, the head, is the first. One frame is under way per session at any ti
   `End`.
 - **Failing.** A stage that cannot go on tells the bridge `Fail{Session, Err}` and forgets the session: a frame it did
   not expect, a token id outside the vocabulary, a payload that is not `T` rows, a position past `-max-pos`, a pass
-  over the memory budget, or more than 8 frames waiting for it.
+  over the memory budget, more than 32 frames waiting for it, more than 8 held for their turn, or, on a path with
+  `Assign.Spec`, no room in the memory budget for the copy of its state that a stage before the head keeps (Windows
+  ahead).
 
 A consumer with every layer is first stage and head at once, and hands its frames to itself.
 
@@ -121,7 +161,7 @@ What stages hand each other, in the same bytes over a link and through the bridg
 | 0 | u8 | Version: 1 |
 | 1 | u8 | Kind: 0 tokens, 1 hidden, 2 next, 3 warm |
 | 2 | u8 | Encoding of the payload: 0 raw, and for hidden states also 1 deflate, 2 fp4 |
-| 3 | u8 | Flags. Bit 0: last, the head samples after this pass. The other bits are 0 |
+| 3 | u8 | Flags. Bit 0: last, the head samples after this pass. Bits 1 to 6: the head's turn. Bit 7: ahead, a window sent before the one before it came round (Windows ahead, Turns) |
 | 4 | u64 | Session |
 | 12 | u32 | Position of the first row |
 | 16 | u32 | T: rows |
@@ -134,21 +174,25 @@ A frame is at most 8 MiB and has at most 4096 rows (65536 of token ids); of hidd
 in its encoding, with 4096 bytes left for the header and the hop records: an FP4 row has one length, and a raw or a
 deflated one counts as raw. A consumer from before the count went by encoding takes no more rows than fit raw, whatever
 the encoding: bit 7 of the `Encs` in its `Info` is not set, and the bridge keeps a session's passes to what the stage
-that reads them takes. Bit 6 says that a consumer marks at a row inside a pass. A frame that does not parse (another
-version, kind, encoding or flag, a length that does not add up) is dropped without a `Fail`, and its session stalls.
+that reads them takes. Bit 6 says that a consumer marks at a row inside a pass, bit 5 that it holds a frame that
+comes ahead of its position, and bit 4 that it follows a head's turns and runs a window ahead. A frame that does not
+parse (another version, kind or encoding, a length that does not add up) is dropped without a `Fail`, and its session
+stalls. A consumer from before the turn and `ahead` bits drops a frame that sets one, so a head sets them only with
+`Assign.Spec`.
 
 | Kind | Payload | |
 |---|---|---|
 | Tokens | T ids, i32 each | For the first stage: the prompt, a sampled token, or one with the head's guesses after it. From the bridge to a head that drafts: the prompt, to read |
 | Hidden | T rows of `Info.Hidden` floats, encoded | From a stage to the next |
-| Next | None | From the head to the first stage: the pass went through |
-| Warm | None | No meaning. Sent every 100 ms along an edge that is relayed, so that the TCP connections on the way keep their windows open. The receiver drops it |
+| Next | None | From the head to the first stage: the passes up to its position went through |
+| Warm | None | No meaning. Sent every 100 ms along an edge that is relayed, while nothing waits in the sender's queue to its bridge, so that the TCP connections on the way keep their windows open. A bridge passes it on only to a connection with nothing queued. The receiver drops it |
 
 **Hop records.** Every stage before the head appends 42 bytes to the frame it sends on. The head adds its own and
 reports them to the bridge in `Token.Hops`: those of the passes since the token before, the first 4096 of them. A
 record is: u8 stage index, u8 whether the frame came over a link, u32 position, u32 rows, u32 bytes in, u32 bytes out,
 then three i64 of that consumer's clock in nanoseconds: the frame arrived, the engine pass began, the result was
-handed on.
+handed on. A pass that the first stage starts by itself (Passes under way) has no frame that brought it: its record
+says that it arrived when the stage started it, and not over a link.
 
 **Encodings.** A stage sends hidden states as its `Assign.Enc` says, and reads whichever a frame says it is in.
 
@@ -223,7 +267,8 @@ one at once, a changed one every 2 s.
   are, and where its prefix mark is (0: it has none). So the stages of a session that was stopped in the middle of a
   step can be at different positions. A stage whose last pass was a window keeps its state at `Keep.Pos`, where the
   bridge counts the session's tokens to end, when that lies among the window's rows or right before them: the head kept
-  some of those rows, and may not have said so yet.
+  some of those rows, and may not have said so yet. Behind a window that ran ahead that may also be a row of the
+  window before it: the stage then puts back the state it kept before the window ahead, and goes from there.
 - **Continue.** An `Assign` with `At` for a session the consumer keeps: the stage puts its mark at `At` back, or stays
   as it is when its state is at `At`, drops the marks past `At`, the prefix mark too, and only then answers `Assigned`.
   It never goes back to the prefix mark: what starts there is a copy. A `Prefix` past `At` is marked on the way, as on
@@ -287,4 +332,7 @@ the way in for one. What a browser lacks sets it apart:
 | Rows of a pass it keeps pending, and guesses a head sends with a token | `-draft` | 3 where the model's `mtp-*.gguf` is beside it, else 0: none. With `-draft n`, n+1 rows and n guesses, 7 at most |
 | Guesses a head sends from the session's own tokens, where its last ones stood before | `-lookup` | 7; 0: none. With `-lookup n`, up to n guesses, 7 at most, after a run of 16 tokens, or of 6 where the MTP head makes no guesses; the rows a pass keeps pending are the larger of `-draft` and `-lookup`, and one more. While another session is mid-answer: as many as the MTP head's then |
 | Guesses a head sends while another session of its consumer is mid-answer | `-draft-beside` | as many as `-draft` on a CUDA device, else 1; never more than `-draft` |
+| Windows of looked-up guesses a head sends behind one that has not come round, and copies of a session's state a stage before a head keeps for them | `-draft-ahead` | 0: none; 1 at most. The copy is as large as a mark and counts toward `-max-kv-bytes` from the session's first pass on, on a path where the head may send such windows: a session without room for it fails as one that is too large |
+| Passes of a prompt a first stage has under way | the bridge's `-ahead` | `Assign.Ahead`, 8 at most; and 56 MiB of frames for all sessions it is the first stage of, beyond each one's first |
+| Frames held ahead of a stage's position or turn; frames waiting for a stage | | 8; 32 |
 | An engine pass | | 5 min, then the process exits: the device hangs |

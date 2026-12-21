@@ -23,7 +23,11 @@ var errTooLarge = errors.New("session too large for this consumer's memory budge
 // what the pass gives (Request.Quiet). window leaves the rows pending (Request.Window), rows asks the head for every
 // row's candidates, and ids are the rows' tokens where the engine drafts and x is all the pass brings. A pass at a
 // position before the session's own rolls the session back to it first, which the engine takes among the rows its
-// last pass left pending.
+// last pass left pending. save has the engine keep the session's state as it is before the pass (Saver), for a window
+// that runs ahead of the one before it being settled; back > 0 is the position of such a state to put back first, for
+// a pass that goes on from a row of the window before that one. reserve says the session is one that may get such a
+// window: the room for that state is taken with its first pass, within the memory budget, so that no window ahead
+// ever runs without a way back.
 type pass struct {
 	session  uint64
 	pos, T   int
@@ -38,6 +42,9 @@ type pass struct {
 	window   bool
 	rows     bool
 	ids      []int32
+	save     bool
+	back     int
+	reserve  bool
 }
 
 // job is one call queued for the worker: a pass, (free) the release of pass.session, (draft) a head's guesses for
@@ -373,6 +380,8 @@ func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
 		return nil, fmt.Errorf("unknown session %x at pos %d", p.session, p.pos)
 	case e.kept:
 		return nil, fmt.Errorf("session %x is kept, not running", p.session)
+	case p.back > 0 && restore(eng, e.s, p.back) != nil: // nor is the state from before its window ahead there
+		return nil, fmt.Errorf("session %x: no way back to pos %d: nothing is kept of it at %d", p.session, p.pos, p.back)
 	case e.s.Pos() != p.pos && eng.Rollback(e.s, p.pos) != nil: // not behind rows it left pending either
 		return nil, fmt.Errorf("session %x: expected pos %d, got %d", p.session, e.s.Pos(), p.pos)
 	}
@@ -398,12 +407,39 @@ func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
 	} else {
 		tab.touch(e)
 	}
+	// A session that may get a window ahead holds room for the state it keeps before one, from its first pass on: a
+	// copy of its state, which the budget counts as it counts the session. So a session without room for it fails
+	// here, as one that is too large, and not in the middle of an answer for want of a way back.
+	if sv, ok := eng.(Saver); ok && (p.reserve || p.save) {
+		if extra := sv.SaveBytes(e.s); extra > 0 {
+			if !tab.fit(tab.bytes()+adding+more, extra, w.c.cfg.MaxKVBytes, 0) {
+				return nil, fmt.Errorf("%w: session %x at pos %d needs %d bytes for the state it keeps before a window ahead", errTooLarge, p.session, p.pos, extra)
+			}
+			if err := sv.Reserve(e.s); err != nil {
+				return nil, fmt.Errorf("session %x: no room for the state it keeps before a window ahead: %w", p.session, err)
+			}
+		}
+		if p.save {
+			if err := sv.Save(e.s); err != nil {
+				return nil, fmt.Errorf("session %x: its state before a window ahead: %w", p.session, err)
+			}
+		}
+	}
 	r := &Request{Session: e.s, Tokens: p.tokens, X: p.x, T: p.T, Head: p.head, MaxToken: p.maxToken, MarkAt: p.mark,
 		Window: p.window, IDs: p.ids, Quiet: p.quiet}
 	if p.head {
 		r.TopK, r.Rows = p.topK, p.rows // candidates only come from the head
 	}
 	return r, nil
+}
+
+// restore puts back the state the engine kept of s at pos (Saver), or says why it cannot.
+func restore(eng Engine, s Session, pos int) error {
+	sv, ok := eng.(Saver)
+	if !ok {
+		return errors.New("the engine keeps no state to go back to")
+	}
+	return sv.Restore(s, pos)
 }
 
 // fork starts the session id as a copy of the session from, running or kept, at its prefix mark, which must be at at

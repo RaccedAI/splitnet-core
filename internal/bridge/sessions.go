@@ -328,6 +328,30 @@ func windowFor(path []*node) int {
 	return max(w, 0)
 }
 
+// aheadFor is how many passes of a prompt the first stage of path may have under way at once (wire.Assign.Ahead): the
+// bridge's setting, or as many as the path has stages when it has none, so that each stage can have one; and one at a
+// time, as before, on a path of one consumer and on one with a stage that ends a session on a frame that comes before
+// its turn (wire.EncAhead), as a consumer older than this does.
+func (b *Bridge) aheadFor(path []*node) int {
+	if len(path) < 2 || slices.ContainsFunc(path, func(n *node) bool { return n.info.Encs>>wire.EncAhead&1 == 0 }) {
+		return 0
+	}
+	ahead := b.cfg.Ahead
+	if ahead <= 0 {
+		ahead = len(path)
+	}
+	return min(ahead, wire.MaxAhead)
+}
+
+// specFor says whether a head on path may send a window ahead of the one before it being settled (wire.Assign.Spec):
+// 1 on a path of several stages that all keep rows pending and all say wire.EncSpec, else 0.
+func specFor(path []*node) int {
+	if len(path) < 2 || windowFor(path) == 0 || slices.ContainsFunc(path, func(n *node) bool { return n.info.Encs>>wire.EncSpec&1 == 0 }) {
+		return 0
+	}
+	return 1
+}
+
 // encFor is how a stage encodes the hidden states it sends to next: the bridge's setting, or raw when next does not
 // say it reads that, as a consumer older than the encodings does not. An older stage sends raw whatever it is told.
 func (b *Bridge) encFor(next *node) uint8 {
@@ -350,10 +374,11 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 	r.mu.Lock()
 	answers, gen, prefix := r.answers, r.gen, r.prefix
 	r.mu.Unlock()
-	n, pass, window := len(r.path), b.passFor(r.path), windowFor(r.path)
+	n, pass, window, ahead := len(r.path), b.passFor(r.path), windowFor(r.path), b.aheadFor(r.path)
 	for i, st := range r.path {
 		as := &wire.Assign{Session: r.id, Index: i, Pred: ids[(i+n-1)%n], Succ: ids[(i+1)%n], First: i == 0, Head: i == n-1, Pass: pass,
-			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Inner: innerFor(r.path), Run: gen, Window: window, From: a.From, Prefix: prefix}
+			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Inner: innerFor(r.path), Run: gen, Window: window, From: a.From, Prefix: prefix,
+			Ahead: ahead, Spec: specFor(r.path)}
 		if as.Head {
 			s := a.Sampling
 			as.Sampling = &s

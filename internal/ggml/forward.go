@@ -116,6 +116,9 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 		s, g := ln.S, ln.g
 		before, toks := s.pleTail, ln.filled(ln.Tokens)
 		s.pos += g.T
+		if s.spare.live > 0 { // what Save kept is good for the pass after this one, when this is the one it was for
+			s.spare.live--
+		}
 		if b.pleEmb != nil {
 			tail := func(tokens []int32) []int32 { // the n-gram hash's tokens once the session has run these too
 				all := append(slices.Clone(before), tokens...)

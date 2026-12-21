@@ -48,6 +48,8 @@ type echoEngine struct {
 	delay  time.Duration
 	memory bool
 
+	saves, restores atomic.Int32 // states kept for a window ahead (Save), and those put back
+
 	mu    sync.Mutex
 	steer wire.Steer // the steering it was last given: its routed experts are its report's only
 }
@@ -76,6 +78,47 @@ type echoSession struct {
 	mu       sync.Mutex
 	pos, run int
 	runs     []int // after a pass that left its rows pending: its running value before the pass and after each row
+	spare    struct {
+		live, pos, run int // live: the passes it is still good for, as an engine's is for the two after Save
+		runs           []int
+	}
+}
+
+// Reserve, Save, Restore, Saved and SaveBytes make the engine a consumer's Saver: the session as it is, good for its
+// next two passes.
+func (e *echoEngine) Reserve(cons.Session) error { return nil }
+
+func (e *echoEngine) Save(s cons.Session) error {
+	es := s.(*echoSession)
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	es.spare.live, es.spare.pos, es.spare.run, es.spare.runs = 2, es.pos, es.run, slices.Clone(es.runs)
+	e.saves.Add(1)
+	return nil
+}
+
+func (e *echoEngine) Restore(s cons.Session, pos int) error {
+	es := s.(*echoSession)
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	if es.spare.live == 0 || es.spare.pos != pos {
+		return errors.New("echo: nothing is kept from that position")
+	}
+	es.pos, es.run, es.runs, es.spare.live = es.spare.pos, es.spare.run, es.spare.runs, 0
+	e.restores.Add(1)
+	return nil
+}
+
+func (e *echoEngine) SaveBytes(cons.Session) int64 { return 0 }
+
+func (e *echoEngine) Saved(s cons.Session) int {
+	es := s.(*echoSession)
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	if es.spare.live > 0 {
+		return es.spare.pos
+	}
+	return 0
 }
 
 // Rollback takes a position among the rows the session's last pass left pending, or the one before them.
@@ -135,7 +178,7 @@ func (e *echoEngine) Rewind(s cons.Session, m cons.Mark) error {
 	if em.s != es || em.pos > es.pos {
 		return errors.New("echo: a mark of another session, or past this one's position")
 	}
-	es.pos, es.run = em.pos, em.run
+	es.pos, es.run, es.spare.live = em.pos, em.run, 0
 	return nil
 }
 
@@ -169,6 +212,7 @@ func (e *echoEngine) Forward(batch []*cons.Request) error {
 		s.mu.Lock()
 		start := s.pos
 		s.pos += r.T
+		s.spare.live = max(s.spare.live-1, 0)
 		runs := make([]int, 1, r.T+1)
 		runs[0] = s.run
 		if r.MarkAt > 0 && !e.memory {
@@ -334,6 +378,7 @@ func (n *network) key(name string, role auth.Role) ed25519.PrivateKey {
 // proc is one consumer process of the network.
 type proc struct {
 	c     *cons.Consumer
+	eng   *echoEngine
 	key   ed25519.PrivateKey
 	stop  context.CancelFunc
 	done  chan error
@@ -402,7 +447,7 @@ func (n *network) startConsumer(name string, l0, l1 int, opts ...consumerOpt) *p
 	if err != nil {
 		n.t.Fatal(err)
 	}
-	p := &proc{c: c, key: n.key(name, role), done: make(chan error, 1)}
+	p := &proc{c: c, eng: eng, key: n.key(name, role), done: make(chan error, 1)}
 	ctx, cancel := context.WithCancel(n.ctx)
 	p.stop = cancel
 	n.t.Cleanup(func() { cancel(); c.CloseLinks() })

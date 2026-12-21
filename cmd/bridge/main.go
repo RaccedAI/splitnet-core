@@ -31,6 +31,9 @@ func main() {
 		"stage that hands hidden states on (-hidden): a model on one consumer hands on none")
 	hidden := flag.String("hidden", "fp4", "how the stages of a session send each other hidden states: fp4 (4-bit floats, about a seventh of "+
 		"the bytes: the output changes a little), deflate (float32, compressed: about a sixth smaller and the same values) or raw (float32 as they are)")
+	ahead := flag.Int("ahead", 0, "passes of one prompt under way at once on a path of several consumers: the first runs the next pass "+
+		"as soon as it has handed one on, so the consumers work at the same time and a prompt's passes cross the relay one behind the "+
+		"other (default 0: as many as the path has consumers, 8 at most; 1: one at a time, each after the one before has been round)")
 	maxHandshakes := flag.Int("max-handshakes", 32, "concurrent admissions (and 4 per address)")
 	maxRequests := flag.Int("max-requests", 64, "pending connection requests kept")
 	stall := flag.Duration("stall", 2*time.Minute, "a session without a token or a pass of its prompt for this long counts as lost")
@@ -52,6 +55,9 @@ func main() {
 	if !ok {
 		log.Fatalf("-hidden %s: it takes raw, deflate or fp4", *hidden)
 	}
+	if *ahead < 0 || *ahead > wire.MaxAhead {
+		log.Fatalf("-ahead %d: it takes 0 to %d", *ahead, wire.MaxAhead)
+	}
 	key, err := auth.LoadKey(*keyFile)
 	if err != nil {
 		log.Fatal(err)
@@ -61,7 +67,7 @@ func main() {
 		return
 	}
 	log.Printf("bridge key %s (from %s, pinned by peers on first contact); admitting it and the keys listed in %s", auth.Public(key), *keyFile, *authorized)
-	b, err := bridge.New(bridge.Config{Key: key, Authorized: auth.NewAuthorized(*authorized), Known: auth.KnownBridges(*keyFile), Pass: *pass, Enc: enc,
+	b, err := bridge.New(bridge.Config{Key: key, Authorized: auth.NewAuthorized(*authorized), Known: auth.KnownBridges(*keyFile), Pass: *pass, Enc: enc, Ahead: *ahead,
 		MaxHandshakes: *maxHandshakes, MaxRequests: *maxRequests, Stall: *stall, SessionIdle: *sessionIdle})
 	if err != nil {
 		log.Fatal(err)

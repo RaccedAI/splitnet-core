@@ -380,9 +380,28 @@ func TestLookupBeside(t *testing.T) {
 		}
 		st := newStage(cons, nil, wire.Assign{First: true, Head: true, Pass: 8, Window: 8, Sampling: &wire.Sampling{MaxNew: 100}})
 		cons.answering.Store(c.others)
-		if head, look := st.drafts(10); head != c.head || look != c.look {
+		if head, look, more := st.drafts(10); head != c.head || look != c.look || more != 0 {
 			t.Errorf("beside %d sessions mid-answer with DraftBeside %d, engine %T: %d guesses of the engine's and %d looked up, want %d and %d",
 				c.others, c.beside, c.eng, head, look, c.head, c.look)
+		}
+	}
+	// A window of further guesses behind the first: on a path that takes one, alone, as many rows as the first has, and
+	// no more than the tokens left to generate hold.
+	for _, c := range []struct {
+		spec, ahead int
+		others      int32
+		maxNew      int
+		more        int
+	}{{1, 1, 0, 100, 8}, {0, 1, 0, 100, 0}, {1, 0, 0, 100, 0}, {1, 1, 1, 100, 0}, {1, 1, 0, 13, 5}, {1, 1, 0, 10, 2}, {1, 1, 0, 9, 0}, {1, 1, 0, 5, 0}} {
+		cons, err := New(Config{Engine: &fakeEngine{}, Info: fakeInfo(16, 24), MaxPos: 1 << 16, Window: 8, Lookup: 7, DraftAhead: c.ahead, Mix: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := newStage(cons, nil, wire.Assign{Head: true, Pass: 8, Window: 8, Spec: c.spec, Sampling: &wire.Sampling{MaxNew: c.maxNew}})
+		cons.answering.Store(c.others)
+		if _, look, more := st.drafts(10); more != c.more || look != min(7, c.maxNew-1)*(1-int(c.others)) {
+			t.Errorf("spec %d, ahead %d, beside %d sessions, %d tokens left: %d guesses looked up and %d behind them, want %d behind", c.spec, c.ahead,
+				c.others, c.maxNew, look, more, c.more)
 		}
 	}
 }
@@ -398,6 +417,11 @@ func TestDraftedLine(t *testing.T) {
 	if got := st.drafted(); got != want {
 		t.Errorf("the line:\n%s\nwant:\n%s", got, want)
 	}
+	st.aheads, st.alost = 3, 1
+	if got := st.drafted(); got != want+"; 3 windows sent ahead, 1 of them taken back" {
+		t.Errorf("the line with windows ahead:\n%s", got)
+	}
+	st.aheads, st.alost = 0, 0
 	st.lwins, st.ltried, st.lright = 0, [maxDrafts]int{}, [maxDrafts]int{}
 	if got, want := st.drafted(), ": 7 of 13 drafts in 4 windows were right (by place: 75% 50% 25% 100%), 2.75 tokens a window, 1.5 ms of drafting a window"; got != want {
 		t.Errorf("without lookup's guesses:\n%s\nwant:\n%s", got, want)

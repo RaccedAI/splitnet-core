@@ -172,14 +172,20 @@ func (t *table) clear() {
 // keep keeps a session's state for a continue after its run, and reports where it is, the positions of its marks and
 // that of its prefix mark (0: none). The least recently used kept session beyond the limit is evicted. at, when it is
 // not 0, is where the session's tokens end by its bridge's count: a state whose last pass left rows pending goes back
-// there, as far as they reach, and one that cannot stays where it is, and says so.
+// there, as far as they reach, and one that cannot stays where it is, and says so. Behind a window that ran ahead, the
+// tokens may end among the rows of the window before it, which only the state the engine kept from before that window
+// still has pending (Saver): that state comes back for it, and stays if the tokens end before its rows too, which the
+// position reported says. The engine says whether it has one, not the stage, whose last pass may have run without the
+// stage hearing of it once it was told to stop.
 func (t *table) keep(id uint64, at int, eng Engine) (pos int, marks []int, prefix int, err error) {
 	e := t.m[id]
 	if e == nil {
 		return 0, nil, 0, errors.New("the session has no state here")
 	}
-	if at > 0 && at != e.s.Pos() {
-		eng.Rollback(e.s, at)
+	if at > 0 && at != e.s.Pos() && eng.Rollback(e.s, at) != nil {
+		if sv, ok := eng.(Saver); ok && sv.Saved(e.s) > at && sv.Restore(e.s, sv.Saved(e.s)) == nil {
+			eng.Rollback(e.s, at)
+		}
 	}
 	e.kept = true
 	t.touch(e)

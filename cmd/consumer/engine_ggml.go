@@ -41,6 +41,14 @@ func (e engine) Fork(s consumer.Session, m consumer.Mark) (consumer.Session, err
 // Rollback has a session go on from a position among the rows its last pass left pending.
 func (e engine) Rollback(s consumer.Session, pos int) error { return s.(*ggml.Session).Rollback(pos) }
 
+// Save, Restore and SaveBytes make the engine a consumer.Saver: a copy of a session's state for a window that runs
+// ahead, and the way back to it.
+func (e engine) Reserve(s consumer.Session) error          { return s.(*ggml.Session).Reserve() }
+func (e engine) Save(s consumer.Session) error             { return s.(*ggml.Session).Save() }
+func (e engine) Restore(s consumer.Session, pos int) error { return s.(*ggml.Session).Restore(pos) }
+func (e engine) SaveBytes(s consumer.Session) int64        { return s.(*ggml.Session).SaveBytes() }
+func (e engine) Saved(s consumer.Session) int              { return s.(*ggml.Session).Saved() }
+
 // drafter is the engine of a chunk with the model's MTP head, which makes it a consumer.Drafter.
 type drafter struct{ engine }
 

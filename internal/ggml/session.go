@@ -62,6 +62,23 @@ type Session struct {
 	pend, rep int
 	win       []int32
 	tail0     []int32
+
+	spare saved // its state as Save last found it
+}
+
+// saved is a session's state as Save found it: a copy of every tensor of the state, the inputs of the rows pending
+// among them, and what the session knows beside them. The caches are not in it, as they are in no mark: a pass that
+// goes on from an earlier position writes over the rows past it, and attends only up to its own positions. It is good
+// for the pass after the one that follows it, and no longer: live counts those two down.
+type saved struct {
+	state
+	made      bool // its tensors are allocated, at the first Save
+	live      int
+	pos       int
+	pend, rep int
+	win       []int32
+	tail0     []int32
+	pleTail   []int32
 }
 
 var sessionIDs, markIDs atomic.Uint64
@@ -173,6 +190,9 @@ func (s *Session) Bytes() int64 {
 	if s.own.buf != nil {
 		n += int64(C.ggml_backend_buffer_get_size(s.own.buf))
 	}
+	if s.spare.buf != nil {
+		n += int64(C.ggml_backend_buffer_get_size(s.spare.buf))
+	}
 	for _, m := range s.marks {
 		n += m.Bytes()
 	}
@@ -210,6 +230,8 @@ func (s *Session) Release() {
 		s.c.bank.seats[s.seat], s.seat = nil, -1
 	}
 	s.own.free()
+	s.spare.free()
+	s.spare.made, s.spare.live = false, 0
 	if c := s.c; !s.released {
 		if c.sessions = slices.DeleteFunc(c.sessions, func(x *Session) bool { return x == s }); len(c.sessions) == 0 {
 			c.dropGraphs()
@@ -311,6 +333,7 @@ func (s *Session) Rewind(m *Mark) error {
 	}
 	s.pos, s.pleTail = m.pos, slices.Clone(m.pleTail)
 	s.pend, s.rep, s.win, s.tail0 = 0, 0, nil, nil // a mark is of no pending rows
+	s.spare.live = 0                               // nor is what was saved of the tokens the session runs from here
 	return nil
 }
 
@@ -337,6 +360,93 @@ func (s *Session) Rollback(pos int) error {
 
 // Pending is how many rows before the session's position can still be dropped (Rollback).
 func (s *Session) Pending() int { return s.pend }
+
+// Save keeps a copy of the session's state as it is, the rows its last pass left pending included, in place of the
+// one it kept before: Restore puts it back. That is for a window that runs before the one before it is settled (a
+// head's guess that all of that one's rows were right): the pass of such a window takes the rows before it for good,
+// and only a state from before it can still drop one of them. The copy is good while that window is the session's last
+// pass, and for the pass after it, which either goes on from it or is the one to go back for. Its tensors are made by
+// Reserve, or here when that was not called, and count in Bytes from then on (SaveBytes).
+func (s *Session) Save() error {
+	if err := s.Reserve(); err != nil {
+		return err
+	}
+	sp := &s.spare
+	s.copyState(s.state, sp.state, s.rep > 0)
+	sp.pos, sp.pend, sp.rep = s.pos, s.pend, s.rep
+	sp.win, sp.tail0, sp.pleTail = slices.Clone(s.win), slices.Clone(s.tail0), slices.Clone(s.pleTail)
+	sp.live = 2
+	return nil
+}
+
+// Reserve makes the tensors that Save copies the session's state into, once: a state's worth of device memory.
+func (s *Session) Reserve() error {
+	if s.released {
+		return errors.New("ggml: the session is released")
+	}
+	if s.spare.made {
+		return nil
+	}
+	st, err := s.c.newState(0)
+	if err != nil {
+		return err
+	}
+	s.spare.state, s.spare.made = st, true
+	return nil
+}
+
+// Saved is the position of the state that Save kept, while it is good, else 0.
+func (s *Session) Saved() int {
+	if s.spare.live > 0 {
+		return s.spare.pos
+	}
+	return 0
+}
+
+// SaveBytes is the device memory that Reserve takes: a state's, and none once it has been taken.
+func (s *Session) SaveBytes() int64 {
+	if s.spare.made || s.own.buf == nil {
+		return 0
+	}
+	return int64(C.ggml_backend_buffer_get_size(s.own.buf))
+}
+
+// Restore puts the state that Save kept at position pos back: the session is there again, with the rows that were
+// pending then, as if no pass had run since. It copies into the tensors the state lives in now, its own or its seat's,
+// so the graphs that name them hold. It refuses when nothing is kept from pos, or what was kept is no longer good.
+func (s *Session) Restore(pos int) error {
+	sp := &s.spare
+	switch {
+	case s.released:
+		return errors.New("ggml: the session is released")
+	case sp.live == 0 || sp.pos != pos:
+		return fmt.Errorf("ggml: no saved state to go back to at position %d", pos)
+	}
+	s.copyState(sp.state, s.state, sp.rep > 0)
+	s.pos, s.pend, s.rep = sp.pos, sp.pend, sp.rep
+	s.win, s.tail0, s.pleTail = sp.win, sp.tail0, sp.pleTail
+	sp.live = 0
+	return nil
+}
+
+// copyState copies a state's tensors from one place to another, on the device: those a mark holds, the chain of a
+// draft where there is one, and with pending the inputs of the rows pending.
+func (s *Session) copyState(from, to state, pending bool) {
+	src, dst := from.tensors(), to.tensors()
+	if from.chain != nil {
+		src, dst = append(src, from.chain), append(dst, to.chain)
+	}
+	if pending {
+		for i := range from.pk {
+			if from.pk[i] != nil {
+				src, dst = append(src, from.pk[i], from.pv[i], from.pgb[i]), append(dst, to.pk[i], to.pv[i], to.pgb[i])
+			}
+		}
+	}
+	for i, t := range src {
+		C.ggml_backend_tensor_copy(t, dst[i])
+	}
+}
 
 // freeKV gives the session's runs back to the pool.
 func (s *Session) freeKV() {

@@ -205,20 +205,7 @@ func (s *Session) leave() {
 // move copies the session's state to the tensors of to, on the device, and has it live there from now on, with the
 // chain of a draft, which may be under way; the inputs of rows that nothing can replay any more are left behind.
 func (s *Session) move(to state) {
-	from, dst := s.state.tensors(), to.tensors()
-	if s.chain != nil {
-		from, dst = append(from, s.chain), append(dst, to.chain)
-	}
-	if s.rep > 0 {
-		for i := range s.pk {
-			if s.pk[i] != nil {
-				from, dst = append(from, s.pk[i], s.pv[i], s.pgb[i]), append(dst, to.pk[i], to.pv[i], to.pgb[i])
-			}
-		}
-	}
-	for i, t := range from {
-		C.ggml_backend_tensor_copy(t, dst[i])
-	}
+	s.copyState(s.state, to, s.rep > 0)
 	s.state = to
 }
 

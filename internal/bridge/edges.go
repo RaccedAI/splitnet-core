@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"fmt"
 	"slices"
 	"sync"
 
@@ -186,25 +187,46 @@ func (b *Bridge) relay(from *node, m *wire.Msg) {
 	}
 	if to := b.registry.get(m.To); to != nil {
 		b.pass(to, from.id, r)
-	} else if home, _ := b.edges.home(r.Session); home != nil {
-		send(home.conn, &wire.Msg{From: from.id, To: m.To, Relay: r})
+	} else if home, _ := b.edges.home(r.Session); home != nil && !send(home.conn, &wire.Msg{From: from.id, To: m.To, Relay: r}) {
+		b.stuck(r.Session, m.To, from.id)
 	}
 }
 
 // pass hands a frame that the node from sent to the consumer to, or to its bridge with its name on it.
 func (b *Bridge) pass(to *node, from string, r *wire.Relay) {
 	out := &wire.Msg{From: from, Relay: r}
+	stage := to.id // a stage of the session that is this bridge's own consumer: the one it is for, else the one it is from
 	if !to.local() {
-		out.To = to.id
+		out.To, stage = to.id, from
 	}
-	send(to.conn, out)
+	if !send(to.conn, out) {
+		b.stuck(r.Session, to.id, stage)
+	}
 }
 
-// send queues a relayed frame. A warm frame is dropped when the connection is busy, which is warm enough.
-func send(c *wire.Conn, m *wire.Msg) {
+// send queues a relayed frame, and reports whether the frame is on its way or is none to miss. A warm frame goes only
+// to a connection with nothing to write, which is the one that cools: behind a queue of frames it would only take a
+// place in it. Any other frame is dropped when the queue has no room for it: its session is lost then, where queueing
+// it regardless would close the connection, and lose every session that runs through that consumer and every state it
+// keeps.
+func send(c *wire.Conn, m *wire.Msg) bool {
 	if wire.IsWarm(m.Relay.Frame) {
-		c.Offer(m)
-	} else {
-		c.Send(m)
+		if c.Queued() == 0 {
+			c.Offer(m)
+		}
+		return true
+	}
+	return c.Offer(m)
+}
+
+// stuck ends a session one of whose frames found no room on the way to the node to. A session of this bridge's own is
+// lost, which its server replays. Another bridge's is that bridge's to end: it hears of it as from stage, a consumer of
+// this bridge that is a stage of the session, and without that when its own stall time is up.
+func (b *Bridge) stuck(session uint64, to, stage string) {
+	why := fmt.Sprintf("%s: no room for a frame on the way to consumer %s", wire.ErrSessionLost, to)
+	if r := b.sessions.get(session); r != nil {
+		b.finish(r, wire.WhyLost, why)
+	} else if home, _ := b.edges.home(session); home != nil {
+		home.conn.Offer(&wire.Msg{From: stage, Fail: &wire.Fail{Session: session, Node: stage, Err: why, Lost: true}})
 	}
 }

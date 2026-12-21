@@ -15,9 +15,11 @@ const (
 	KindTokens Kind = iota
 	// KindHidden: the hidden states of T tokens, from one stage to the next.
 	KindHidden
-	// KindNext: no payload; the head tells the first stage that a pass of the prompt went through, so the next may start.
+	// KindNext: no payload; the head tells the first stage that the passes of the prompt up to its position went
+	// through: with one pass under way at a time, that the next may start.
 	KindNext
-	// KindWarm: no payload and no meaning; sent along a relayed edge so that the TCP connections on it stay warm.
+	// KindWarm: no payload and no meaning; sent along a relayed edge, while nothing else waits to go, so that the TCP
+	// connections on it stay warm.
 	KindWarm
 )
 
@@ -27,6 +29,8 @@ const (
 	hopLen       = 42
 	// MaxHops is the most hop records a frame carries.
 	MaxHops = 64
+	// MaxTurn is how many turns a frame's Turn tells apart: it counts modulo this.
+	MaxTurn = 64
 )
 
 // Frame is what pipeline stages hand each other, over a direct link or through the relay, in the same bytes:
@@ -34,17 +38,26 @@ const (
 //	0  u8  version (1)         12 u32 pos: the position of the first row, which orders a session's frames
 //	1  u8  kind                16 u32 T: rows
 //	2  u8  encoding (Enc...)   20 u32 payload bytes
-//	3  u8  flags (1: last)     24 u16 hop records
+//	3  u8  flags               24 u16 hop records
 //	4  u64 session             26 u16 run (Assign.Run)
 //	28 payload, then the hop records
 //
-// Last marks the pass that ends a prompt: the head samples after it. Run is the run of the session the frame belongs
-// to; a sender older than runs writes 0, which is a session's first. Hops are the records of the stages the pass has
-// been through.
+// The flags are bit 0, Last; bits 1 to 6, Turn; bit 7, Ahead. Last marks the pass that ends a prompt: the head samples
+// after it. Run is the run of the session the frame belongs to; a sender older than runs writes 0, which is a
+// session's first. Hops are the records of the stages the pass has been through.
+//
+// Turn and Ahead are a head's, on a path where it sends windows ahead (Assign.Spec), and every stage copies them from
+// the frame it ran to the one it hands on. Turn counts, modulo MaxTurn, the times the head took rows back: a frame of
+// the turn after a stage's own says that the rows from its position on never counted, where position alone could not
+// tell that frame from a copy of an older one that starts there. Ahead marks a window that the head sent before it
+// had the window before it back, on the guess that every row of that one was right. A consumer older than these bits
+// drops a frame that sets one, so a head sets them only where every stage of the path says EncSpec.
 type Frame struct {
 	Kind    Kind
 	Enc     uint8
 	Last    bool
+	Ahead   bool
+	Turn    uint8
 	Session uint64
 	Run     uint16
 	Pos, T  int
@@ -59,9 +72,12 @@ func IsWarm(b []byte) bool { return len(b) >= frameHeader && Kind(b[1]) == KindW
 
 // Append appends the frame's encoding to b.
 func (f *Frame) Append(b []byte) []byte {
-	var flags uint8
+	flags := f.Turn % MaxTurn << 1
 	if f.Last {
-		flags = 1
+		flags |= 1
+	}
+	if f.Ahead {
+		flags |= 1 << 7
 	}
 	b = append(b, frameVersion, byte(f.Kind), f.Enc, flags)
 	b = le.AppendUint64(b, f.Session)
@@ -99,12 +115,12 @@ func ParseFrame(b []byte) (Frame, error) {
 	if b[0] != frameVersion {
 		return Frame{}, fmt.Errorf("frame version %d", b[0])
 	}
-	f := Frame{Kind: Kind(b[1]), Enc: b[2], Last: b[3]&1 != 0, Session: le.Uint64(b[4:]), Pos: int(le.Uint32(b[12:])), T: int(le.Uint32(b[16:])),
-		Run: le.Uint16(b[26:])}
+	f := Frame{Kind: Kind(b[1]), Enc: b[2], Last: b[3]&1 != 0, Turn: b[3] >> 1 % MaxTurn, Ahead: b[3]>>7 != 0, Session: le.Uint64(b[4:]),
+		Pos: int(le.Uint32(b[12:])), T: int(le.Uint32(b[16:])), Run: le.Uint16(b[26:])}
 	n, hops := int(le.Uint32(b[20:])), int(le.Uint16(b[24:]))
 	switch {
-	case f.Kind > KindWarm || f.Enc > EncFP4 || f.Enc != EncRaw && f.Kind != KindHidden || b[3]&^1 != 0:
-		return Frame{}, errors.New("a frame of an unknown kind, encoding or flag")
+	case f.Kind > KindWarm || f.Enc > EncFP4 || f.Enc != EncRaw && f.Kind != KindHidden:
+		return Frame{}, errors.New("a frame of an unknown kind or encoding")
 	case hops > MaxHops || n != len(b)-frameHeader-hopLen*hops:
 		return Frame{}, fmt.Errorf("a frame of %d bytes that claims %d of payload and %d hops", len(b), n, hops)
 	case f.T > MaxT && (f.Kind != KindTokens || f.T > MaxTokens): // tokens come a whole prompt at a time

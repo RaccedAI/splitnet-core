@@ -98,6 +98,26 @@ type Draft struct {
 	Err error
 }
 
+// Saver is what an Engine offers besides that can take a session back past its last pass: to the rows that pass's own
+// start had pending. A stage needs that for a window that runs ahead of the one before it being settled (stage). The
+// consumer calls it from the goroutine that calls Forward, between two passes.
+type Saver interface {
+	// Reserve makes room on the device for what Save keeps of the session, once: SaveBytes more than the session held.
+	// A session that has it saves without asking for memory.
+	Reserve(Session) error
+	// Save keeps the session's state as it is, the rows its last pass left pending included, in place of what it kept
+	// before. What it kept is good until the second pass of the session from then has run, or the session is rewound.
+	Save(Session) error
+	// Restore puts back what Save kept at position pos: the session is there again, with the rows pending then. It
+	// refuses when nothing good is kept from pos, and the session then stays as it is.
+	Restore(s Session, pos int) error
+	// SaveBytes is the device memory that Reserve, or a first Save without it, takes on top of what the session holds:
+	// none once it has been taken.
+	SaveBytes(Session) int64
+	// Saved is the position of what Save kept, while that is good, else 0.
+	Saved(Session) int
+}
+
 // Router is what an Engine whose chunk has routed experts offers besides: a report of them, and a way to steer their
 // routers. The consumer calls both from the goroutine that calls Forward, between two passes.
 type Router interface {

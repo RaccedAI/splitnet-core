@@ -30,7 +30,7 @@ const (
 const (
 	WhyStop   = "stop"   // the head sampled one of the stop ids (the last token reported)
 	WhyLength = "length" // MaxNew tokens were generated
-	WhyLost   = "lost"   // a consumer or bridge on its path left, or it stalled: a new session can replay it
+	WhyLost   = "lost"   // a consumer or bridge on its path left, it stalled, or a bridge had no room for one of its frames: a new session can replay it
 	WhyFailed = "failed" // a stage refused or failed it: a replay would fail the same way
 	WhyFreed  = "freed"  // its server freed it or went away
 )
@@ -103,7 +103,9 @@ type RunReply struct {
 // Hop is one stage's part in a pass, as its consumer measured it: when the frame arrived, when its engine pass began
 // and when the result was handed on, in nanoseconds of that consumer's clock. Across consumers the clocks differ, so
 // the time between one hop's Send and the next one's Recv is exact only as a sum round the ring. Byte counts are
-// payload sizes. Direct says the frame came in over a direct link, not through the relay. Ping is what the session's
+// payload sizes. Direct says the frame came in over a direct link, not through the relay; a pass of a prompt that the
+// first stage started by itself was brought by no frame, and says that it arrived when it was started, not over a
+// link. Ping is what the session's
 // home bridge knows of the round trip between the stage before and this one by the way the frame came: the two
 // consumers' link when Direct, else their connections to their bridges (and between those); 0 when it does not know.
 type Hop struct {

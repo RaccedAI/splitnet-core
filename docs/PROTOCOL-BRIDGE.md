@@ -83,7 +83,7 @@ of the passes since the token before (the first 4096). `Done` comes with `Why`:
 |---|---|
 | `stop` | The head sampled a stop id, the last token returned |
 | `length` | `MaxNew` tokens were generated |
-| `lost` | A consumer or bridge of the path left, or there was no token and no pass of the prompt for `-stall` (2 min). `Err` starts with `session lost`. A new session can replay it: `Tokens` are the prompt and what was sampled, `Step0` how many were |
+| `lost` | A consumer or bridge of the path left, there was no token and no pass of the prompt for `-stall` (2 min), or a bridge on the way had no room in a queue for one of its frames. `Err` starts with `session lost`. A new session can replay it: `Tokens` are the prompt and what was sampled, `Step0` how many were |
 | `failed` | A stage refused or failed it, or the head reported a token that cannot be the next. `Err` says which. A replay would fail too |
 | `freed` | The server freed or kept it while the poll waited |
 
@@ -154,8 +154,11 @@ pointers set, and:
 | `Ping` | With nothing else: a heartbeat. With an `ID`: a probe, answered with `{Re, Ping}` |
 
 A side that sent nothing for 5 s sends a heartbeat, and one that hears nothing for 20 s closes. A message is at most
-8 MiB plus 64 KiB. Nothing the bridge sends waits for a consumer: one with 256 messages or 64 MiB of frames queued for
-it is dropped. The bridge probes every consumer every 5 s, and that round trip is its `rtt_ns`.
+8 MiB plus 64 KiB. Nothing the bridge sends waits for a consumer: one with 256 messages queued for it is dropped, and
+so is one whose queue a file piece or a prompt's tokens would take past 64 MiB of frames and file pieces. A relayed
+frame that would take it past that, or finds no place among the 256, is dropped alone, and its session ends as lost
+(What the bridge holds a consumer to). The bridge probes every consumer every 5 s, and that round trip is its
+`rtt_ns`.
 
 **Joining.** The consumer's first message is the call `Hello{Proto: 1, Info}`. The answer is `Welcome{Node}`: its node
 id, `<the bridge's fingerprint>:<its key's fingerprint>-<n>`, where a fingerprint is the first 12 hex digits of the
@@ -166,8 +169,10 @@ vocabulary or `ConfigHash`.
 `Info` says what the consumer hosts: `Model`, `ConfigHash`, `Layers`, `NLayers`, `Hidden`, `Vocab`, `HasEmbed` (it has
 layer 0), `HasHead` (it has the last layer), `MaxSessions`, `ServesFiles`, `Seed` (files only: no sessions), `Arch`,
 `Context`, `Experts`, `ExpertsUsed`, `Encs` (the encodings of hidden states it reads besides raw, a bit each, bit 7 when
-it reads as many rows as a frame holds in its encoding, where an older consumer stops at what fits raw, and bit 6 when
-it marks its state at a row inside a pass), `Keep` (the sessions it keeps), `Window` (the rows of a pass it keeps
+it reads as many rows as a frame holds in its encoding, where an older consumer stops at what fits raw, bit 6 when
+it marks its state at a row inside a pass, bit 5 when it holds a frame that comes ahead of its position until the
+frames before it have run, and bit 4 when it follows a head's turns and runs a window ahead from a kept copy of its
+state: `-draft-ahead 1`), `Keep` (the sessions it keeps), `Window` (the rows of a pass it keeps
 pending, 0 from a consumer that keeps none: `-draft 0 -lookup 0`, a seeder, or built before windows) and
 `Fork` (it takes a prefix mark and starts a session as a copy of another's state there; like `Keep` it says that every
 bridge on the way passes both on). `ID`, `Key`, `Addr` and `Host` are the
@@ -184,7 +189,7 @@ bridge's to fill in, from the connection.
 | Both | `Relay{Session, Frame}` | A frame: from a consumer for the stage `To`, from the bridge with the stage it came `From` |
 | Consumer | `Progress{Session, Pos}` | The head: a pass of the prompt went through |
 | Consumer | `Token{Session, Step, ID, Why, Hops}` | The head: a sampled token. `Why` on the last one: `stop` or `length` |
-| Consumer | `Fail{Session, Err}` | It cannot go on with the session, or dropped the state it kept |
+| Consumer | `Fail{Session, Err}` | It cannot go on with the session, or dropped the state it kept. With `Lost`, from a bridge on the way: it had no room for one of the session's frames |
 | Bridge | `Keep{Session, Pos}` | Stop the run and keep the state, at `Pos` when it is not 0 and the stage's last pass was a window that reaches back there: the position the session's reported tokens end at. Answered with `Kept` |
 | Consumer | `Kept{Session, Pos, Marks, Prefix, Err}` | Where its state is, which marks it holds and where its prefix mark is (0: none); or why it keeps nothing (`Err`) |
 | Bridge | `End{Session}` | The session is over: release its state |
@@ -203,8 +208,12 @@ bridge's to fill in, from the connection.
    path of one stage hands on none), `Enc` (how it sends hidden states: `-hidden`, or raw when `Succ` does not read
    that), `Sampling` (the head's), `Inner` (every stage says bit 6 of `Encs`: the first stage then ends no pass at a
    mark), `Window` (the least `Info.Window` of the path's stages, 0 when one keeps no rows pending: a head sends
-   guesses with its tokens only on a path with one), and `At`, `Marks` and `Run` (see Keep), and `Prefix` and `From` (see
-   Prefix, and copy). It also sends a `Link` to both ends of every edge that can have one.
+   guesses with its tokens only on a path with one), `Ahead` (how many passes of a prompt the first stage may have
+   under way at once: `-ahead`, or as many as the path has stages, 8 at most; 0 on a path of one stage, and where a
+   stage does not say bit 5 of `Encs`: one at a time), `Spec` (1 where every stage keeps rows pending and says bit 4
+   of `Encs`, on a path of several: the head may send windows ahead, and then counts its turns), and `At`, `Marks`
+   and `Run` (see Keep), and `Prefix` and `From` (see Prefix, and copy). It also sends a `Link` to both ends of every
+   edge that can have one.
 2. When every stage has answered `Assigned`, the first one gets the prompt: a `Relay` without `From`, holding a frame
    of token ids at position `At`. So no frame reaches a stage before its `Assign`. On a path of several stages with a
    `Window`, the head gets the same frame, before the first stage does: its guesses read the tokens of the rows it
@@ -217,7 +226,12 @@ bridge's to fill in, from the connection.
 **What the bridge holds a consumer to.**
 
 - A `Relay` is passed on only along an edge of a session the bridge knows: `To` must be the stage after the sender in
-  that session. Any other is dropped, with no answer. A warm frame is also dropped when the receiver's queue is full.
+  that session. Any other is dropped, with no answer. A warm frame is passed on only to a connection with no frame
+  queued: one that has frames to write is warm. Any other frame that finds the receiver's queue full is dropped, and
+  its session ends as lost, which its server replays; where the session is another bridge's, that bridge is told with
+  a `Fail` that has `Lost`, as from this bridge's consumer on the path, and ends it so. With several passes of a
+  prompt under way, a consumer that reads slower than the stage before it sends has a queue; before, a full one
+  closed the consumer's connection, and every session through it went.
 - A `Token` must come from the head, be the session's next step, have an id below the vocabulary and below `MaxToken`,
   and a `Why` of "", `stop` or `length`. Any other fails the session.
 - `Progress` counts from the head only. It tells the bridge that a session is alive during a long prompt.

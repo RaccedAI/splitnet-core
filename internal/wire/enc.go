@@ -27,9 +27,20 @@ const (
 	// inside a pass, so the first stage of a path whose every stage says it need not end a pass at a mark.
 	EncInner = 6
 
+	// EncAhead is no encoding either but one more bit of Info.Encs: a consumer that sets it holds a frame that comes
+	// ahead of its position until the frames before it have run, where an older one ends the session on it. On a
+	// path whose every stage says it, the first stage may have several passes of a prompt under way (Assign.Ahead).
+	EncAhead = 5
+
+	// EncSpec is one more bit of Info.Encs that is no encoding: a consumer that sets it follows a head's turns
+	// (Frame.Turn) and runs a window ahead of the one before it being settled (Frame.Ahead), keeping its state from
+	// before that window to go back to. On a path whose every stage says it, a head may send such windows
+	// (Assign.Spec). A consumer says it when its engine keeps such a state and it is started to (consumer -draft-ahead).
+	EncSpec = 4
+
 	// Encs is what a consumer of this build says in Info.Encs: a bit for each encoding it reads besides EncRaw, and
-	// the bits EncRows and EncInner.
-	Encs = 1<<EncDeflate | 1<<EncFP4 | 1<<EncRows | 1<<EncInner
+	// the bits EncRows, EncInner and EncAhead. EncSpec is said by its own rule.
+	Encs = 1<<EncDeflate | 1<<EncFP4 | 1<<EncRows | 1<<EncInner | 1<<EncAhead
 )
 
 const (

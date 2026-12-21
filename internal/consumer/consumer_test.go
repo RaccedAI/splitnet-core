@@ -27,6 +27,10 @@ type fakeEngine struct {
 	entered  atomic.Int32 // passes that began
 	released atomic.Int32
 	marksOut atomic.Int32 // marks released
+	saves    atomic.Int32 // states kept for a window ahead (Save), and
+	restores atomic.Int32 // those put back
+	spare    int64        // what a session's Reserve takes (SaveBytes)
+	noSave   bool         // Save fails
 	mu       sync.Mutex
 	batches  []int
 	ids      [][]int32 // of each request it ran, the token ids it was told its rows have
@@ -78,12 +82,63 @@ type fakeSession struct {
 	e        *fakeEngine
 	pos, run int
 	runs     []int // after a pass that left its rows pending: its running value before the pass and after each row
+	spare    struct {
+		made           bool
+		live, pos, run int // live: the passes it is still good for, as an engine's is for the two after Save
+		runs           []int
+	}
 }
 
-func (s *fakeSession) Pos() int            { return s.pos }
-func (s *fakeSession) Bytes() int64        { return int64(s.pos) }
-func (s *fakeSession) BytesAt(n int) int64 { return int64(n) }
+func (s *fakeSession) Pos() int { return s.pos }
+func (s *fakeSession) Bytes() int64 {
+	if s.spare.made {
+		return int64(s.pos) + s.e.spare
+	}
+	return int64(s.pos)
+}
+func (s *fakeSession) BytesAt(n int) int64 { return s.Bytes() - int64(s.pos) + int64(n) }
 func (s *fakeSession) Release()            { s.e.released.Add(1) }
+
+// Reserve, Save, Restore, Saved and SaveBytes make the engine a Saver: the session as it is, good for its next two
+// passes, in room of spare bytes that the session holds from its Reserve on.
+func (e *fakeEngine) Reserve(s Session) error {
+	s.(*fakeSession).spare.made = true
+	return nil
+}
+
+func (e *fakeEngine) Save(s Session) error {
+	fs := s.(*fakeSession)
+	if e.noSave {
+		return errors.New("fake: no state can be kept")
+	}
+	fs.spare.made, fs.spare.live, fs.spare.pos, fs.spare.run, fs.spare.runs = true, 2, fs.pos, fs.run, slices.Clone(fs.runs)
+	e.saves.Add(1)
+	return nil
+}
+
+func (e *fakeEngine) Restore(s Session, pos int) error {
+	fs := s.(*fakeSession)
+	if fs.spare.live == 0 || fs.spare.pos != pos {
+		return errors.New("fake: nothing is kept from that position")
+	}
+	fs.pos, fs.run, fs.runs, fs.spare.live = fs.spare.pos, fs.spare.run, fs.spare.runs, 0
+	e.restores.Add(1)
+	return nil
+}
+
+func (e *fakeEngine) SaveBytes(s Session) int64 {
+	if s.(*fakeSession).spare.made {
+		return 0
+	}
+	return e.spare
+}
+
+func (e *fakeEngine) Saved(s Session) int {
+	if fs := s.(*fakeSession); fs.spare.live > 0 {
+		return fs.spare.pos
+	}
+	return 0
+}
 
 type fakeMark struct {
 	s        *fakeSession
@@ -116,7 +171,7 @@ func (e *fakeEngine) Rewind(s Session, m Mark) error {
 	if fm.s != fs || fm.pos > fs.pos {
 		return errors.New("fake: a mark of another session, or past this one's position")
 	}
-	fs.pos, fs.run = fm.pos, fm.run
+	fs.pos, fs.run, fs.spare.live = fm.pos, fm.run, 0
 	return nil
 }
 
@@ -157,6 +212,7 @@ func (e *fakeEngine) Forward(batch []*Request) error {
 		s := r.Session.(*fakeSession)
 		start := s.pos
 		s.pos += r.T
+		s.spare.live = max(s.spare.live-1, 0)
 		runs := []int{s.run}
 		if r.MarkAt > 0 && !e.memory {
 			r.Mark = &fakeMark{s: s, pos: start + r.MarkAt}
@@ -224,6 +280,13 @@ func bridged(t *testing.T, eng Engine, l0, l1 int) (*wire.Conn, <-chan *wire.Msg
 // bridgedWith is bridged for a consumer of any configuration.
 func bridgedWith(t *testing.T, cfg Config) (*wire.Conn, <-chan *wire.Msg) {
 	t.Helper()
+	_, wc, msgs := bridgedC(t, cfg)
+	return wc, msgs
+}
+
+// bridgedC is bridgedWith, with the consumer itself.
+func bridgedC(t *testing.T, cfg Config) (*Consumer, *wire.Conn, <-chan *wire.Msg) {
+	t.Helper()
 	c, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +305,7 @@ func bridgedWith(t *testing.T, cfg Config) (*wire.Conn, <-chan *wire.Msg) {
 		msgs <- m
 	})
 	t.Cleanup(func() { cancel(); wc.Close(nil); <-served })
-	return wc, msgs
+	return c, wc, msgs
 }
 
 // next returns the consumer's next message that is no warm frame, and how many warm frames came before it.
@@ -281,7 +344,8 @@ func hiddenAs(enc uint8, session uint64, pos int, rows ...float32) *wire.Msg {
 }
 
 // A stage runs its predecessor's frames in order and hands each result on; a copy of a frame it has had is dropped,
-// a frame from anyone else ignored, and a gap ends the session. While the session lives and its successor is reached
+// a frame from anyone else ignored, and one that comes ahead of its position held until the frames before it have
+// run: more of those than a stage holds end the session. While the session lives and its successor is reached
 // through the bridge, warm frames go along that edge; they stop with the session.
 func TestStage(t *testing.T) {
 	wc, msgs := bridged(t, &fakeEngine{}, 8, 16)
@@ -289,9 +353,11 @@ func TestStage(t *testing.T) {
 	if m, _ := next(t, msgs, 5*time.Second); m == nil || m.Assigned == nil || m.Assigned.Err != "" || m.Assigned.Busy {
 		t.Fatalf("the answer to the assignment: %+v", m)
 	}
+	var warm int
 	out := func(pos int, rows ...float32) {
 		t.Helper()
-		m, _ := next(t, msgs, 5*time.Second)
+		var m *wire.Msg
+		m, warm = next(t, msgs, 5*time.Second)
 		if m == nil || m.Relay == nil || m.To != "s" {
 			t.Fatalf("at position %d: %+v", pos, m)
 		}
@@ -315,15 +381,21 @@ func TestStage(t *testing.T) {
 	wc.Send(stranger)
 	wc.Send(hidden(8, 0, 5)) // a session it is no stage of
 	wc.Send(hidden(7, 2, 5))
-	out(2, 6) // and nothing in between
+	out(2, 6)                // and nothing in between
+	wc.Send(hidden(7, 5, 8)) // ahead of its position, as when it came over a link and the frame before it through the relay
+	wc.Send(hidden(7, 5, 8)) // and its copy
 	time.Sleep(3 * warmEvery)
-	wc.Send(hidden(7, 9, 5)) // positions 3..8 never came
-	m, warm := next(t, msgs, 5*time.Second)
-	if m == nil || m.Fail == nil || m.Fail.Session != 7 {
-		t.Fatalf("after a gap: %+v", m)
-	}
+	wc.Send(hidden(7, 3, 6, 7))
+	out(3, 7, 8) // nothing came of the frame ahead until now
 	if warm < 2 {
 		t.Errorf("%d warm frames in %v of a session with a relayed edge", warm, 3*warmEvery)
+	}
+	out(5, 9) // in its turn, once
+	for i := range wire.MaxAhead + 1 {
+		wc.Send(hidden(7, 9+i, 5)) // positions 6..8 never come
+	}
+	if m, _ := next(t, msgs, 5*time.Second); m == nil || m.Fail == nil || m.Fail.Session != 7 {
+		t.Fatalf("after more frames ahead than a stage holds: %+v", m)
 	}
 	if m, warm := next(t, msgs, 3*warmEvery); m != nil || warm > 1 {
 		t.Errorf("after the session failed: %+v, %d warm frames", m, warm)

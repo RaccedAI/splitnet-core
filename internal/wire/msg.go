@@ -116,6 +116,19 @@ type Registry struct {
 // Marks besides it. From > 0 starts the session as a copy of the session From's state at From's prefix mark, which is
 // at At: the stage holds From, running or kept, copies it before it answers, and leaves it as it is. A bridge sets
 // either only when every stage of the path says Info.Fork.
+//
+// Ahead is how many passes of a prompt the first stage may have under way at once: it runs the next one as soon as it
+// has handed one on, while fewer than that many wait for the head's "next", which so no longer starts each pass but
+// says that one went through. 0 and 1 are one pass at a time, as before. A bridge sets more only on a path of several
+// stages that all say EncAhead: frames then reach a stage out of order, a small one over a link before a large one
+// through the relay.
+//
+// Spec > 0 lets a head send a window ahead: when its guesses are more than a window holds (those it looks up, after a
+// long run), it sends a second window of them right behind the first, marked Frame.Ahead, on the guess that every row
+// of the first is right. The stages before it run that window at once, from a state they keep to go back to, and the
+// head then counts its turns (Frame.Turn), which tell a stage a frame that takes rows back from a copy of an older
+// one. A bridge sets it only where every stage of the path says EncSpec; the stages themselves go by each frame's
+// flags, so one that got no Spec, behind a bridge older than the field, follows all the same.
 type Assign struct {
 	Session     uint64 `json:",string"`
 	Home        string // the bridge that runs the session, as the forwarding bridge fills it in
@@ -132,6 +145,8 @@ type Assign struct {
 	Window      int
 	From        uint64 `json:",string,omitempty"`
 	Prefix      int    `json:",omitempty"`
+	Ahead       int    `json:",omitempty"`
+	Spec        int    `json:",omitempty"`
 }
 
 // MaxMarks is the most marks a run asks for, and the most a stage holds for a session.

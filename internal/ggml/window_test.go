@@ -308,3 +308,220 @@ func TestWindowBatch(t *testing.T) {
 		t.Logf("two sessions in one pass, with windows between: %d rows within %.3g of one after the other", len(want), worst)
 	})
 }
+
+// TestWindowAhead saves a session's state behind a window and runs another window right behind it, as a stage does on
+// a head's guess that every row of the first was right. With the state put back, the session goes on from any row of
+// the first window with the logits of one that never ran the second, bit for bit on Metal and within drift elsewhere
+// (same), whatever rows that held; and where
+// every row of the first was right it goes on behind them without the state, as one that never saved does. A model in
+// two chunks does alike, and so does a session that sits in the bank beside another by the time its state comes back.
+// What Save kept is good at its position for the pass after the window, and no longer.
+func TestWindowAhead(t *testing.T) {
+	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
+		toks := refs[len(refs)-1].Tokens // the long prompt
+		// run reads m tokens and runs a window of the four that follow; with ahead, a window of those rows behind it,
+		// from a saved state; then it goes on from keep rows of the first window with a script of windows. It returns
+		// the logits of every row kept.
+		run := func(chunks []*Chunk, m, keep int, ahead []int32) (out [][]float32) {
+			ss := make([]*Session, len(chunks))
+			for i, c := range chunks {
+				ss[i] = session(t, c)
+			}
+			pass := func(rows []int32, window bool) [][]float32 {
+				var x []float32
+				for i, c := range chunks {
+					st := Step{S: ss[i], X: x, T: len(rows), Window: window}
+					if i == 0 {
+						st.Tokens = rows
+					}
+					if i == len(chunks)-1 {
+						st.Head, st.Rows = true, true
+					}
+					res, err := c.Forward([]Step{st})
+					if err != nil {
+						t.Fatalf("a pass of %d rows at %d (window %v): %v", len(rows), ss[i].Pos(), window, err)
+					}
+					if x = res[0].Hidden; st.Head {
+						x = res[0].Logits
+					}
+				}
+				rowsOut := make([][]float32, len(rows))
+				for r := range rowsOut {
+					rowsOut[r] = x[r*len(x)/len(rows) : (r+1)*len(x)/len(rows)]
+				}
+				return rowsOut
+			}
+			for i := 0; i < m; i += 7 {
+				pass(toks[i:min(i+7, m)], false)
+			}
+			out = pass(toks[m:m+4], true)[:keep]
+			if ahead != nil {
+				for i, s := range ss {
+					if err := s.Save(); err != nil || s.SaveBytes() != 0 {
+						t.Fatalf("chunk %d: saving at %d: %v, and a next save would take %d bytes", i, s.Pos(), err, s.SaveBytes())
+					}
+				}
+				pass(ahead, true)
+				for i, s := range ss {
+					if keep == 4 { // every row was right: the rows behind them go, and nothing comes back
+						continue
+					}
+					if err := s.Restore(m + 4); err != nil || s.Pos() != m+4 || s.Pending() != 4 {
+						t.Fatalf("chunk %d: back to %d: at %d with %d pending (%v)", i, m+4, s.Pos(), s.Pending(), err)
+					}
+					if s.Restore(m+4) == nil {
+						t.Fatalf("chunk %d: a state came back twice", i)
+					}
+				}
+			}
+			pos := m + keep
+			roll := func() {
+				for i, s := range ss {
+					if err := s.Rollback(pos); err != nil || s.Pos() != pos {
+						t.Fatalf("chunk %d: a rollback to %d: at %d (%v)", i, pos, s.Pos(), err)
+					}
+				}
+			}
+			roll()
+			for j, p := range winScript[:9] {
+				rows := slices.Clone(toks[pos : pos+p.T])
+				for r := p.keep; r < p.T; r++ {
+					rows[r] = toks[150+j+r]
+				}
+				out = append(out, pass(rows, !p.plain)[:p.keep]...)
+				pos += p.keep
+				roll()
+			}
+			for _, s := range ss {
+				s.Release()
+			}
+			return out
+		}
+		// rows compared, those of them computed after a state came back (behind the first window, in a run that
+		// took rows of it back), those not the same bits, and the most a logit of one differs
+		rows, after, parted, worst := 0, 0, 0, 0.0
+		held := func(what string, m, keep int, want, got [][]float32) {
+			t.Helper()
+			for i := range want {
+				d := maxDiff(want[i], got[i])
+				if rows++; d != 0 {
+					parted++
+				}
+				if i >= keep && keep < 4 {
+					after++
+				}
+				if worst = max(worst, d); !same(got[i], want[i]) {
+					t.Errorf("from %d, %d rows kept, %s: row %d differs by up to %.3g from a session that ran no window ahead", m, keep, what, i, d)
+					return
+				}
+			}
+		}
+		c := loadW(t, path, -1, -1, 4, "")
+		n := c.NLayers()
+		starts := []int{5, 9, 10, 21, 100} // dense, turning sparse inside the windows, sparse
+		want := map[[2]int][][]float32{}
+		for _, m := range starts {
+			for keep := 1; keep <= 4; keep++ {
+				want[[2]int{m, keep}] = run([]*Chunk{c}, m, keep, nil)
+				held("junk ahead", m, keep, want[[2]int{m, keep}], run([]*Chunk{c}, m, keep, toks[160:164]))
+				held("the right rows ahead", m, keep, want[[2]int{m, keep}], run([]*Chunk{c}, m, keep, toks[m+4:m+8]))
+				held("two rows ahead", m, keep, want[[2]int{m, keep}], run([]*Chunk{c}, m, keep, toks[170:172]))
+			}
+		}
+
+		// what a save is good for
+		s := session(t, c)
+		fwd := func(rows []int32, window bool) {
+			t.Helper()
+			if _, err := c.Forward([]Step{{S: s, Tokens: rows, T: len(rows), Window: window}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fwd(toks[:6], false)
+		if s.SaveBytes() == 0 != (s.Bytes() == 0) || s.Restore(6) == nil {
+			t.Errorf("before any save: a first one would take %d bytes of a session of %d, or a state came back", s.SaveBytes(), s.Bytes())
+		}
+		before := s.Bytes() + s.SaveBytes()
+		fwd(toks[6:10], true)
+		if err := s.Save(); err != nil || s.Bytes() != before {
+			t.Fatalf("a save at 10: %v; the session holds %d bytes, want %d", err, s.Bytes(), before)
+		}
+		fwd(toks[10:13], true)
+		if s.Restore(13) == nil || s.Restore(6) == nil {
+			t.Error("a state came back at a position it was not saved at")
+		}
+		fwd(toks[13:15], true) // the pass after the window ahead went on from it: nothing is left to go back to
+		if s.Restore(10) == nil {
+			t.Error("a state came back after the session went on past the window it was saved for")
+		}
+		mk := func() *Mark {
+			fwd(toks[15:16], false)
+			return mark(t, s)
+		}()
+		fwd(toks[16:20], true)
+		if err := s.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Rewind(mk); err != nil || s.Restore(20) == nil {
+			t.Errorf("a state came back after a rewind to a mark before it (%v)", err)
+		}
+		s.Release()
+
+		// A session whose state comes back while it sits in the bank, where a pass with another session has put it.
+		together := func(ahead bool) (out [][]float32) {
+			a, b := session(t, c), session(t, c)
+			fwd := func(steps ...Step) []Result {
+				res, err := c.Forward(steps)
+				if err != nil {
+					t.Fatalf("a pass of %d sessions, the first at %d: %v", len(steps), steps[0].S.Pos(), err)
+				}
+				return res
+			}
+			fwd(Step{S: a, Tokens: toks[:21], T: 21})
+			fwd(Step{S: b, Tokens: toks[30:39], T: 9})
+			fwd(Step{S: a, Tokens: toks[21:25], T: 4, Window: true})
+			bw := Step{S: b, Tokens: toks[39:43], T: 4, Window: true}
+			if ahead {
+				if err := a.Save(); err != nil {
+					t.Fatal(err)
+				}
+				fwd(Step{S: a, Tokens: toks[180:184], T: 4, Window: true}, bw) // a sits beside b from here on
+				if err := a.Restore(25); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				fwd(bw)
+			}
+			if err := a.Rollback(23); err != nil {
+				t.Fatal(err)
+			}
+			for k := range 4 {
+				res := fwd(Step{S: a, Tokens: toks[23+k : 24+k], T: 1, Head: true}, Step{S: b, Tokens: toks[43+k : 44+k], T: 1, Head: true})
+				out = append(out, res[0].Logits)
+			}
+			a.Release()
+			b.Release()
+			return out
+		}
+		bound := 5e-3 // as TestWindowBatch: a session that joins another in the bank a pass earlier or later
+		if !strings.HasPrefix(Device(), "MTL") {
+			bound = 1
+		}
+		plain, back := together(false), together(true)
+		for k := range plain {
+			if d := maxDiff(plain[k], back[k]); d > bound || argmax(plain[k]) != argmax(back[k]) {
+				t.Errorf("beside another session, step %d after the state came back: %.3g from a session that ran no window ahead", k, d)
+			}
+		}
+		c.Close() // one copy of the model at a time
+
+		halves := []*Chunk{loadW(t, path, 0, n/2, 4, ""), loadW(t, path, n/2, n, 4, "")}
+		for _, m := range []int{9, 21} {
+			for _, keep := range []int{2, 4} {
+				held("in two chunks", m, keep, want[[2]int{m, keep}], run(halves, m, keep, toks[160:164]))
+			}
+		}
+		t.Logf("on %s: %d rows compared with a session that ran no window ahead, %d of them computed after a state came back; %d not to the bit, at most %.3g apart",
+			Device(), rows, after, parted, worst)
+	})
+}

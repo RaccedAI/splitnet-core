@@ -28,7 +28,8 @@ A kept session can be continued from two kinds of position:
    prompt. The next turn of the same chat always shares the prompt up to there. Each session holds its last two, which
    also covers regenerating and editing the last message.
 2. **Its end**, when the head ended it (stop token or `max_tokens`). The ring is then at rest with every stage at the
-   same position, so nothing is restored.
+   same position, so nothing is restored; a stage whose last pass was a window goes back to where the tokens end
+   (PROTOCOL-CONSUMER.md, Keep).
 
 What that buys depends on the chat template:
 
@@ -124,7 +125,7 @@ The end-to-end cases:
 
 | What | How much |
 |---|---|
-| One more pass per prompt | The cut at the mark splits the last pass, so the first token waits one more trip round the ring. That is about a decode step: 9 ms on one machine, upward of 92 ms on the four-country Flash-Next ring. Misses pay it too |
+| One more pass per prompt | The cut at the mark splits the last pass, so the first token waits one more pass: a trip round the ring where passes go one at a time, less where several are under way. That is about a decode step: 9 ms on one machine, upward of 92 ms on the four-country Flash-Next ring. Misses pay it too |
 | Mark size | `(convK-1)*convDim + sV*sV*hV` floats per recurrent layer of the chunk. The real shapes were not read when this was written (no model files in that session); at Qwen3-Next-like shapes that is about 2 MB a layer. Host memory is bounded by (`-max-sessions` + `-keep-sessions`) × 2 marks |
 | Device memory | Kept sessions hold their KV rows on every consumer of the path until they expire or are evicted |
 | Rounding | A continued session runs the same prompt in other pass sizes, so its logits differ in rounding from a from-scratch run, as a replay's already do. A seeded request can give different tokens on a hit and on a miss |

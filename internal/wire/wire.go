@@ -16,6 +16,9 @@ const (
 	MaxTokens = 65536
 	// MaxFrame is the largest frame, so the most hidden state one pass may hand on.
 	MaxFrame = 8 << 20
+	// MaxAhead is the most passes of one prompt that may be under way on a path at once (Assign.Ahead), and the most
+	// frames a stage holds that came ahead of its position.
+	MaxAhead = 8
 	// MaxMsg is the largest message of the duplex stream: a relayed frame and its envelope.
 	MaxMsg = MaxFrame + 64<<10
 	// MaxJSON is the largest message of that stream as JSON, in which a frame is base64.
@@ -32,7 +35,8 @@ const (
 	// ErrIncomplete: the model's consumers do not tile it, e.g. "pipeline incomplete: model \"x\": no consumer hosts
 	// layers [8,16) (have [0,8)x2 [16,24)x1)".
 	ErrIncomplete = "pipeline incomplete"
-	// ErrSessionLost: a consumer or bridge the session ran through left; the server replays it on a new session.
+	// ErrSessionLost: a consumer or bridge the session ran through left, or had no room for one of its frames; the
+	// server replays it on a new session.
 	ErrSessionLost = "session lost"
 	// ErrBusy: every consumer of some range is at its session limit.
 	ErrBusy = "pipeline busy"
@@ -69,8 +73,10 @@ func (r Range) Valid(n int) bool { return 0 <= r.Layer0 && r.Layer0 < r.Layer1 &
 // routed experts of each layer with how many a token runs (0 for a dense model, and from a consumer older than
 // these fields, which says none of the four). Encs is how it reads hidden states besides raw, a bit per encoding
 // (bit EncFP4 for EncFP4): none from a consumer older than the encodings, to which every stage then sends raw. Its
-// bit EncRows says that it reads as many rows as a frame holds in its encoding, not only as many as fit raw, and its
-// bit EncInner that it marks its state at a row inside a pass. Keep is how many sessions it keeps for a continue after
+// bit EncRows says that it reads as many rows as a frame holds in its encoding, not only as many as fit raw, its
+// bit EncInner that it marks its state at a row inside a pass, its bit EncAhead that it holds a frame that comes
+// ahead of its position until its turn, and its bit EncSpec that it runs a window ahead of the one before it being
+// settled and follows a head's turns. Keep is how many sessions it keeps for a continue after
 // their run (wire.Keep): 0 from one that keeps none, or that is older than kept sessions. A bridge older than them
 // does not know the field either, so it never passes it on to its peers: Keep > 0 also says that every bridge between
 // the consumer and the one that reads it forwards Keep. Window is how many rows of a pass it keeps pending, so that

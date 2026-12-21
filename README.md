@@ -85,8 +85,24 @@ and hands the hidden states to the next. The last stage, the head, samples the t
 sends it to the first stage, which starts the next step. The bridge is not in that loop. The server long-polls the
 bridge for the tokens and streams them.
 
-One frame is under way per session at any time, and each frame carries its position. A stage drops a frame behind its
-position and ends the session on a gap, so a frame that arrives twice is harmless.
+Each frame carries its position, and a stage runs its session's frames in the order of their positions. It drops a
+frame behind its position, so one that arrives twice is harmless, and holds one that comes ahead of it until the
+frames before it have run.
+
+**Overlap.** Of a prompt, several passes are under way at once on a path of several consumers: as many as it has
+consumers, eight at most (`bridge -ahead`). The first stage runs the next pass as soon as it has handed one on, and the head's `next`
+after each pass, which used to start the next one, now says that one has been round. So the consumers work at the same
+time, and a prompt's frames, which are too large for a link, cross the relay one behind the other, where each waited
+for the one before to come all the way round. While another session of the first stage's consumer is mid-answer, the
+prompt's passes go one at a time as before: on a relayed link that session's frames wait behind the prompt's, behind
+one frame so and behind all that are under way otherwise (`-prompt-hold 0`, which lets a prompt hold answers up, lets
+its passes go ahead there too). That is why frames reach a stage out of order: a prompt's small last
+pass goes over a link and is there before the large one before it has left the relay. A consumer hands its bridge the
+next large frame when the one before is written, so a connection's other messages wait behind one frame, as they did;
+and what the first stages of one consumer have under way together stays within what a relay queues. A relay queue
+that is full all the same costs the session whose frame found no room, which its server replays, and no longer the
+consumer's connection. With one consumer on the path that is older than this, each pass waits for the one before, as
+ever.
 
 **Links.** Every consumer opens one UDP socket and asks its bridge which address it sends from (STUN, on the UDP port
 with the number of the bridge's TCP port). Behind a NAT it also asks the NAT for a port mapping (NAT-PMP). When a
@@ -102,8 +118,8 @@ for what is missing and confirms the whole. A frame that is not confirmed in tim
 and two in a row take the link down until the two ends find each other again. Larger frames (the passes of a prompt)
 and consumers without a link use the relay. A frame of one datagram is sent both ways at once, and one that the link
 loses does not count against it: nothing can ask for it again. While an edge is relayed, a tiny warm frame goes
-along it ten times a second, so that no TCP connection on the way falls back to its starting window between two
-steps.
+along it up to ten times a second, when nothing else waits in the connection's queue, so that no TCP connection on the
+way falls back to its starting window between two steps.
 
 **What goes between stages.** `bridge -hidden` sets how the stages of that bridge's sessions send each other hidden
 states. `raw` is their float32 values as they are: 4 KB a token on the 0.8B, 40 KB on Flash-Next. `deflate`
@@ -139,7 +155,8 @@ that hosts layers exists here, only the way in for one
 **When something fails.** A consumer or a peer bridge that goes away takes its sessions with it. The server then
 starts a new session from the prompt and the tokens it already has, and the answer continues in the same HTTP
 response (up to three times). The sampler draws step k from the request's seed and k alone, so the new head
-continues the same sequence. A session without progress for `-stall` counts as lost too.
+continues the same sequence. A session without progress for `-stall` counts as lost too, and so does one whose frame
+found a bridge's relay queue full.
 
 **Kept sessions.** A chat's next turn repeats the whole conversation, so instead of running all of it again the
 server has the bridge keep a finished session on its consumers (`server -keep 8`) and continues it. While a prompt
@@ -147,7 +164,7 @@ goes through, every stage takes a mark where the generation prompt starts, at th
 new turn: a copy in GPU memory of its recurrent state there (the conv and delta-net state of each recurrent layer,
 and Flash-Next's PLE history; 20 MB for the whole 0.8B, 66 MB for the 35B-A3B). A stage takes it at a row inside a
 pass: the first stage ends a pass there only when a stage of the path is older than that, which costs a prompt one
-more trip round the ring. The KV rows need no copy: a session that runs on from an earlier position overwrites the
+more pass. The KV rows need no copy: a session that runs on from an earlier position overwrites the
 rows past it. After the request the server asks the bridge to keep the session: every stage stops, keeps its state
 and says where it is and which marks it holds. A later request whose prompt shares a prefix with a kept session
 continues it from the furthest mark in the shared part, or from its end when every stage stopped at the same
@@ -254,6 +271,18 @@ would then, and none without a head: a longer window would cost every session of
 since 2026-12-20, on every consumer that loads its weights, and `-lookup 0` turns it off. On Metal a consumer that
 keeps rows pending computes every pass 2 to 10% slower, which a model without a head pays for this default, and with
 several clients for nothing (Measured, Drafts by lookup and the block after it).
+
+With `-draft-ahead 1` on every consumer of a path, a head that looks up more guesses than a window holds sends them
+too. After a run of sixteen tokens it asks lookup for two windows' worth, and sends the second window right behind
+the first, marked as one that runs ahead: on the guess that every row of the first is right. The stages before the
+head run it at once, each from a copy of the session's state that it keeps for the purpose, since the pass of the
+second window takes the rows of the first for good. The head, which gets the windows in their order, has the second
+one's rows when the first was right to its end and the pick after it is the second's first token: sixteen tokens for
+one trip round the ring. When not, it takes rows back as ever; a stage that has to go back into the first window puts
+its copy back first, and the second window is dropped where it is met. A head that sends such windows counts its
+turns, one for each time it takes rows back, and every frame says its turn: position alone no longer tells a frame
+that takes rows back from a late copy of an older one. Only lookup's guesses go ahead: the MTP head's fit one window,
+and a second window is worth its rows only where nearly every guess is right. It is off by default.
 
 **Mixtures of experts.** `-gpu-weights 8GiB` keeps only as many of each layer's routed experts on the GPU as fit, and
 loads the others from the mapped file when a token picks them. `-slot-profile layers.csv` gives the layers that load
@@ -401,7 +430,8 @@ A trace chunk describes one token's trip round the ring (Qwen3.5-0.8B, three con
 
 `ns` is the time the frame spent at the stage and `compute_ns` the engine pass in it, both on that consumer's clock.
 `link_ns` is the time from the stage before handing the frame off to this one receiving it, across two machines'
-clocks: only its sum round the ring is exact. A session's first step has `pos` 0, `tokens_in` the tokens its prompt
+clocks: only its sum round the ring is exact. A pass of a prompt that the first stage started by itself, with several
+under way, was brought by no frame: its `link_ns` is 0, its `direct` false, and its `ns` runs from when it started. A session's first step has `pos` 0, `tokens_in` the tokens its prompt
 ran, and `cached` the ones a kept session it continued already held. `in_bytes` and `out_bytes` are the payloads as they were sent, so
 they show the bridge's `-hidden`. `direct` says the frame came over the two consumers' link. `ping_ns`
 is the round trip between the two stages by the way the frame came: for a direct hop the link's own, which the
@@ -453,7 +483,7 @@ tests.
 | `consumer` | `-stun` | the bridge's address | where to ask which address the UDP socket sends from |
 | `consumer` | `-batch`, `-max-sessions` | 8, 8 | sessions whose steps share a GPU pass, a token or a token and its guesses each, beside a part of one prompt; sessions at once |
 | `consumer` | `-batch-wait` | 500µs | on a consumer that hosts every layer: how long a GPU pass waits for the steps of the other sessions that are mid-answer, so that they share it, eight times as long when it carries a part of a prompt; `0`: it takes the steps that are queued |
-| `consumer` | `-prompt-hold`, `-prompt-rows` | 70ms, 128 | how long a GPU pass that carries a part of a prompt may take while another session of the consumer is mid-answer, whose next token waits for it; and the fewest prompt tokens in such a pass, however long they take. Shorter passes hold the others up for less and take the prompt longer, on a ring by a round trip each; `-prompt-hold 0`: passes as long as the bridge's `-pass` |
+| `consumer` | `-prompt-hold`, `-prompt-rows` | 70ms, 128 | how long a GPU pass that carries a part of a prompt may take while another session of the consumer is mid-answer, whose next token waits for it; and the fewest prompt tokens in such a pass, however long they take. Shorter passes hold the others up for less and take the prompt longer: on a ring by a round trip each where passes go one at a time (`bridge -ahead 1`), by less where several are under way; `-prompt-hold 0`: passes as long as the bridge's `-pass` |
 | `consumer` | `-keep-sessions` | 8 | finished sessions whose state it keeps for the next turn of their chat; they hold GPU memory until a live session needs it |
 | `consumer` | `-max-pos`, `-max-kv-bytes` | 65536, 4GiB | positions a session may reach; GPU memory all sessions may hold, their marks too. Their caches share a tensor a layer. When one no longer fits, that tensor is made anew a quarter larger than what they all take, as far as the limit allows, and the GPU holds the old one beside it while the caches are copied; its memory goes back when the last session ends. Not counted: a second place for the recurrent state of each session that steps together with others (118 MB a session on Flash-Next) |
 | `consumer` | `-gpu-weights` | everything on the GPU | most GPU memory for the weights; routed experts that do not fit are loaded when picked |
@@ -463,12 +493,14 @@ tests.
 | `consumer` | `-draft` | 3 where the model's `mtp-*.gguf` is beside it (or `-mtp` names one), else 0 | tokens the head guesses after each one it samples, 0 to 7, with the model's MTP head; `0` turns these guesses off. Every consumer of a session's path needs it: it has them keep a pass of up to that many rows and one more pending |
 | `consumer` | `-draft-beside` | as many as `-draft` on a CUDA device, else 1 | `-draft`: the most guesses while other sessions are answered beside the head's own, whose steps share its GPU passes and run as many rows as its window has; `0` for none then. On an RTX PRO 6000 every guess beside others gained, on an M1 Pro only the first (Measured) |
 | `consumer` | `-lookup` | 7 (0 with `-seed-only`) | tokens the head guesses after each one it samples, 0 to 7, from the session's own tokens: those that followed where its last ones stood before, after a run of 16 of them instead of the MTP head's guesses, after a run of 6 where no head guesses. It needs no MTP head. Every consumer of a session's path needs it, as with `-draft`: each keeps the larger of the two and one more row pending. Beside other sessions: no more guesses than the MTP head's then. `0` turns these guesses off, and with `-draft 0` too a consumer keeps no rows pending, which on Metal saves a model without a head 2 to 10% of every pass (Measured) |
+| `consumer` | `-draft-ahead` | 0 | `-lookup`: 1 has the head send a second window of looked-up guesses right behind the first after a run of 16 tokens, before the first has come round, and the consumers before it run it from a copy of the session's state that they keep to go back to. Every consumer of a session's path needs it; those before the one with the output layer each hold room for one more copy of a session's recurrent state, as large as a mark, for every session of such a path, within `-max-kv-bytes` |
 | `consumer` | `-mtp` | the one `mtp-*.gguf` beside the model | `-draft`, on the consumer with the output layer: the MTP head's file |
 | `consumer` | `-serve-files`, `-seed-only` | true, false | let pull clients fetch this chunk; do only that |
 | `bridge` | `-listen` | `:7100` | TCP for everything that dials in, UDP for STUN |
 | `bridge` | `-ws` | none | a second address, for pages in a browser: WebSocket over plain HTTP, as an `app` or a `consumer` |
 | `bridge` | `-peer` | none | a bridge to peer with (repeatable) |
 | `bridge` | `-pass` | 1024 | prompt tokens per pass, 4096 at most, and no more than fit an 8 MiB frame of every stage that hands hidden states on, as it sends them: 1379 of Flash-Next's rows in `fp4`, 204 in the other two, and 204 to a consumer built before the count went by encoding. A model on one consumer hands on none. Larger passes run a prompt faster and take more GPU memory (Flash-Next: 1.8 GB more at 4000 than at 1024) |
+| `bridge` | `-ahead` | 0: as many as a path has consumers | passes of one prompt under way at once on a path of several consumers, 8 at most: the first runs the next pass as soon as it has handed one on, unless another session of its consumer is mid-answer. `1`: one at a time, each after the one before has been round |
 | `bridge` | `-hidden` | `fp4` | how stages send each other hidden states: `fp4` (4-bit floats, a seventh of the bytes: the output changes a little), `deflate` (float32 compressed, a sixth smaller and the same values), `raw` (float32 as they are) |
 | `bridge` | `-stall`, `-session-idle` | 2m, 10m | a session without progress is lost; one nobody polls is ended |
 | `bridge` | `-print-key` | | print this bridge's key line and exit |
@@ -1327,3 +1359,207 @@ ms, and the same build with them in 8.74, 18.26 and 23.70. A fourth run of the d
 single-session passes took 12.08 ms and its one client got 69.9 tokens a second, with 17.74 and 22.96 ms for four and
 eight sessions as in the other three, and what slowed its first half minute was not looked into. Not run: several
 clients of a model without a head on a card, and several sessions of a larger model without one on Metal.
+
+**Passes under way on a ring, windows ahead, and Phase 5's gates** (2026-12-20, Qwen3.8-Flash-Next in Q4_K_M with its
+MTP head in Q4_0 on two rings of rented cards, ggml 1.2.0, through a throwaway bridge on a rented box in France with
+this Mac's server behind it: fp4 frames, greedy, every consumer with `-draft 3 -lookup 7`. The ring of two is an RTX
+PRO 5000 in Nebraska with layers 0 to 24 and an RTX PRO 6000 Max-Q in Virginia with the rest, 39 to 42 ms apart there
+and back at the least, with a direct link for the frames of a step, 107 and 89 ms from the bridge. The ring of four
+has twelve layers a card: an RTX 6000 Ada in France, an A100 in Sweden, an RTX 6000 Ada in Finland and an RTX 5090 in
+Italy, which its host holds at 575 W of its 600, 15 to 52 ms from the bridge; the Swedish box punched no link, so
+every frame into it and out of it took the relay. "Before" is the Phase 4 build, commit `7e6bd67`, on the same boxes,
+in runs between the others. A long prompt is one of three texts of about 4,070 and of about 16,180 tokens, 16 tokens
+asked of each: 4 and 16 passes of 1,024 rows, 25 and 98 MB of frames. Seconds to the first token: a run's median with
+its prompts in brackets, and a run again after a semicolon):
+
+| | ring of two, 4,070 tokens | ring of two, 16,180 | ring of four, 4,070 | ring of four, 16,180 |
+|---|---|---|---|---|
+| Before | 8.6 (8.4, 8.6, 9.3); 10.7 (7.5, 10.7, 11.0) | 33.6 (33.2, 33.6, 36.0); 39.2 (26.7, 39.2, 40.1) | 12.2 (10.9, 12.2, 15.7); 14.1 (10.7, 14.1, 16.1) | 55.5 (43.0, 55.5, 67.1); 61.7 (42.5, 61.7, 78.5) |
+| This build with `bridge -ahead 1`: one pass under way | 10.0 (9.2, 10.0, 10.1) | 36.0 (34.2, 36.0, 44.1) | 17.6 (14.4, 17.6, 23.0) | 64.2 (57.6, 64.2, 90.8) |
+| This build: as many under way as the ring has consumers | 4.6 (4.0, 4.6, 5.0); 5.3 (5.0, 5.3, 7.1) | 14.4 (12.3, 14.4, 15.1); 16.6 (15.3, 16.6, 18.4) | 6.8 (4.2, 6.8, 8.3); 4.0 (3.9, 4.2); 6.8 (5.6, 6.8, 7.0); 6.2 (5.9, 6.2, 6.5) | 17.8 (16.5, 17.8, 18.3); 13.7 (12.0, 15.4); 17.2 (17.0, 17.2, 38.7); 17.2 (17.1, 17.2, 20.2) |
+| `-ahead 2` | | | 10.1 (8.7, 10.1, 21.8) | 47.7 (30.7, 47.7, 52.4) |
+| `-ahead 4` on the ring of two, `-ahead 8` on the ring of four | 5.1 (4.2, 5.1, 7.4) | 14.8 (10.7, 14.8, 36.6) | 6.1 (4.2, 6.1, 6.3) | 17.4 (16.9, 17.4, 20.7) |
+| The default, in passes of 512 rows | 5.7 (5.7, 5.7, 6.1) | 18.6 (18.2, 18.6, 19.6) | | |
+| The default, in passes of 1,370 rows | 9.2 (6.0, 9.2, 11.2) | 21.4 (20.3, 21.4, 36.4) | | |
+
+A 16k prompt's first token comes after 14.4 s where it took 33.6, and after 16.6 for 39.2 when both were run again:
+0.43 and 0.42 of the time, where the plan asked for two thirds on this ring and called half the ideal. On the ring of
+four it comes after 17.2 s for 58.6, by the medians of all eleven and all six prompts of the two builds. A 4k prompt
+takes about half its time on both rings. With one pass under way this build read a prompt in 36.0 s on the ring of
+two, between the control's 33.6 and 39.2. On the ring of four it took 64.2 s, and 17.6 for a 4k prompt, slower than
+the control's two runs (55.5 and 61.7; 12.2 and 14.1), the nearer of which was half an hour before it on a hop that
+slowed through the afternoon; no control run stands beside that one.
+
+The consumers' own logs of their passes say what changed. Before, and with `-ahead 1`, no two stages computed at the
+same moment: none of 1,398 whole passes of long prompts ran while another stage ran one (the consumers' clocks are
+compared through the decode frames, and what that leaves in doubt, 20 ms on the ring of two and 35 on the ring of
+four, is cut off both ends of every pass). The first stage started a pass every 2.1 to 2.4 s on the ring of two and
+every 3.6 to 4.1 s on the ring of four, and sat idle for nine tenths of that and more. With the default it starts one
+every 0.84 and 1.07 s on the ring of two and every 0.39 to 1.01 s on the ring of four, by its four runs. There 191 of
+the 1,324 passes of those runs ran while another stage ran one, and the stages' times of a prompt's passes add up to
+1.07 to 1.50 of the prompt's own time at the median prompt of a run (0.54 to 1.73 over single prompts), where they
+came to a third of it. On the ring of two they come to 0.6 of it, and 4 of
+174 and 8 of 120 passes ran beside another stage's: its stages take 0.45 and 0.12 s for a pass and a frame about a
+second to cross the relay, so a pass there runs mostly while the frames before it are on their way.
+
+The relay sets the pace on both rings, and its speed moved from minute to minute. Megabits of frames a second over a
+whole 16k prompt: 20 to 29 before and 43 to 64 with the default on the ring of two, 10 to 18 and 39 to 66 on the ring
+of four, with one prompt there at 20. Sent by itself, a 6 MB frame took 1.0 to 2.0 s from one US card through France
+to the other, 1.5 at the median of each of the control's first three prompts and 0.9 to 1.8 in its second run. With
+two passes under way it took 0.7 to 1.2 s at the median of a prompt, and 1.1 to 1.4 in the second run, the wait behind
+the frame before it counted in. Every box restarts a connection's window after it has idled
+(`tcp_slow_start_after_idle` is 1 on all seven), and no warm frame goes along a relay whose two ends have a direct
+link, as these two have; no run here took the causes apart. Twice the path itself gave way. One prompt of the
+`-ahead 4` run had a frame leave the first card every 2.15 s for all of its 36.6 s, 21.5 Mbit/s over the prompt. And
+in one run on the ring of four the bridge's path to the Swedish box stood still for 20 s, which dropped that consumer;
+it was back two seconds later, and the run lost two of its six prompts, its whole round and the first twelve requests
+of its four clients, 33 of the ring's 1,043 requests. None of the ring of two's 927 failed.
+
+More passes under way than the ring has consumers read a prompt no sooner, and fewer later: four on the ring of two in
+14.8 s for 14.4, eight on the ring of four in 17.4 for 17.8, and two there in 47.7. More rows a pass did not either,
+in one run of each: 18.6 s in passes of 512 rows and 21.4 in passes of 1,370, which is what an 8 MiB frame holds,
+while the first stage's engine works a fifth of a prompt's time. Nothing here says the size of a frame holds a prompt
+up, and a pass that spans several frames, left open since Phase 2, stays unbuilt.
+
+A prompt's passes go ahead only while no other session of the first consumer is mid-answer. The table's runs of the
+default on the ring of two, and its first on the ring of four, were made before that rule, and so were these, with a
+16k prompt sent while two clients ran short requests one after another. On the ring of two the prompt took 29.0 and
+14.7 s for 39.1 and 39.4, and the clients made 59.0 and 51.7 tokens a second while it was read for 65.1 both times
+(58.7 and 67.7 before it came, for 68.2 and 68.1), none waiting longer for a token than 0.25 s for 0.44. On the ring
+of four it took 23.8 s for 69.9, and the clients made 6.1 tokens a second for 20.6 and waited up to 3.4 s for one for
+1.7. The frames of their steps take the relay into the Swedish box and out of it, where the prompt's go too, and by
+the hop records they took 0.9 s on the way into it at the mean, for 0.14 with the control. With eight passes under
+way the prompt took 16.7 s and the clients made 7.3.
+
+With the rule the ring of four reads such a prompt one pass at a time again, and at first still slower than the
+control, each time beside the run before it: in 79.3, 94.9, 82.7 and 117.5 s for 69.9, 72.3, 75.1 and 76.7, the
+clients at 19.1, 16.1, 20.5 and 14.6 tokens a second for 20.6, 22.4, 21.7 and 21.4. Two runs with the builds mixed,
+one of each, pointed at the consumers: the Phase 4 build's under this build's bridge took 75.2 s, this build's under
+the Phase 4 build's bridge 139.4. What a consumer did differently there was to hold a large frame back until at most
+64 KiB of frames of any size waited in its connection's queue, and on a slow connection the steps of two clients can
+keep more than that waiting for as long as they answer. A large frame now waits for another large one only, and takes
+its place behind the small ones as it did before the phase. With that the prompt took 66.0, 80.5 and 121.6 s, in that
+order between the control's 76.7, 61.6 and 124.7: in the control's last run the hop into the Swedish box took 1.9 s a
+frame, where it had taken 0.5 to 1.1. Three runs on a hop that moved so far do not prove the cause; they no longer
+show the difference. Neither change ran on the ring of two, which was gone by then.
+
+Four clients on short requests for three minutes get what they got: on the ring of four 60.3 tokens a second with the
+build as it stands and 60.4 twice before the last change, for the control's 62.7, 60.4 and 61.5, and 56.5 in the run
+that lost the Swedish box for a moment. On the ring of two, before the rule, 116.5 and 131.7 for 121.6 and 126.7; two
+runs on the ring of four before it, 52.2 and 51.0, each met seconds in which the relayed hop passed nothing.
+
+With `-draft-ahead 1` a head that has looked up more guesses than a window holds sends a second window behind the
+first (ms a token in the round, one request at a time, of which each kind has one answer; the two figures are two
+runs):
+
+| | ring of two: before | this build | with `-draft-ahead 1` | ring of four: before | this build | with `-draft-ahead 1` |
+|---|---|---|---|---|---|---|
+| The code edit, 103 tokens | 10.8 | 10.9 | 7.7 | 25.9 | 27.1 | 22.0, 19.4 |
+| The function's completion, 383 tokens | 12.5 | 12.6 | 9.8 | 31.3 | 31.6 | 24.2, 26.0 |
+| JSON | 15.8 | 15.8 | 16.2 | 37.5 | 42.7 | 36.7, 40.0 |
+| SQL | 17.1 | 17.7 | 16.9 | 39.6 | 39.9 | 39.1, 43.8 |
+| A word problem | 16.8 | 17.2 | 17.0 | 41.4 | 41.1 | 41.0, 44.2 |
+| A translation | 18.7 | 18.8 | 18.8 | 52.3 | 52.6 | 51.2, 55.9 |
+| A story of 767 tokens | 27.1 | 27.5 | 27.8 | 62.3 | 62.8 | 64.7, 67.8 |
+| All 19 answers: their tokens over their seconds | 22.2 | 22.6 | 21.8 | 51.6 | 52.3 | 57.4, 54.1 |
+| A window's trip round the ring, median ms | 62.8 | 63.6 | 62.6 | 146.9 | 148.6 | 148.4, 157.3 |
+
+A second window goes out in the code edit and in the function's completion, behind 5 of the one's 17 windows and 16 of
+the other's 75, and saves those trips: 19 to 29% of the time of a code edit's token and 18 to 23% of a completion's.
+None of the 63 windows sent ahead in the three runs was taken back, and in each run all 19 answers are the text of the
+run without. No other kind sends one. Those run as they did on the ring of two, within 0.8 ms a token. On the ring of
+four the first run met the relayed hop's stalls in three answers, one of them 1.8 s between two tokens, and in the
+second every trip took 9 ms longer than in the run it stands beside: its SQL, word problem, translation and story are
+3 to 5 ms a token slower, and over all answers both runs come out behind. For a window ahead a stage before the head
+keeps a copy of the session's recurrent state, 60 to 250 MiB more on a card at the end of these runs. The flag stays
+off by default until a ring of cards has taken a window back, which neither did. A ring has put the copy back once, in
+forty windows with Qwen4-35B-A3B on this Mac; a card has in the engine's test, on a rented RTX PRO 6000 Blackwell that
+evening, with and without ggml-cuda's fusion of ops, on the 0.8B and on two tiny `qwen4exp` models, whose attention
+the CPU runs there. Of the 1,290 rows a model that the test compares for a session alone, the 855 computed after a
+state came back among them, every one has the bits of a session that ran no window ahead; a model in two chunks and a
+session beside another in the bank passed there within the looser bounds the test sets off Metal (0.1 nats; a logit
+within 1 and the same first choice). One long window from the head in its place (`-draft 7`, one run on the ring of
+four) lands 3.42 tokens a window for 2.91 at 176 ms a trip for 149: JSON at 21.4 ms a token for 42.7 and SQL at 26.3
+for 39.9, a story at 68.7 for 62.8 and the completion at 48.6 for 31.6, all answers at 57.3 for 52.3, and 6 of the 19
+the default's text.
+
+The plan's gates for the phase. The records show stages busy at the same time, where they never were: met on both
+rings, on the ring of two mostly as passes that run while frames cross. The ring of two reads a prompt in two thirds
+of the Phase 4 build's time or less: in 0.43 and 0.42 of it. With windows ahead the same seed gives the same tokens:
+on the stand-in rings of the tests token for token, in the engine's test a session alone goes on bit for bit after a
+window is taken back, on Metal and on CUDA, and on the rings every answer is the text of the run without; reruns are
+counted, and there were none. A token on the ring of four takes less time than with the Phase 4 build: the code edit's
+and the completion's do, 22.0 and 19.4 ms for 25.9 and 24.2 and 26.0 for 31.3, and over a whole round the two runs do
+not, for what the hop did in them.
+
+Before the rings, on this Mac: the 0.8B as three consumers behind relay legs slowed to 10 Mbit/s, where a pass's frame
+takes a second to cross, read a 16k prompt in 17.1 s for the Phase 4 build's 45.0, and in 14.1 with eight passes under
+way, every answer the control's text; and
+Qwen4-35B-A3B as two consumers gave four code answers the same text with and without `-draft-ahead 1`, in 14.7, 9.0,
+6.2 and 18.2 s for 18.3, 10.3, 7.2 and 19.5.
+
+One afternoon, a ring of each kind, one to seven runs a set-up, and a relay whose speed no run controls: 1,970
+requests in 31 runs, $11.91 by the account's credit, of which $11.09 by the seven boxes' hours, every instance
+destroyed. Not run: the rule for answering sessions and the change to a large frame's wait on the ring of two, or on
+any ring whose links are all direct; a window taken back by a ring of cards; a relay queue that overflows; a path
+through a peer bridge or with a consumer older than this build; and Qwen4-35B-A3B on a ring.
+
+**Flash-Next on one card, beside vLLM and Basalt again, after the five phases** (2026-12-20, a rented RTX PRO 6000
+Blackwell with 96 GB whose host holds it to 400 W, as the card of 2026-12-08 was held by that day's power record: the
+requests, the settings, the vLLM build and the Basalt release of that paragraph. splitmeshai as the tree stood after
+Phase 5, on ggml 1.2.0 built there, Q4_K_M with the model's MTP head in Q4_0 beside it, one consumer of all 48 layers
+with no flag but the model's folder: `-draft 3`, `-lookup 7` and passes of 1,024 rows by default. Medians; the last
+column is the paragraph of 2026-12-08, from its host):
+
+| | vLLM | splitmeshai | Basalt | Basalt, no drafting | splitmeshai on 2026-12-08 |
+|---|---|---|---|---|---|
+| Decode, tokens a second | 148 | 159 | 341 | 197 | 132 |
+| The same prompts' decode rate against vLLM's | | 1.11 | 2.37 | 1.26 | 0.74 |
+| The first token of a prompt under 500 tokens | 211 ms | 58 ms | 145 ms | 189 ms | 105 ms |
+| The first token of a prompt of 16,200 tokens | 1.49 s | 3.61 s | 1.97 s | 2.01 s | 12.5 s |
+| A prompt's tokens a second, at 4k and at 16k | 10,434 and 10,870 | 4,784 and 4,480 | 7,048 and 8,224 | 6,809 and 8,038 | 1,380 and 1,290 |
+| Decode after a prompt of 4k and of 16k | 143 and 151 | 139 and 138 | 328 and 352 | 197 and 197 | 95 and 60 |
+| Tokens a second over whole requests of the eight short kinds of prompt: 1, 4, 8 clients | 141, 321, 383 | 173, 394, 507 | 290, 343, 372 | 161 with 1 | 120, 138, 188 |
+| The same over all 16 kinds of prompt, 1 client | 119 | 125 | 229 | 144 | 72 |
+| A chat's later turns: the first token; prompt tokens kept, of 549 | 213 ms; 0 | 44 ms; 500 | 82 ms; 500 | 238 ms; 506 | 65 ms; 500 |
+| From the start of the processes to the first answer | 488 s | 46 s | 30 s | 30 s | 42 s |
+| Most GPU memory in use, MiB | 95,194 | 91,159 | 78,163 | 77,231 | 85,756 |
+| The longest wait inside an answer, 95th percentile | 0.03 s | 0.03 s | 0.02 s | 0.02 s | 0.13 s |
+| Round 1 sent again: the same text | 4 of 19 | 19 of 19 | 19 of 19 | | 18 of 19 |
+| Answer checks passed: MMLU, HotpotQA, JSON, HumanEval | 9, 10, 12, 11 of 12 | 9, 10, 12, 11 of 12 | 11, 10, 12, 11 of 12 | 3, 3, 4, 3 of 4 | 9, 10, 12, 11 of 12 |
+
+At its defaults splitmeshai decodes 1.11 times as fast as vLLM on the same prompts (1.08 to 1.13 by the prompts' 95%
+interval), where it stood at 0.74, and Basalt 2.37 times. A window of the head's guesses and lookup's lands 2.82
+tokens over all answers (26,112 of 44,169 guesses right; lookup's 2,186 of 2,359, in 337 of the 14,311 windows): 5.4
+and 5.5 on a function's completion and a code edit, which run at 320 and 331 tokens a second for vLLM's 212 and 211,
+and 2.30 on a story, 132 for 124. After a prompt of 4k and of 16k it decodes at 139 and 138 for vLLM's 143 and 151,
+the two kinds where it is not ahead. A prompt is still where it loses: 4,480 tokens a second, 0.41 of vLLM's rate and
+0.54 of Basalt's, so the first token of a 16k document takes 3.6 s for 1.5 and 2.0. Under 500 tokens of prompt its
+first token comes in 58 ms for 211 and 145, and on a chat's later turns in 44 ms for 213 and 82. Four and eight
+clients get 394 and 507 tokens a second between them where vLLM's get 321 and 383 and Basalt's 343 and 372: in three
+minutes its eight clients had 552 answers, vLLM's 423 and Basalt's 403, at 4,567 tokens a watt-hour for 4,034 and
+3,352. One client alone gets more from Basalt, 290 for 173, and Basalt with its drafting off still decodes at 197,
+above splitmeshai with its own. Round 1 sent again is the same text 19 of 19 times, and the answer checks are level
+within what 12 items show (HumanEval 11 of 12 for each engine, as on 2026-12-08; MMLU 9, 9 and 11, where vLLM had 11
+that day).
+
+Against 2026-12-08, splitmeshai decodes at 159 tokens a second for 132, reads a prompt at 4,480 for 1,290, so that a
+16k document's first token comes after 3.61 s for 12.5, decodes after that document at 138 for 60, and gives one, four
+and eight clients 173, 394 and 507 for 120, 138 and 188. It holds 5,403 MiB more of the card, about 2,100 of them the
+head's weights. The plan's estimates for one card were a prompt at several thousand tokens a second, about 165 after a
+16k prompt and about 350 for eight clients. The hosts of the two days are not one, though, and splitmeshai's build of
+2026-12-08 did not run on this one, so no figure here parts the build from the host. Their cards are level: a probe on
+the idle card multiplies matrices 48.1 times a second for 49.0, and Basalt with drafting off decodes at 197 for 196.
+Beside the card this host has two EPYC 7452 where that one had an EPYC 9374F, and a newer driver, and the two engines
+whose software did not change moved apart on it: vLLM decodes at 148 for 158, serves eight clients at 383 for 472 and
+takes 211 ms to a short prompt's first token for 138, while Basalt decodes at 341 for 308. With these defaults on the
+card of 2026-12-19, a third host, the same four rounds ran a chat's turns at 205 tokens a second for 152 here, a story
+at 179 for 133 and a code edit at 450 for 388.
+
+One host, one evening, one run of each engine: 138 minutes at $1.34 an hour, 67 of them downloading 440 GB over the
+host's 110 MB/s, $4.03 by the account's credit, a first card included, which its host held to 450 W and which was
+given up after three minutes, before the record of 2026-12-08 had been read for that day's limit, and the instance
+destroyed; $15.94 with the rings. NVFP4 weights, which the plan let ride in this session if a GGUF of them existed and
+passed a check, did not: one exists, and ggml 1.2.0 refuses a matrix product on an NVFP4 weight that comes without a
+scale, which the engine does not pass (docs/LEFT-OUT.md). While the card waited for a download, with nothing being
+measured, the engine's `TestWindow` and `TestWindowAhead` ran on it, which is the card of the paragraph above.

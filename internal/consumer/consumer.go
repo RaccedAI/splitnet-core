@@ -44,14 +44,24 @@ type Config struct {
 	Lookup       int           // tokens a head guesses from the session's own tokens, where its last ones stood before (lookup), before it asks its engine; 0: none. While another session is mid-answer, no more than the engine's guesses then
 	LookupMin    int           // how many tokens must have stood before for that where the engine makes no guesses (0: lookupMin)
 	LookupSure   int           // and how many where it does, whose guesses lookup's then replace (0: lookupSure)
+	DraftAhead   int           // windows a head sends behind one whose rows it has not had back, of the guesses it looks up after a run of LookupSure tokens; 0: none, 1 at most. A stage before a head saves its state for such a window (Saver), and the consumer says wire.EncSpec
 	Mix          bool          // the engine takes windows of several sessions, and one other request of several rows, in a pass with single-row steps of other sessions (Engine.Forward)
+
+	// MaxFlying is how many bytes of frames the first stages of this consumer may have under way together when one of
+	// them runs a pass of its prompt ahead of the head's answer to the ones before (Assign.Ahead); a session's first
+	// pass under way is not asked. 0 is maxFlying, by what a relay's connection queues.
+	// ponytail: counted for the stages of one consumer. Several consumers that are first stages before one consumer
+	// can fill its bridge's queue all the same, which then costs sessions (bridge.stuck); a count by the stage that
+	// receives, told to the one that sends, if that is ever seen.
+	MaxFlying int64
 
 	// PromptHold is how long an engine pass that carries a part of a prompt may take while another session of this
 	// consumer is mid-answer (0: as long as it takes). A first stage then cuts a prompt into passes of the consumer's
 	// hold rows at most: 128 at first, of which the worker takes off a quarter after such a pass of that many rows that
 	// took longer, down to PromptRows, and to which it adds a quarter after one that took less than three quarters as
-	// long. A pass of few rows takes nearly as long as one of many, and on a ring each is a trip round it, so a device
-	// that cannot meet the hold does better to miss it than to read a prompt a few rows at a time.
+	// long. A pass of few rows takes nearly as long as one of many, and on a ring each is a trip round it where passes
+	// go one at a time, so a device that cannot meet the hold does better to miss it than to read a prompt a few rows
+	// at a time.
 	PromptHold time.Duration
 	PromptRows int // the fewest hold rows, and no fewer than Window: a head's token and its guesses stay one pass
 
@@ -112,6 +122,7 @@ type Consumer struct {
 
 	holdRows  atomic.Int64 // the most rows a first stage puts in a pass of a prompt while another session is mid-answer (Config.PromptHold); the worker sets it
 	answering atomic.Int32 // stages that are mid-answer (stage.mid)
+	flying    atomic.Int64 // bytes of the frames its first stages have handed on that the head has not answered (stage.flying)
 
 	markOnce  sync.Once // logs the size of a mark
 	draftOnce sync.Once // logs why the engine gave no drafts
@@ -122,6 +133,9 @@ func New(cfg Config) (*Consumer, error) {
 	cfg.MaxSessions = max(cfg.MaxSessions, 1)
 	cfg.MaxBatch = max(cfg.MaxBatch, 1)
 	cfg.PromptRows = max(cfg.PromptRows, cfg.Window, 1)
+	if cfg.MaxFlying <= 0 {
+		cfg.MaxFlying = maxFlying
+	}
 	cfg.Info.MaxSessions = cfg.MaxSessions
 	cfg.Info.ServesFiles = cfg.Files != nil
 	cfg.Info.Seed = cfg.Engine == nil
@@ -140,6 +154,12 @@ func New(cfg Config) (*Consumer, error) {
 	}
 	if cfg.Engine != nil {
 		cfg.Info.Keep, cfg.Info.Window, cfg.Info.Fork = cfg.KeepSessions, cfg.Window, true
+	}
+	if _, saves := cfg.Engine.(Saver); !saves || cfg.Window == 0 {
+		cfg.DraftAhead = 0
+	}
+	if cfg.DraftAhead = min(max(cfg.DraftAhead, 0), 1); cfg.DraftAhead > 0 {
+		cfg.Info.Encs |= 1 << wire.EncSpec
 	}
 	if cfg.Wire == nil {
 		cfg.Wire = wire.NewConn

@@ -22,7 +22,8 @@ function timed(legs) {
 /**
  * stepFlights turns one trace step into sequential flights between graph nodes (ids as layoutGraph gives them). A
  * frame reaches each stage from the stage before it, and the first stage from the head: the sampled token of the step
- * before, or "next" between two passes of a prompt. A session's prompt reaches its first stage from the server through
+ * before, or "next" between two passes of a prompt. (With several passes of a prompt under way no frame starts the
+ * later ones, and the trace does not say which: they are drawn as if the head had sent for each.) A session's prompt reaches its first stage from the server through
  * the bridge. A hop that arrived over a direct link is one flight along the ring's side (side: true); a relayed one
  * goes through the two stages' bridges (via maps a consumer to its bridge's node; the home bridge when it has none).
  * Each flight lasts the link time plus the receiving stage's time. The token then goes head → home bridge → server →

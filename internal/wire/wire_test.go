@@ -38,6 +38,16 @@ func TestFrame(t *testing.T) {
 	if got, err := ParseFrame(enc.Append(nil)); err != nil || got.Enc != EncFP4 {
 		t.Fatalf("a frame of hidden states in an encoding: %+v, %v", got, err)
 	}
+	turned := f // a head's turn and its window ahead ride in the flags, beside last or without it
+	for _, c := range []struct {
+		turn        uint8
+		ahead, last bool
+	}{{1, false, true}, {MaxTurn - 1, true, false}, {37, true, true}, {0, true, false}} {
+		turned.Turn, turned.Ahead, turned.Last = c.turn, c.ahead, c.last
+		if got, err := ParseFrame(turned.Append(nil)); err != nil || !reflect.DeepEqual(got, turned) {
+			t.Fatalf("a frame of turn %d (ahead %v, last %v): %+v, %v", c.turn, c.ahead, c.last, got, err)
+		}
+	}
 	tok := Frame{Kind: KindTokens, Enc: EncDeflate, Session: 1, T: 1, Payload: Tokens([]int32{5})}
 	next := Frame{Kind: KindNext, Session: 1, Pos: 128}
 	if got, err := ParseFrame(next.Append(nil)); err != nil || got.Kind != KindNext || got.Pos != 128 || len(got.Payload) != 0 || got.Hops != nil {
@@ -59,7 +69,6 @@ func TestFrame(t *testing.T) {
 		"trailing":         append(bytes.Clone(b), 0),
 		"another version":  append([]byte{2}, b[1:]...),
 		"unknown kind":     append([]byte{1, 9}, b[2:]...),
-		"unknown flag":     append([]byte{1, 1, 0, 2}, b[4:]...),
 		"unknown encoding": append([]byte{1, 1, EncFP4 + 1}, b[3:]...),
 		"encoded tokens":   tok.Append(nil),
 	}
@@ -275,6 +284,31 @@ func TestConnLimits(t *testing.T) {
 	z.Send(&Msg{Data: &ReadReply{Data: big}})
 	if err := z.SendWait(ctx, &Msg{Data: &ReadReply{Data: big}}); !errors.Is(err, context.DeadlineExceeded) || z.Err() != nil {
 		t.Fatalf("SendWait on a full queue: %v (connection: %v)", err, z.Err())
+	}
+	// What can be lost is dropped where there is no room for it, and the connection stays.
+	if z.Offer(&Msg{Data: &ReadReply{Data: big}}) || z.Err() != nil || !z.Offer(&Msg{End: &End{}}) {
+		t.Fatalf("Offer on a full queue: the connection: %v", z.Err())
+	}
+	// A message that goes alone waits while a large one is queued, however much room there is, and goes at once
+	// behind small ones, however many of them wait: three frames of a step's rows are more than a direct link's
+	// message, and on a slow connection as many wait at any moment for as long as other sessions answer.
+	ca, cb = net.Pipe()
+	defer cb.Close()
+	z = NewConn(ca)
+	defer z.Close(nil)
+	small, large := &Msg{Data: &ReadReply{Data: make([]byte, 48<<10)}}, &Msg{Data: &ReadReply{Data: make([]byte, 1<<20)}}
+	z.Send(small) // with the writer, which nobody reads from
+	z.Send(small)
+	z.Send(small)
+	ctx1, cancel1 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel1()
+	if err := z.SendAlone(ctx1, large); err != nil {
+		t.Fatalf("SendAlone behind small messages: %v", err)
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	if err := z.SendAlone(ctx2, large); !errors.Is(err, context.DeadlineExceeded) || z.Err() != nil {
+		t.Fatalf("SendAlone behind a large message: %v (connection: %v)", err, z.Err())
 	}
 }
 

@@ -31,6 +31,7 @@ type Config struct {
 	Known              string        // the file that pins the keys of the bridges this one dials as a peer
 	Pass               int           // prompt tokens per pass through the pipeline (1024); fewer where a stage's frame holds fewer rows (passFor)
 	Enc                uint8         // how the stages of its sessions send each other hidden states (wire.EncRaw; cmd/bridge asks for EncFP4)
+	Ahead              int           // passes of a prompt under way at once on a path of several stages (0: as many as it has stages; 1: one, each started by the head's next), wire.MaxAhead at most (aheadFor)
 	MaxHandshakes      int           // concurrent admissions (32)
 	MaxHandshakesPerIP int           // concurrent admissions from one address (4)
 	MaxRequests        int           // pending connection requests kept (64)
@@ -340,6 +341,8 @@ func (b *Bridge) fromStage(n *node, m *wire.Msg) {
 		case r == nil || !contains(r.path, n):
 		case r.isKept(): // its state went from that stage
 			b.free(r.id)
+		case m.Fail.Lost: // a bridge on the way had no room for one of its frames: a new session may fare better
+			b.finish(r, wire.WhyLost, m.Fail.Err)
 		default:
 			b.finish(r, wire.WhyFailed, fmt.Sprintf("consumer %s (layers %s): %s", n.id, n.info.Layers, m.Fail.Err))
 		}

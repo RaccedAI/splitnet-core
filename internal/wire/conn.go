@@ -19,6 +19,11 @@ const (
 	heartbeat    = 5 * time.Second  // a connection that sent nothing for this long sends a Ping
 	readIdle     = 20 * time.Second // one that hears nothing for this long is dead
 	writeTimeout = 30 * time.Second
+	// aloneSlack is the most a message weighs that a message which goes alone (SendAlone) does not wait for: as much
+	// as a direct link carries in one message. The small frames of other sessions' steps never hold a large one back,
+	// however many of them wait (on a slow connection their stream need not thin out, and the large frame's session
+	// would wait for as long as they come); a heavier message always does.
+	aloneSlack = 64 << 10
 )
 
 // RemoteError is the error of a call that the other side answered with one, as opposed to a connection that failed.
@@ -41,6 +46,8 @@ type Conn struct {
 	max    int64
 	out    chan *Msg
 	queued atomic.Int64
+	large  atomic.Int64        // the messages heavier than aloneSlack among those that wait, the one being written included
+	alone  chan struct{}       // held by the sender whose message goes alone next (SendAlone): they go in the order they came
 	last   atomic.Pointer[Msg] // the message after which the writer hangs up (Goodbye)
 	done   chan struct{}
 	once   sync.Once
@@ -68,9 +75,19 @@ func NewJSONConn(c net.Conn) *Conn {
 }
 
 func newConn(c net.Conn, enc interface{ Encode(any) error }, dec interface{ Decode(any) error }, lr *io.LimitedReader, max int64) *Conn {
-	w := &Conn{c: c, enc: enc, dec: dec, lr: lr, max: max, out: make(chan *Msg, queueLen), done: make(chan struct{}), calls: map[uint64]chan *Msg{}}
+	w := &Conn{c: c, enc: enc, dec: dec, lr: lr, max: max, out: make(chan *Msg, queueLen), alone: make(chan struct{}, 1), done: make(chan struct{}),
+		calls: map[uint64]chan *Msg{}}
 	go w.write()
 	return w
+}
+
+// count puts a message among those that wait (n 1) or takes it out (n -1), and gives the bytes that wait after that.
+func (w *Conn) count(m *Msg, n int64) int64 {
+	wt := weight(m)
+	if wt > aloneSlack {
+		w.large.Add(n)
+	}
+	return w.queued.Add(n * wt)
 }
 
 // weight is what a message counts toward maxQueued.
@@ -98,7 +115,7 @@ func (w *Conn) write() {
 		}
 		w.c.SetWriteDeadline(time.Now().Add(writeTimeout))
 		err := w.enc.Encode(m)
-		w.queued.Add(-weight(m)) // it counted until it was written
+		w.count(m, -1) // it counted until it was written
 		if err != nil || m == w.last.Load() {
 			w.Close(err)
 			return
@@ -146,7 +163,7 @@ func (w *Conn) Send(m *Msg) bool {
 		return false
 	default:
 	}
-	if w.queued.Add(weight(m)) > maxQueued {
+	if w.count(m, 1) > maxQueued {
 		w.Close(ErrOverflow)
 		return false
 	}
@@ -159,27 +176,47 @@ func (w *Conn) Send(m *Msg) bool {
 	}
 }
 
-// Offer queues a message if there is room and drops it if there is none: for what the next one like it makes up for.
+// Offer queues a message if there is room and drops it if there is none, among the messages that wait or among the
+// bytes of their frames and file pieces: for what the next one like it makes up for, and for a frame whose session can
+// be lost without the connection, and every other session through it, going too.
 func (w *Conn) Offer(m *Msg) bool {
 	select {
 	case <-w.done:
 		return false
 	default:
 	}
-	w.queued.Add(weight(m))
+	if w.count(m, 1) > maxQueued {
+		w.count(m, -1)
+		return false
+	}
 	select {
 	case w.out <- m:
 		return true
 	default:
-		w.queued.Add(-weight(m))
+		w.count(m, -1)
 		return false
 	}
 }
 
 // SendWait queues a message, waiting for room: for a sender that can afford to be held back, as a stage with its own
 // output can.
-func (w *Conn) SendWait(ctx context.Context, m *Msg) error {
-	for w.queued.Load()+weight(m) > maxQueued && w.queued.Load() > 0 {
+func (w *Conn) SendWait(ctx context.Context, m *Msg) error { return w.sendWait(ctx, m, maxQueued) }
+
+// SendAlone queues a message once no message heavier than aloneSlack waits before it, the one being written included.
+// A stage sends its large frames so: however many of them it has ready, the connection's other messages wait behind
+// one of them at most, as when a session had one frame under way, and the frame takes its place behind the small ones
+// that wait, as it did then. Those that wait to go alone go in the order they came, so that none of several sessions'
+// frames waits for more turns than there are sessions.
+func (w *Conn) SendAlone(ctx context.Context, m *Msg) error {
+	select {
+	case w.alone <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-w.done:
+		return w.err
+	}
+	defer func() { <-w.alone }()
+	for w.large.Load() > 0 {
 		select {
 		case <-time.After(time.Millisecond):
 		case <-ctx.Done():
@@ -188,12 +225,29 @@ func (w *Conn) SendWait(ctx context.Context, m *Msg) error {
 			return w.err
 		}
 	}
-	w.queued.Add(weight(m))
+	return w.sendWait(ctx, m, maxQueued)
+}
+
+// Queued is how many bytes of frames and file pieces wait for the connection's writer, the one it is writing included.
+func (w *Conn) Queued() int64 { return w.queued.Load() }
+
+// sendWait queues a message when the bytes that wait, with its own, are limit at most, or nothing of weight waits.
+func (w *Conn) sendWait(ctx context.Context, m *Msg, limit int64) error {
+	for w.queued.Load()+weight(m) > limit && w.queued.Load() > 0 {
+		select {
+		case <-time.After(time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.done:
+			return w.err
+		}
+	}
+	w.count(m, 1)
 	select {
 	case w.out <- m:
 		return nil
 	case <-ctx.Done():
-		w.queued.Add(-weight(m))
+		w.count(m, -1)
 		return ctx.Err()
 	case <-w.done:
 		return w.err
