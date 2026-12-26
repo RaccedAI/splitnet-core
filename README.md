@@ -7,6 +7,7 @@
 - [Network overview](#network-overview)
 - [Network setup guide](#network-setup-guide)
 - [Protocol docs](#protocol-docs)
+- [License](#license)
 
 ## Summary
 
@@ -151,3 +152,11 @@ each slice and how long it took.
 - [Server](docs/PROTOCOL-SERVER.md): chat, streaming and network management.
 - [Bridge](docs/PROTOCOL-BRIDGE.md): access, routing and peer bridges.
 - [Consumer](docs/PROTOCOL-CONSUMER.md): model slices, direct links and sessions.
+
+## License
+
+Copyright © 2026 RaccedAI
+
+Splitnet Core is licensed under the
+[GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+Model weights are subject to their own licenses.
