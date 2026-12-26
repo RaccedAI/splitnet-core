@@ -10,9 +10,9 @@
 
 ## Summary
 
-[splitnet](https://splitnet.org/) runs one language model across computers
-you own or trust. Your laptop and desktop can each run a slice of a model
-too large for either machine alone. You chat with the whole model in a
+[splitnet](https://splitnet.org/) runs one language model across public community network or computers  
+you own and trust. Your laptop and desktop can each run a slice of a model  
+too large for either machine alone. You chat with the whole model in a  
 browser or through an OpenAI-compatible API.
 
 ## Quick start
@@ -87,27 +87,32 @@ first consumer on A for the next round.
 
 ## Network setup guide
 
-Use two computers you trust with your prompts. Splitting the model shares
-the memory load, but it doesn't hide your input from the machines involved.
+### 1. Pull a slice of Qwen4-35B-A3B on each machine
 
-### 1. Give each machine a slice
-
-On **A**, the machine you used for the quick start, stop `run.sh` and
-split the model into two chunks:
+On **A**, the machine from the [quick start](#quick-start), pull the first
+20 layers and the server's configuration, tokenizer and chat template:
 
 ```bash
-bin/split -model models/Qwen3.5-0.8B-Q4_K_M -n 2
+bin/pull -layers 1/2 -out chunks/chunk1 ggml-org/Qwen4-35B-A3B-GGUF \
+  'Qwen4-35B-A3B-Q2_K-*.gguf'
+bin/pull -out chunks/chunk1 Qwen/Qwen4-35B-A3B \
+  config.json generation_config.json \
+  tokenizer-compat/tokenizer.json tokenizer-compat/chat_template.jinja
 ```
 
-Keep `chunks/chunk1` on A. On **B**, build the tools with `./build.sh`
-using the same prerequisites as above. Copy the entire `chunks/chunk2`
-directory from A to the same path in B's checkout. B doesn't need the
-full model.
+On **B**, build the tools with `./build.sh` using the same prerequisites
+as above, then pull the last 20 layers:
+
+```bash
+bin/pull -layers 2/2 -out chunks/chunk2 ggml-org/Qwen4-35B-A3B-GGUF \
+  'Qwen4-35B-A3B-Q2_K-*.gguf'
+```
 
 ### 2. Start the bridge, server and first consumer on A
 
-Run each command in a separate terminal as the same user. The bridge
-automatically admits processes that share its local key.
+Run each command in a separate
+terminal as the same user. The bridge automatically admits processes
+that share its local key.
 
 - `bin/bridge`
 - `bin/server -model chunks/chunk1 -listen 127.0.0.1:8080 -ui web/dist`
