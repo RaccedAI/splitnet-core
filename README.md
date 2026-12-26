@@ -21,7 +21,7 @@ Try the system on one machine first. This downloads about 600 MB from
 Hugging Face and runs three slices of Qwen3.5-0.8B on one GPU.
 
 You need Go 1.27 or later, a C compiler, `curl`, `pkg-config` and `ggml`
-with GPU support. For the optional web UI, use Node.js 22.12+ with npm.
+with GPU support. For the optional web UI, use Node.js 26+ with npm.
 
 - **Apple silicon (Metal):** `brew install go pkg-config ggml`
 - **Linux (NVIDIA):** build and install [ggml](https://github.com/ggml-org/ggml)

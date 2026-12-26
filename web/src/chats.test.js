@@ -16,7 +16,7 @@ function fakeStore(cap = Infinity) {
 
 const chat = (id, title, ...texts) => ({ id, title, at: 1, msgs: texts.map((content, i) => ({ role: i % 2 ? 'assistant' : 'user', content })) })
 
-test('saveChats and loadChats: a round trip; a full store keeps the newest chats; garbage reads as none', () => {
+test('saveChats and loadChats: a round trip; a full store keeps the newest chats; garbage reads as none', t => {
   const chats = [chat('c', 'newest', 'x'.repeat(100)), chat('b', 'middle', 'y'.repeat(100)), chat('a', 'oldest', 'z'.repeat(100))]
   const store = fakeStore()
   assert.equal(saveChats(chats, store), 3)
@@ -32,7 +32,8 @@ test('saveChats and loadChats: a round trip; a full store keeps the newest chats
   assert.equal(saveChats(chats, broken), 0, 'a store that refuses everything is given up on at once')
   assert.deepEqual(loadChats({ getItem: () => 'not json' }), [])
   assert.deepEqual(loadChats({ getItem: () => '[{"id":"ok","msgs":[]},{"id":7},null]' }), [{ id: 'ok', msgs: [] }])
-  assert.deepEqual(loadChats(undefined), [])
+  t.mock.getter(globalThis, 'localStorage', () => undefined)
+  assert.deepEqual(loadChats(), [])
 })
 
 test('searchChats: title or message text, any case, with a snippet round the first match', () => {

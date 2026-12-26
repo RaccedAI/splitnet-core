@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      MODEL: Qwen3.5-0.8B-Q4_K_M
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26'
+
+      - name: Lint
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Run gofmt on:"
+            echo "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+
+      - name: Build
+        run: TAGS= ./build.sh
+
+      - uses: actions/cache@v5
+        id: model
+        with:
+          path: models/${{ env.MODEL }}
+          key: ${{ env.MODEL }}-v1
+
+      - name: Pull Qwen weights and tokenizer
+        if: steps.model.outputs.cache-hit != 'true'
+        run: |
+          bin/pull -out "models/$MODEL" bartowski/Qwen_Qwen3.5-0.8B-GGUF "Qwen_$MODEL.gguf"
+          bin/pull -out "models/$MODEL" Qwen/Qwen3.5-0.8B \
+            config.json tokenizer.json tokenizer_config.json chat_template.jinja
+
+      - name: Go unit tests
+        run: go test -short ./...
+
+      - name: Web unit tests
+        run: yarn --cwd web test
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ggml-org/ggml
+          ref: 4b326040f9303c302abf1ab9703261be2286b167 # v1.2.0
+          path: ggml
+
+      - name: Build CPU-only ggml
+        run: |
+          cmake -S ggml -B ggml/build -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/ggml" \
+            -DGGML_CUDA=OFF -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
+          cmake --build ggml/build -j "$(nproc)"
+          cmake --install ggml/build
+
+      - name: Qwen3.5-0.8B E2E
+        env:
+          TAGS: ggml
+          PKG_CONFIG_PATH: ${{ runner.temp }}/ggml/lib/pkgconfig
+          LD_LIBRARY_PATH: ${{ runner.temp }}/ggml/lib
+        shell: bash
+        run: |
+          ./run.sh "models/$MODEL" 3 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+          trap 'tail -n 50 logs/8080/*.log || true' ERR
+
+          api=http://127.0.0.1:8080
+          until curl -fs --max-time 5 "$api/health" >/dev/null; do
+            kill -0 "$pid"
+            test "$SECONDS" -lt 300
+            sleep 1
+          done
+
+          response=$(curl -fsS --max-time 120 "$api/v1/chat/completions" --json '{
+            "messages": [{"role": "user", "content": "Say hello."}],
+            "temperature": 0, "max_tokens": 16,
+            "chat_template_kwargs": {"enable_thinking": false}
+          }')
+          echo "$response"
+          jq -e --arg model "$MODEL" '
+            .model == $model and
+            (.usage.completion_tokens | type == "number" and . > 0) and
+            .choices[0].message.role == "assistant" and
+            (.choices[0].message.content | test("\\S"))
+          ' <<<"$response"
