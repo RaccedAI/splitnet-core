@@ -23,7 +23,7 @@ func main() {
 	flag.StringVar(&cfg.ModelDir, "model", "", "model dir: tokenizer, config, sampling defaults and chat template (a chunk dir works)")
 	flag.StringVar(&cfg.ModelID, "model-id", "", "model id to ask the bridge for (default: a chunk file's own, else the dir's name)")
 	flag.StringVar(&cfg.BridgeAddr, "bridge", "localhost:7100", "bridge address")
-	flag.StringVar(&cfg.Listen, "listen", ":8080", "HTTP listen address")
+	flag.StringVar(&cfg.Listen, "listen", "127.0.0.1:8080", "HTTP listen address (generation requires no credentials)")
 	flag.StringVar(&cfg.UIDir, "ui", "", "directory of the built web UI to serve at / (e.g. web/dist)")
 	flag.StringVar(&cfg.KeyFile, "key", auth.KeyFile, "this host's key, created if missing; bridge keys are pinned in known_bridges next to it")
 	flag.StringVar(&cfg.AdminToken, "admin-token", auth.AdminTokenFile, "admin token file for approving connection requests, created with a random token if missing")

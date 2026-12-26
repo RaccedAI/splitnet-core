@@ -867,6 +867,42 @@ func TestBusyAndOwnership(t *testing.T) {
 	}
 }
 
+// A continue and a fresh session compete for the last slot on the second consumer.
+func TestConcurrentLastSlot(t *testing.T) {
+	n := newNetwork(t)
+	n.startConsumer("a", 0, 12, keeps(2))
+	n.startConsumer("b", 12, 24, keeps(2), maxSessions(1))
+	n.awaitComplete(true)
+	srv := n.server("server")
+	kept, err := runOut(t, srv, 1, 0, []int32{1, 2}, nil, 2).keep()
+	if err != nil || kept.End == 0 {
+		t.Fatalf("keep: %+v, %v", kept, err)
+	}
+	var wg sync.WaitGroup
+	var runs [2]*session
+	var errs [2]error
+	start := make(chan struct{})
+	for i, at := range []int{kept.End, 0} {
+		wg.Go(func() {
+			<-start
+			runs[i], errs[i] = runAt(srv, uint64(i+1), at, []int32{3}, nil, 1)
+		})
+	}
+	close(start)
+	wg.Wait()
+	winner := 0
+	if errs[0] != nil {
+		winner = 1
+	}
+	if busy := errs[1-winner]; errs[winner] != nil || busy == nil || !strings.HasPrefix(busy.Error(), wire.ErrBusy) {
+		t.Fatalf("continue: %v, fresh: %v; want one success and one busy", errs[0], errs[1])
+	}
+	runs[winner].free()
+	if live, kept := n.counts(); !slices.Equal(live, []int{0, 0}) || !slices.Equal(kept, []int{0, 0}) {
+		t.Errorf("after freeing the winner: sessions %v, kept %v", live, kept)
+	}
+}
+
 // A seeder, a real consumer without an engine, dials in like any consumer and hosts nothing: a session finds the
 // model incomplete, and pull fetches the chunk from it, byte for byte.
 func TestSeedOnly(t *testing.T) {

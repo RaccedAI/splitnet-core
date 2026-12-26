@@ -6,6 +6,7 @@
 - [Quick start](#quick-start)
 - [Network overview](#network-overview)
 - [Network setup guide](#network-setup-guide)
+- [Public hosting](#public-hosting)
 - [Protocol docs](#protocol-docs)
 - [License](#license)
 
@@ -32,8 +33,8 @@ Check that `pkg-config --modversion ggml` prints a version (tested with
 1.2.0). Without `ggml`, you can share model files but can't run the model.
 
 From the repository root, download the weights and tokenizer into the same
-directory. Use a trusted network: `run.sh` lets anyone who can reach port
-8080 send prompts without a password.
+directory. By default, `run.sh` binds the server, bridge and consumer links
+to `127.0.0.1`.
 
 ```bash
 ./build.sh
@@ -146,6 +147,14 @@ On A, run `curl http://127.0.0.1:8080/health`. If the status is
 When the status is `ok`, send the [quick start](#quick-start) prompt again.
 If you send it in **Chat**, switch to **Network** to see which machine ran
 each slice and how long it took.
+
+## Public hosting
+
+Keep `bin/server` on its default `127.0.0.1:8080` and expose only a reverse
+proxy. Terminate TLS there (HTTPS and WSS), authenticate clients and apply
+per-client rate limits to both HTTP and [WebSocket generation](docs/PROTOCOL-SERVER.md#public-hosting).
+The admin token does not protect generation. `-max-concurrent` limits work
+across the whole server, not requests per client.
 
 ## Protocol docs
 

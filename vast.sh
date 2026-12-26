@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Rents a scenario of the compute estimate on vast.ai and runs a consumer of this checkout on every instance:
 #   ./vast.sh run <model id> [A|B|C]   A: 8 instances, B (default): 4, C: 2; each has one 32 GB GPU and a DISK GB disk (default 100)
-#   ./vast.sh cleanup                destroys EVERY instance on the vast.ai account, whoever started it, without asking
+#   ./vast.sh cleanup <run-id>         destroys only the instances rented by the run whose id it printed
 # The model is one the bridge hosts or seeds (go run ./cmd/pull -bridge $BRIDGE -list shows the ids): instance i pulls chunk
 # i mod N + 1 of its N chunks through the bridge and hosts it, so 3 chunks go 1,2,3,1 on 4 instances, 1,2,3,1,2,3,1,2 on 8.
 # GPUs: the Tesla V100S on offer first, then Tesla V100 32GB (the same Volta chip) for the rest, cheapest first.
@@ -10,7 +10,7 @@
 # bin/pull from this checkout's go.mod, cmd/ and internal/ (uncommitted changes included) with the local Go version.
 # Its key is new, so the bridge sees it twice: first a pull request for its chunk,
 # which you approve in a server's UI (it waits up to 30 min), then a consumer request, which run leaves pending.
-# Requests are printed as they come; logs in logs/vast/<instance id>.log.
+# Requests are printed as they come; keep logs/vast/<run-id>/ until cleanup. It holds the instance ids and logs.
 # Instances stay up when a step fails, to debug over ssh (the summary shows the command); cleanup drops them.
 # HF='owner/repo pattern...' skips the bridge for the weights, for a model nobody seeds: every instance pulls layer range
 # i of N of that Hugging Face repo's model (pull -layers: the range's tensors, not the whole model) and hosts it (N
@@ -40,24 +40,24 @@ die() { echo "$*" >&2; exit 1; }
 vast() { curl -fsS --retry 5 -X "$1" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' "https://console.vast.ai/api$2" "${@:3}"; }
 
 cleanup() {
-  local q page token= rows= id label gpu rc=0
-  q="select_filters=%7B%7D&order_by=$(jq -rn '[{col: "id", dir: "asc"}] | tojson | @uri')&limit=25"
-  while :; do # pages of 25, read the way vastai show instances does
-    page=$(vast GET "/v1/instances/?$q${token:+&after_token=$(jq -rn --arg t "$token" '$t | @uri')}")
-    rows+=$(jq -r '.instances[]? | [.id, .label // "-", .gpu_name // "-"] | @tsv' <<< "$page")$'\n'
-    token=$(jq -r '.next_token // empty' <<< "$page")
-    [ -n "$token" ] || break
+  local dir="logs/vast/$1" file id rc=0
+  [[ -d $dir/instances && ! -L $dir && ! -L $dir/instances ]] || die "no instance records for run $1"
+  # One empty file per outstanding rental. Check the whole list before the first DELETE.
+  local records=("$dir"/instances/*)
+  for file in "${records[@]}"; do
+    id=${file##*/}
+    [[ $id =~ ^[1-9][0-9]*$ && -f $file && ! -L $file && ! -s $file ]] || die "missing or invalid instance records for run $1"
   done
-  [ -n "${rows//[[:space:]]/}" ] || { echo "no instances on the account"; return; }
-  while IFS=$'\t' read -r id label gpu; do
-    [ -n "$id" ] || continue
-    if vast DELETE "/v0/instances/$id/" | jq -e .success > /dev/null; then
-      echo "destroyed $id ($label, $gpu)"
+  for file in "${records[@]}"; do
+    id=${file##*/}
+    if vast DELETE "/v0/instances/$id/" | jq -e '.success == true' > /dev/null; then
+      rm "$file"
+      echo "destroyed $id"
     else
-      echo "could not destroy $id ($label, $gpu)" >&2
+      echo "could not destroy $id" >&2
       rc=1
     fi
-  done <<< "$rows"
+  done
   return $rc
 }
 
@@ -115,7 +115,7 @@ EOF
 run() {
   MODEL=${1:-}
   local scen=${2:-B} n L list block nchunks q offers have i=0 offer gpu price chunk body id x info st host port
-  local ids= insts= bad=0
+  local dir run_id ids= insts= bad=0
   [[ $MODEL =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || die "usage: ./vast.sh run <model id> [A|B|C]   (ids: go run ./cmd/pull -bridge $BRIDGE -list)"
   case $scen in A) n=8 ;; B) n=4 ;; C) n=2 ;; *) die "scenario is A (8 instances), B (4) or C (2), not $scen" ;; esac
   local sk=${SSH_KEY:-}
@@ -151,13 +151,19 @@ run() {
   have=$(grep -c . <<< "$offers" || true)
   [ "$have" -ge "$n" ] || die "vast.ai has $have fitting V100S / V100 32GB offers; scenario $scen needs $n"
 
-  rm -rf logs/vast && mkdir -p logs/vast
+  mkdir -p logs/vast
+  dir=$(mktemp -d logs/vast/run-XXXXXXXX)
+  run_id=${dir##*/}
+  mkdir "$dir/instances"
+  echo "cleanup: ./vast.sh cleanup $run_id"
   while [ "$i" -lt "$n" ] && IFS=$'\t' read -r offer gpu price; do
     chunk=$((i % nchunks + 1))
     body=$(jq -cn --arg image "$IMAGE" --arg label "splitmesh-$MODEL-chunk$chunk" --argjson disk "$DISK" \
       '{client_id: "me", image: $image, disk: $disk, runtype: "ssh_proxy", label: $label, cancel_unavail: true}')
     id=$(vast PUT "/v0/asks/$offer/" -d "$body" | jq -r '.new_contract // empty' || true)
     [ -n "$id" ] || { echo "offer $offer is gone, trying the next one"; continue; }
+    [[ $id =~ ^[1-9][0-9]*$ ]] || die "invalid instance id for offer $offer"
+    : > "$dir/instances/$id" || die "could not record rented instance $id; destroy it manually on vast.ai"
     ids="$ids $id:$chunk"
     # the account's keys reach only instances created after them, and on a shared account they may not be yours
     vast POST "/v0/instances/$id/ssh/" -d "$(jq -cn --arg k "$(cat "$sk.pub")" '{ssh_key: $k}')" > /dev/null || break
@@ -165,11 +171,11 @@ run() {
     i=$((i + 1))
   done <<< "$offers"
   if [ "$i" -lt "$n" ]; then
-    for x in $ids; do vast DELETE "/v0/instances/${x%:*}/" > /dev/null || true; done
-    die "got $i of $n instances ready (offers ran out, or see the error above), so destroyed what this run rented"
+    [ -z "$ids" ] || cleanup "$run_id" || die "could not destroy all rentals; retry ./vast.sh cleanup $run_id"
+    die "got $i of $n instances ready (offers ran out, or see the error above); rolled back this run"
   fi
 
-  echo "waiting for them to start (a first pull of the image takes minutes; if this stops here, ./vast.sh cleanup)"
+  echo "waiting for them to start (a first pull of the image takes minutes)"
   SECONDS=0
   for x in $ids; do
     id=${x%:*} st=
@@ -182,7 +188,7 @@ run() {
   done
 
   GOV=$(go env GOVERSION)
-  SSH_OPTS=(-i "$sk" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=logs/vast/known_hosts
+  SSH_OPTS=(-i "$sk" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$dir/known_hosts"
     -o ConnectTimeout=10 -o ServerAliveInterval=15 -o LogLevel=ERROR)
   local what="asks the bridge as pull for its chunk (approve it), downloads it"
   [ -z "$HF" ] || what="downloads its layers from Hugging Face"
@@ -190,7 +196,7 @@ run() {
   echo "request then stays pending. Requests:"
   while read -r id chunk host port gpu; do
     [ -n "$id" ] || continue
-    deploy "$id" "$chunk" "$host" "$port" < /dev/null 2>&1 | tee "logs/vast/$id.log" |
+    deploy "$id" "$chunk" "$host" "$port" < /dev/null 2>&1 | tee "$dir/$id.log" |
       grep --line-buffered 'awaiting approval' | while IFS= read -r l; do echo "  $id chunk $chunk: ${l##*: }"; done &
   done <<< "$insts"
   wait
@@ -198,11 +204,11 @@ run() {
   echo
   while read -r id chunk host port gpu; do
     [ -n "$id" ] || continue
-    st=$(grep '^consumer up: ' "logs/vast/$id.log" | tail -n 1 || true)
+    st=$(grep '^consumer up: ' "$dir/$id.log" | tail -n 1 || true)
     case $st in
       *'awaiting approval'*) st="consumer request pending: ${st##*: }" ;;
       ?*) st="consumer connected" ;;
-      *) st="FAILED: $(tail -n 1 "logs/vast/$id.log") (logs/vast/$id.log)" bad=1 ;;
+      *) st="FAILED: $(tail -n 1 "$dir/$id.log") ($dir/$id.log)" bad=1 ;;
     esac
     echo "$id  $gpu  chunk $chunk  ssh -p $port root@$host  $st"
   done <<< "$insts"
@@ -211,7 +217,11 @@ run() {
 
 cmd=${1:-}
 [ $# -eq 0 ] || shift
-case $cmd in run | cleanup) ;; *) die "usage: ./vast.sh run <model id> [A|B|C]   or   ./vast.sh cleanup" ;; esac
+case $cmd in
+  run) ;;
+  cleanup) [[ $# -eq 1 && $1 =~ ^run-[[:alnum:]]{8}$ ]] || die "usage: ./vast.sh cleanup <run-id>" ;;
+  *) die "usage: ./vast.sh run <model id> [A|B|C]   or   ./vast.sh cleanup <run-id>" ;;
+esac
 command -v jq > /dev/null || die "needs jq (brew install jq)"
 KEY=${VAST_API_KEY:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/vastai/vast_api_key" 2> /dev/null || true)}
 [ -n "$KEY" ] || die "no vast.ai API key: set VAST_API_KEY, or save it once with: vastai set api-key <key>"

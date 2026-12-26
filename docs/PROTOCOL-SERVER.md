@@ -5,8 +5,8 @@ that has the tokenizer itself, and the endpoints the web UI watches and runs the
 `internal/server`. The other components: [PROTOCOL-BRIDGE.md](PROTOCOL-BRIDGE.md),
 [PROTOCOL-CONSUMER.md](PROTOCOL-CONSUMER.md).
 
-Plain HTTP on `-listen` (`:8080`), JSON both ways. The generation endpoints take no credentials: put a proxy in front
-of a server that faces the internet. The admin endpoints take the token of `~/.splitmesh/admin_token` as
+Plain HTTP on `-listen` (default `127.0.0.1:8080`), JSON both ways. The generation endpoints take no credentials.
+The admin endpoints take the token of `~/.splitmesh/admin_token` as
 `Authorization: Bearer <token>`. A server serves one model, and a request's `model` is not read.
 
 | Endpoint | Token | What |
@@ -24,6 +24,17 @@ of a server that faces the internet. The admin endpoints take the token of `~/.s
 | `POST /v1/moe/steer` | required | A consumer's router steering from now on |
 
 Where the token is optional, the answer without it leaves out what only an admin may see, and a wrong token is a 401.
+
+## Public hosting
+
+Keep the server behind a reverse proxy that terminates TLS (HTTPS and WSS). If the proxy needs a non-loopback
+`-listen` address, restrict access to that address to the proxy. Keep admin routes private.
+
+- Authenticate clients before forwarding `/v1/chat/completions`, `/v1/completions` or a `/v1/tokens` WebSocket
+  upgrade. Neither the admin token nor the socket's origin check authenticates generation requests.
+- Rate-limit requests and connections per client. A socket can carry many generations: limit messages per client
+  at a WebSocket-aware gateway or keep `/v1/tokens` private. `-max-concurrent` caps simultaneous generations
+  server-wide (default 8, then 429 `rate_limited`).
 
 ## Generation
 

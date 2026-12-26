@@ -9,11 +9,11 @@
 #   mkdir -p keys    # the containers run as uid 65534 and keep ~/.splitmesh here (key, authorized_keys, admin_token): on Linux chmod 777 keys
 #                    # (what they create there is uid 65534's with mode 0600, so on Linux read it with sudo: sudo cat keys/admin_token)
 #   docker network create splitmesh
-#   docker run -d --network splitmesh --name bridge -p 7100:7100 -p 7100:7100/udp -v $PWD/keys:/home/.splitmesh splitmesh-bridge:arm64
-#   docker run -d --network splitmesh --name app -p 8080:8080 -v $PWD/models:/models:ro -v $PWD/keys:/home/.splitmesh splitmesh-app:arm64 -model /models/Qwen3.5-0.8B-Q4_K_M -bridge bridge:7100
-#   bin/consumer -model models/Qwen3.5-0.8B-Q4_K_M -layers 0:8 -bridge localhost:7100       # likewise 8:16 and 16:24
+#   docker run -d --network splitmesh --name bridge -p 127.0.0.1:7100:7100 -p 127.0.0.1:7100:7100/udp -v $PWD/keys:/home/.splitmesh splitmesh-bridge:arm64
+#   docker run -d --network splitmesh --name app -p 127.0.0.1:8080:8080 -v $PWD/models:/models:ro -v $PWD/keys:/home/.splitmesh splitmesh-app:arm64 -listen :8080 -model /models/Qwen3.5-0.8B-Q4_K_M -bridge bridge:7100
+#   bin/consumer -model models/Qwen3.5-0.8B-Q4_K_M -layers 0:8 -bridge 127.0.0.1:7100       # likewise 8:16 and 16:24
 # Both containers share keys/key, so the bridge admits the app as its own host. The consumers have the key of this host, which
-# the bridge does not know: they wait as connection requests until you approve them in the UI (http://localhost:8080, with the
+# the bridge does not know: they wait as connection requests until you approve them in the UI (http://127.0.0.1:8080, with the
 # token from keys/admin_token: sudo cat on Linux). The bridge's key lives in keys/ and the consumers pin it on first contact: keep that directory.
 # Needs Go; the images also need npm and a running Docker (skipped where docker isn't installed, e.g. a GPU box).
 set -euo pipefail

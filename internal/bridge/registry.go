@@ -384,6 +384,11 @@ func (r *registry) route(model string, skip map[*node]bool) (string, []*node, er
 		}
 		return "", nil, fmt.Errorf("%s", r.problem(g))
 	}
+	return g.reserve(path, skip)
+}
+
+// reserve pins a planned path under the registry lock. Continues, forks and peer assignments can still take slots.
+func (g *group) reserve(path []wire.Range, skip map[*node]bool) (string, []*node, error) {
 	chosen := make([]*node, 0, len(path))
 	for _, rg := range path {
 		var best []*node
@@ -404,7 +409,11 @@ func (r *registry) route(model string, skip map[*node]bool) (string, []*node, er
 			}
 			best = append(best, n)
 		}
-		n := best[rand.IntN(len(best))] // freeRanges found one
+		if len(best) == 0 {
+			unpin(chosen)
+			return "", nil, fmt.Errorf("%s: no free consumer for layers %s of model %q", wire.ErrBusy, rg, g.id)
+		}
+		n := best[rand.IntN(len(best))]
 		n.pin(1)
 		chosen = append(chosen, n)
 	}

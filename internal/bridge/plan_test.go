@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"splitmeshai/internal/wire"
@@ -33,5 +34,20 @@ func TestPlan(t *testing.T) {
 	}
 	if s := rangeList(map[wire.Range]int{rng(16, 24): 1, rng(0, 8): 2}); s != "[0,8)x2 [16,24)x1" {
 		t.Errorf("rangeList = %q", s)
+	}
+}
+
+// A continue takes the last slot on the second hop after planning. Only the new route's first pin is undone.
+func TestReserveLostLastSlot(t *testing.T) {
+	first, last := &node{}, &node{info: wire.Info{MaxSessions: 1}}
+	g := group{id: "m", nlayers: 2, ranges: map[wire.Range][]*node{rng(0, 1): {first}, rng(1, 2): {last}}}
+	path, _ := plan(g.nlayers, g.freeRanges(nil))
+	first.pin(1)
+	last.pin(1)
+	if _, got, err := g.reserve(path, nil); got != nil || err == nil || !strings.HasPrefix(err.Error(), wire.ErrBusy) {
+		t.Fatalf("reserving a full path: %v, %v; want no path and %q", got, err, wire.ErrBusy)
+	}
+	if first.sessions.Load() != 1 || last.sessions.Load() != 1 {
+		t.Errorf("after rollback: %d and %d sessions, want one each", first.sessions.Load(), last.sessions.Load())
 	}
 }

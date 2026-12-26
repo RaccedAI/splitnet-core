@@ -150,7 +150,7 @@ func (b *Bridge) start(ctx context.Context, owner uint64, a wire.RunArgs) (wire.
 		b.sessions.mu.Lock()
 		if b.sessions.m[r.id] != nil {
 			b.sessions.mu.Unlock()
-			b.unpin(path)
+			unpin(path)
 			return wire.RunReply{}, fmt.Errorf("session %x exists", r.id)
 		}
 		b.sessions.m[r.id] = r
@@ -423,7 +423,7 @@ func lostErr(n *node, what string) error {
 }
 
 // unpin gives the nodes of a path their session back.
-func (b *Bridge) unpin(path []*node) {
+func unpin(path []*node) {
 	for _, n := range path {
 		n.pin(-1)
 	}
