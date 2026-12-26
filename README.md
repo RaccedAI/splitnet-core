@@ -59,9 +59,31 @@ Press `Ctrl+C` in the first terminal to stop the network.
 
 The **server** turns your prompt into tokens and asks the **bridge** to
 find a path through all the model's layers. Each **consumer** on that path
-runs its slice on a GPU and passes the result along. The last consumer
-picks the next token and sends it to the server for display and back to
-the first consumer for the next round.
+runs its slice on a GPU. In this example, the model spans three machines:
+
+```mermaid
+flowchart TB
+    subgraph A["Machine A"]
+        client["Browser or<br/>API client"] <-->|HTTP| server["Server :8080"]
+        bridge["Bridge :7100"] <-->|RPC| server
+        bridge -->|Prompt tokens| first["Consumer 1<br/>First layers"]
+    end
+    middle["Machine B: Consumer 2<br/>Middle layers"]
+    last["Machine C: Consumer 3<br/>Last layers"]
+
+    first -.->|P2P: hidden states| middle
+    middle -.->|P2P: hidden states| last
+    last -.->|P2P: next token| first
+    last -->|Next token| bridge
+```
+
+The dotted arrows show direct peer-to-peer (P2P) links over UDP. B can
+send its intermediate results (hidden states) to C without going through
+A. The bridge relays data when a direct link can't carry it.
+
+C picks the next token and sends it through the bridge to the server for
+display. If generation continues, C also sends that token back to the
+first consumer on A for the next round.
 
 ## Network setup guide
 
