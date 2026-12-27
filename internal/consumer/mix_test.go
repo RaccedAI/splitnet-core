@@ -1,6 +1,7 @@
 package consumer
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -125,12 +126,10 @@ func TestMixTake(t *testing.T) {
 	}
 }
 
-// A mixed pass's results reach their sessions, the engine gets the prompt pass first, and the steps are prepared
-// before it: the new session's room comes from a session that is not in the pass, though one in it was used less
-// recently.
+// A mixed pass's results reach their sessions and the engine gets the prompt pass first.
 func TestMixRun(t *testing.T) {
 	eng := &fakeEngine{gate: make(chan struct{})}
-	c, err := New(Config{Engine: eng, Info: fakeInfo(0, 8), MaxSessions: 2, MaxPos: 1 << 16, MaxBatch: 8, Mix: true})
+	c, err := New(Config{Engine: eng, Info: fakeInfo(0, 8), MaxSessions: 3, MaxPos: 1 << 16, MaxBatch: 8, Mix: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +166,65 @@ func TestMixRun(t *testing.T) {
 	}
 	if want := []int{2, 2, 1, 4, 1}; !slices.Equal(eng.rows, want) {
 		t.Errorf("the engine's requests had %v rows, want %v", eng.rows, want)
+	}
+}
+
+func TestBatchCacheGrowth(t *testing.T) {
+	eng := &fakeEngine{cacheStep: 256}
+	c, err := New(Config{Engine: eng, MaxSessions: 2, MaxBatch: 2, MaxKVBytes: 255})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &worker{c: c, tab: newTable(2, 0, 0, time.Now, nil)}
+	defer w.tab.clear()
+	step := func(id uint64, pos int) *job {
+		return &job{pass: pass{session: id, pos: pos, T: 1, head: true}, done: make(chan result, 1)}
+	}
+	first := step(1, 0)
+	w.run([]*job{first})
+	if r := <-first.done; !errors.Is(r.err, errTooLarge) || w.tab.get(1) != nil || eng.released.Load() != 0 {
+		t.Fatalf("first 256-row allocation under a 255-byte budget: %+v", r)
+	}
+	for _, id := range []uint64{1, 2} {
+		w.tab.add(id, &fakeSession{e: eng, pos: 256})
+	}
+	c.cfg.MaxKVBytes = 3*256 + 1 // one expansion plus a token, not two expansions
+	a, b := step(1, 256), step(2, 256)
+	w.run([]*job{a, b})
+	if x, y := <-a.done, <-b.done; x.err != nil || x.batch != 1 || !errors.Is(y.err, errTooLarge) || w.tab.bytes() != 3*256 {
+		t.Fatalf("only the first expansion fits: %+v, %+v; %d bytes", x, y, w.tab.bytes())
+	}
+	c.cfg.MaxKVBytes = 4 * 256 // another step of the first session costs nothing
+	a, b = step(1, 257), step(2, 256)
+	w.run([]*job{a, b})
+	if x, y := <-a.done, <-b.done; x.batch != 2 || y.batch != 2 || w.tab.bytes() != c.cfg.MaxKVBytes {
+		t.Fatalf("both steps fit: %+v, %+v; %d bytes", x, y, w.tab.bytes())
+	}
+}
+
+func TestIdleSweep(t *testing.T) {
+	now := time.Unix(1, 0)
+	eng := &fakeEngine{}
+	c, err := New(Config{Engine: eng, MaxSessions: 2, MaxBatch: 2, SessionIdle: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.now = func() time.Time { return now }
+	w := &worker{c: c, tab: newTable(2, 1, time.Hour, c.now, nil)}
+	defer w.tab.clear()
+	step := func(id uint64, pos int) *job {
+		return &job{pass: pass{session: id, pos: pos, T: 1, head: true}, done: make(chan result, 1)}
+	}
+	live := step(1, 0)
+	w.run([]*job{live})
+	if r := <-live.done; r.err != nil {
+		t.Fatal(r.err)
+	}
+	now = now.Add(2 * time.Hour)
+	next := step(2, 0)
+	w.run([]*job{next})
+	if r := <-next.done; r.err != nil || w.tab.get(1) != nil || w.tab.get(2) == nil {
+		t.Fatalf("idle live session still held: %+v, table %v %v", r, w.tab.get(1), w.tab.get(2))
 	}
 }
 

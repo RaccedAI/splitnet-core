@@ -166,6 +166,15 @@ func (st *state) free() {
 	st.buf, st.ctx = nil, nil
 }
 
+// NewBytes is the device memory a new session holds once it reaches n positions, cache growth included.
+func (c *Chunk) NewBytes(n int) int64 {
+	b := c.stateBytes
+	if n > 0 && c.nAttn > 0 {
+		b += c.kvBytes(kvCapFor(n, 0, c.maxPos))
+	}
+	return b
+}
+
 // NewSession allocates zeroed recurrent state; the KV cache grows on demand.
 func (c *Chunk) NewSession() (*Session, error) {
 	st, err := c.newState(0)
@@ -186,10 +195,7 @@ func (s *Session) Pos() int { return s.pos }
 
 // Bytes is the session's device memory, its marks' included: its state, and its runs' rows of the pool.
 func (s *Session) Bytes() int64 {
-	n := s.c.kvBytes(s.kvCap)
-	if s.own.buf != nil {
-		n += int64(C.ggml_backend_buffer_get_size(s.own.buf))
-	}
+	n := s.c.kvBytes(s.kvCap) + s.CopyBytes(0)
 	if s.spare.buf != nil {
 		n += int64(C.ggml_backend_buffer_get_size(s.spare.buf))
 	}
@@ -205,6 +211,18 @@ func (s *Session) BytesAt(n int) int64 {
 		return s.Bytes()
 	}
 	return s.Bytes() + s.c.kvBytes(kvCapFor(n, s.kvCap, s.c.maxPos)) - s.c.kvBytes(s.kvCap)
+}
+
+// CopyBytes counts a new state (as for a mark) and, for a fork, its own cache starting from zero capacity.
+func (s *Session) CopyBytes(n int) int64 {
+	var b int64
+	if s.own.buf != nil {
+		b = int64(C.ggml_backend_buffer_get_size(s.own.buf))
+	}
+	if n > 0 && s.c.nAttn > 0 {
+		b += s.c.kvBytes(kvCapFor(n, 0, s.c.maxPos))
+	}
+	return b
 }
 
 // kvBytes is what a session's caches of n positions hold: K and V of every attention layer, and of every sparse one
@@ -405,10 +423,10 @@ func (s *Session) Saved() int {
 
 // SaveBytes is the device memory that Reserve takes: a state's, and none once it has been taken.
 func (s *Session) SaveBytes() int64 {
-	if s.spare.made || s.own.buf == nil {
+	if s.spare.made {
 		return 0
 	}
-	return int64(C.ggml_backend_buffer_get_size(s.own.buf))
+	return s.CopyBytes(0)
 }
 
 // Restore puts the state that Save kept at position pos back: the session is there again, with the rows that were

@@ -147,6 +147,7 @@ t(p + "nextn.hc_head_up.weight", [LR, hcd], dtype=BF16, into=mtp)
 
 def write(path, merged, head=False):
     """Writes the model, or with head its MTP head alone."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     n = L + 1 if head else L
     w = gguf.GGUFWriter(path, A)
     w.add_name("tiny random qwen4exp" + (" MTP" if head else ""))

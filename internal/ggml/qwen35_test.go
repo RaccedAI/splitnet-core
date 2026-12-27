@@ -49,7 +49,10 @@ import (
 // version's as much as a GPU's. With the fusion on, the engine and llama.cpp parted on v0.29.0 in one case of twelve,
 // the merged tiny model's long prompt, by 0.21 and to another next token; that was not run again on v1.2.0. Other GPUs,
 // with other kernels, need references of their own; on a backend without its own, TestLlamaCpp only bounds the drift
-// (0.2). The tiny models' files are also their host's: ggml-cuda has no flash attention for heads of 32 values and
+// (0.2). CPU references are llama.cpp 1.1.1 on linux/amd64, linked to the same ggml 1.2.0 the engine uses, built with
+// GGML_NATIVE=OFF, 4 threads, and without the weight repack llama.cpp does by default and the engine does not
+// (refs.py --cpu). A linux/amd64 container on 2026-12-26 matched them to 5e-6 on the 0.8B and the tiny models.
+// The tiny models' files are also their host's: ggml-cuda has no flash attention for heads of 32 values and
 // leaves theirs to the CPU, and on v0.29.0 two hosts of that card gave logits 0.0003 to 0.0005 apart for them (the
 // engine's with each), the 0.8B's the same to the last digit.
 //
@@ -89,8 +92,48 @@ type refCase struct {
 	Top    [][2]float64 `json:"top"`
 }
 
-// forModels runs f as a subtest per model that is present (and enabled), with its llama.cpp references (CUDA's on
-// CUDA, where they exist) and how closely they should match: 0.01 when they come from this backend, else 0.2.
+// backendRefs picks this device's llama.cpp references. Metal uses the committed files. CUDA and the CPU use
+// *-cuda.json and *-cpu.json when those files exist. The tolerance is 0.01 when the references are this backend's,
+// else 0.2: CPU logits of the 0.8B sit 0.21 to 0.33 from the Metal references, with the same next token.
+func backendRefs(refs string) (string, float64) {
+	base := strings.TrimSuffix(refs, ".json")
+	switch {
+	case strings.HasPrefix(Device(), "CUDA"):
+		if cuda := base + "-cuda.json"; exists(cuda) {
+			return cuda, 0.01
+		}
+	case strings.HasPrefix(Device(), "MTL"):
+		return refs, 0.01
+	case strings.HasPrefix(Device(), "CPU"):
+		if cpu := base + "-cpu.json"; exists(cpu) {
+			return cpu, 0.01
+		}
+	}
+	return refs, 0.2
+}
+
+// needDeviceRefs fails CI when the CPU has no references of its own. Without them TestLlamaCpp only bounds the
+// drift from the Metal files, and TestIndexerKeys and TestMTP skip.
+func needDeviceRefs(t *testing.T, tol float64) {
+	t.Helper()
+	if tol != 0.01 && strings.HasPrefix(Device(), "CPU") && os.Getenv("SPLITMESH_REQUIRE_MODELS") != "" {
+		t.Fatal("needs this CPU's llama.cpp references: refs.py --cpu")
+	}
+}
+
+// needModel skips a missing fixture, or fails when CI requires the fixtures it prepared.
+func needModel(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); err != nil {
+		if os.Getenv("SPLITMESH_REQUIRE_MODELS") != "" {
+			t.Fatal("needs " + path)
+		}
+		t.Skip("needs " + path)
+	}
+}
+
+// forModels runs f as a subtest per model that is present (and enabled), with its llama.cpp references and how
+// closely they should match.
 func forModels(t *testing.T, f func(t *testing.T, path string, refs []refCase, tol float64)) {
 	if err := initBackend(); err != nil {
 		t.Fatal(err)
@@ -100,17 +143,9 @@ func forModels(t *testing.T, f func(t *testing.T, path string, refs []refCase, t
 			if m.env != "" && os.Getenv(m.env) == "" {
 				t.Skip("set " + m.env + "=1 to run it")
 			}
-			if _, err := os.Stat(m.path); err != nil {
-				t.Skip("needs " + m.path)
-			}
-			refs, tol := m.refs, 0.2
-			if cuda := strings.TrimSuffix(refs, ".json") + "-cuda.json"; strings.HasPrefix(Device(), "CUDA") {
-				if _, err := os.Stat(cuda); err == nil {
-					refs, tol = cuda, 0.01
-				}
-			} else if strings.HasPrefix(Device(), "MTL") {
-				tol = 0.01
-			}
+			needModel(t, m.path)
+			refs, tol := backendRefs(m.refs)
+			needDeviceRefs(t, tol)
 			b, err := os.ReadFile(refs)
 			if err != nil {
 				t.Fatal(err)
@@ -243,14 +278,15 @@ func TestIndexerKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	path, refs := "../../models/tiny-qwen4exp/tiny-qwen4exp.gguf", "testdata/llamacpp-tiny-qwen4exp-wide.json"
-	if strings.HasPrefix(Device(), "CUDA") {
-		refs = strings.TrimSuffix(refs, ".json") + "-cuda.json"
-	} else if !strings.HasPrefix(Device(), "MTL") {
+	refs, tol := backendRefs(refs)
+	needDeviceRefs(t, tol)
+	if tol != 0.01 {
 		t.Skip("no llama.cpp references made on " + Device())
 	}
+	needModel(t, path)
 	b, err := os.ReadFile(refs)
-	if _, e := os.Stat(path); e != nil || err != nil {
-		t.Skipf("needs %s and %s", path, refs)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var rcs []refCase
 	if err := json.Unmarshal(b, &rcs); err != nil {

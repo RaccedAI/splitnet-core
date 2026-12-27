@@ -251,7 +251,9 @@ func (w *worker) run(batch []*job) {
 		}
 		return
 	}
-	w.tab.sweep()
+	for _, id := range w.tab.sweep() {
+		w.c.failIdle(id)
+	}
 	eng, mix := w.c.cfg.Engine, w.c.cfg.Mix
 	switch j := batch[0]; {
 	case j.call != nil, j.free: // the session that it names, if it names one, is done: no pass waits for a step of it (take)
@@ -266,13 +268,13 @@ func (w *worker) run(batch []*job) {
 	case j.draft != nil: // the sessions whose stage runs the guesses itself step again at once: the next pass waits for them
 		var ds []*Draft
 		w.back = w.back[:0]
-		used := w.tab.bytes()
+		var adding int64
 		for _, j := range batch {
 			// The guesses' rows of the caches count against the memory budget as a pass's do (prepare): a head
 			// whose guesses do not fit gets none.
 			if e, d := w.tab.get(j.pass.session), j.draft; e != nil && !e.kept {
-				if more := e.s.BytesAt(d.Pos+d.N) - e.s.Bytes(); w.tab.fit(used, more, w.c.cfg.MaxKVBytes, 0) {
-					used, d.Session = used+more, e.s
+				if more := e.s.BytesAt(d.Pos+d.N) - e.s.Bytes(); w.tab.fit(w.tab.bytes()+adding, more, w.c.cfg.MaxKVBytes, 0) {
+					adding, d.Session = adding+more, e.s
 					ds = append(ds, d)
 				}
 			}
@@ -290,18 +292,17 @@ func (w *worker) run(batch []*job) {
 	}
 	var reqs []*Request
 	var jobs []*job
-	var adding int64 // KV the requests already in this pass will add
+	var adding int64 // allocations the engine will make for requests already in this pass
 	order := batch
-	if len(batch) > 1 && !batch[0].step(mix) { // the steps first: making room for a new session must not drop one of them
+	if len(batch) > 1 && !batch[0].step(mix) { // give running steps first claim on the budget
 		order = append(slices.Clone(batch[1:]), batch[0])
 	}
 	for _, j := range order {
-		r, err := w.prepare(&j.pass, adding)
+		r, err := w.prepare(&j.pass, &adding)
 		if err != nil {
 			j.done <- result{err: err}
 			continue
 		}
-		adding += int64(r.T) * eng.KVBytesPerPos()
 		reqs, jobs = append(reqs, r), append(jobs, j)
 	}
 	if n := len(jobs); n == 0 {
@@ -366,16 +367,34 @@ func (w *worker) hold(j *job, took time.Duration) {
 }
 
 // prepare finds the session of a pass, or starts it afresh at pos 0, and checks its position and the memory budget;
-// adding is the KV the requests already taken for this pass will add. run has swept the idle sessions already. The
+// adding counts the allocations still to come in Forward. run has swept the idle sessions already. The
 // kept sessions' memory goes first, least recently used first, and only when that makes the pass fit: the budget
 // refuses a pass, evicting nothing, when not even all of it would.
-func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
+func (w *worker) prepare(p *pass, adding *int64) (*Request, error) {
 	tab, eng := w.tab, w.c.cfg.Engine
 	e := tab.get(p.session)
 	switch {
 	case p.pos == 0:
 		tab.drop(p.session) // a fresh start: the old state goes either way
-		e = nil
+		if tab.count(false) >= tab.max {
+			return nil, errFull
+		}
+		more := eng.NewBytes(p.T)
+		if p.mark > 0 {
+			more += eng.NewBytes(0)
+		}
+		if sv, ok := eng.(Saver); ok && (p.reserve || p.save) {
+			more += sv.SaveBytes(nil)
+		}
+		if !tab.fit(tab.bytes()+*adding, more, w.c.cfg.MaxKVBytes, 0) {
+			return nil, fmt.Errorf("%w: session %x at pos %d needs %d more bytes with %d of %d in use",
+				errTooLarge, p.session, p.pos, more, tab.bytes()+*adding, w.c.cfg.MaxKVBytes)
+		}
+		s, err := eng.NewSession()
+		if err != nil {
+			return nil, fmt.Errorf("session %x: %w", p.session, err)
+		}
+		e = tab.add(p.session, s)
 	case e == nil:
 		return nil, fmt.Errorf("unknown session %x at pos %d", p.session, p.pos)
 	case e.kept:
@@ -385,46 +404,44 @@ func (w *worker) prepare(p *pass, adding int64) (*Request, error) {
 	case e.s.Pos() != p.pos && eng.Rollback(e.s, p.pos) != nil: // not behind rows it left pending either
 		return nil, fmt.Errorf("session %x: expected pos %d, got %d", p.session, e.s.Pos(), p.pos)
 	}
-	// A live session says exactly what pos+T costs it (its cache grows in steps); a new one is counted by its
-	// positions, so its first cache step and fixed state are first counted on its next pass.
-	used, more := tab.bytes()+adding, int64(p.T)*eng.KVBytesPerPos()
-	if e == nil {
-		used -= tab.reclaim() // what makeRoom releases for the new session
-	} else {
+	sv, saves := eng.(Saver)
+	var extra int64
+	if saves && (p.reserve || p.save) {
+		extra = sv.SaveBytes(e.s)
+	}
+	// The table already counts the fixed state, including a new session's. Its cache grows in steps, not by T rows.
+	// A new session was checked against NewBytes before it was allocated.
+	used, more := tab.bytes()+*adding, int64(0)
+	if p.pos > 0 {
 		more = e.s.BytesAt(p.pos+p.T) - e.s.Bytes()
-	}
-	if !tab.fit(used, more, w.c.cfg.MaxKVBytes, 0) {
-		return nil, fmt.Errorf("%w: session %x at pos %d needs %d more bytes with %d of %d in use",
-			errTooLarge, p.session, p.pos, more, used, w.c.cfg.MaxKVBytes)
-	}
-	if e == nil {
-		tab.makeRoom()
-		s, err := eng.NewSession()
-		if err != nil {
-			return nil, fmt.Errorf("session %x: %w", p.session, err)
+		if p.mark > 0 {
+			more += e.s.CopyBytes(0)
 		}
-		e = tab.add(p.session, s)
+		if !tab.fit(used, more+extra, w.c.cfg.MaxKVBytes, 0) {
+			return nil, fmt.Errorf("%w: session %x at pos %d needs %d more bytes with %d of %d in use",
+				errTooLarge, p.session, p.pos, more+extra, used, w.c.cfg.MaxKVBytes)
+		}
 	} else {
-		tab.touch(e)
+		more = e.s.BytesAt(p.T) - e.s.Bytes()
+		if p.mark > 0 {
+			more += e.s.CopyBytes(0)
+		}
 	}
 	// A session that may get a window ahead holds room for the state it keeps before one, from its first pass on: a
 	// copy of its state, which the budget counts as it counts the session. So a session without room for it fails
 	// here, as one that is too large, and not in the middle of an answer for want of a way back.
-	if sv, ok := eng.(Saver); ok && (p.reserve || p.save) {
-		if extra := sv.SaveBytes(e.s); extra > 0 {
-			if !tab.fit(tab.bytes()+adding+more, extra, w.c.cfg.MaxKVBytes, 0) {
-				return nil, fmt.Errorf("%w: session %x at pos %d needs %d bytes for the state it keeps before a window ahead", errTooLarge, p.session, p.pos, extra)
-			}
-			if err := sv.Reserve(e.s); err != nil {
-				return nil, fmt.Errorf("session %x: no room for the state it keeps before a window ahead: %w", p.session, err)
-			}
-		}
-		if p.save {
-			if err := sv.Save(e.s); err != nil {
-				return nil, fmt.Errorf("session %x: its state before a window ahead: %w", p.session, err)
-			}
+	if extra > 0 {
+		if err := sv.Reserve(e.s); err != nil {
+			return nil, fmt.Errorf("session %x: no room for the state it keeps before a window ahead: %w", p.session, err)
 		}
 	}
+	if saves && p.save {
+		if err := sv.Save(e.s); err != nil {
+			return nil, fmt.Errorf("session %x: its state before a window ahead: %w", p.session, err)
+		}
+	}
+	tab.touch(e)
+	*adding += more // Reserve is already reflected in tab.bytes()
 	r := &Request{Session: e.s, Tokens: p.tokens, X: p.x, T: p.T, Head: p.head, MaxToken: p.maxToken, MarkAt: p.mark,
 		Window: p.window, IDs: p.ids, Quiet: p.quiet}
 	if p.head {
@@ -456,12 +473,14 @@ func (c *Consumer) fork(tab *table, id, from uint64, at int) error {
 	}
 	tab.touch(src)
 	tab.drop(id)
+	if tab.count(false) >= tab.max {
+		return errFull
+	}
 	eng := c.cfg.Engine
-	used, more := tab.bytes()-tab.reclaim(), int64(at)*eng.KVBytesPerPos()
+	used, more := tab.bytes(), src.s.CopyBytes(at)
 	if !tab.fit(used, more, c.cfg.MaxKVBytes, from) {
 		return fmt.Errorf("%w: a copy of %d positions with %d of %d bytes in use", errTooLarge, at, used, c.cfg.MaxKVBytes)
 	}
-	tab.makeRoom()
 	s, err := eng.Fork(src.s, src.prefix)
 	if err != nil {
 		return err

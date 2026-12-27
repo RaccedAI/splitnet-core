@@ -220,8 +220,8 @@ func TestChatBridgeErrors(t *testing.T) {
 				if r.Error == nil || r.Error.Type != c.typ || c.runErr != "" && r.Error.Message != c.runErr {
 					t.Errorf("error %+v, want type %s", r.Error, c.typ)
 				}
-				if _, frees, _ := fb.recorded(); len(frees) != 0 { // no session started, so none to free
-					t.Errorf("%d frees of a session that never started", len(frees))
+				if runs, frees, _ := fb.recorded(); len(frees) != 0 || len(runs) > 1 {
+					t.Errorf("%d attempts and %d frees for an initial refusal", len(runs), len(frees))
 				}
 			})
 		}
@@ -237,16 +237,16 @@ func TestChatSessionLost(t *testing.T) {
 	const msg = wire.ErrSessionLost + ": consumer c1 (layers [8,16)) left: read tcp <addr>-><addr>: EOF"
 	const answer = "Hello there, friend."
 	for _, c := range []struct {
-		name     string
-		failAt   func(n int) bool // the tokens the session is lost before
-		runLost  bool             // instead: the second session is lost as it starts
-		stream   bool
-		code     int
-		sessions int
-		replayed []int  // tokens generated before each session
-		attempts string // of the traces
-		content  string
-		lost     bool // the client gets the error
+		name      string
+		failAt    func(n int) bool // the tokens the session is lost before
+		runErrors []error          // refusals while starting replays
+		stream    bool
+		code      int
+		sessions  int
+		replayed  []int  // tokens generated before each session
+		attempts  string // of the traces
+		content   string
+		lost      bool // the client gets the error
 	}{
 		{name: "before the first token", failAt: func(n int) bool { return n == 0 }, code: 200, sessions: 2, replayed: []int{0, 0}, content: answer},
 		{name: "after text", failAt: func(n int) bool { return n == 2 }, code: 200, sessions: 2, replayed: []int{0, 2}, content: answer},
@@ -254,7 +254,13 @@ func TestChatSessionLost(t *testing.T) {
 			attempts: "1 1 2 2 2 2", content: answer},
 		{name: "twice", failAt: func(n int) bool { return n == 1 || n == 3 }, stream: true, code: 200, sessions: 3, replayed: []int{0, 1, 3},
 			attempts: "1 2 2 3 3 3", content: answer},
-		{name: "as the replay starts", failAt: func(n int) bool { return n == 2 }, runLost: true, code: 200, sessions: 3, replayed: []int{0, 2, 2}, content: answer},
+		{name: "as the replay starts", failAt: func(n int) bool { return n == 2 }, runErrors: []error{lost}, code: 200, sessions: 3, replayed: []int{0, 2, 2}, content: answer},
+		{name: "consumer redialing mid-stream", failAt: func(n int) bool { return n == 2 }, stream: true,
+			runErrors: []error{errors.New(wire.ErrIncomplete + ": missing layers")}, code: 200, sessions: 3, replayed: []int{0, 2, 2},
+			attempts: "1 1 3 3 3 3", content: answer},
+		{name: "model returns at capacity", failAt: func(n int) bool { return n == 2 }, stream: true,
+			runErrors: []error{errors.New(wire.ErrNoModel), errors.New(wire.ErrBusy)}, code: 200, sessions: 4, replayed: []int{0, 2, 2, 2},
+			attempts: "1 1 4 4 4 4", content: answer},
 		{name: "every session", failAt: func(n int) bool { return true }, code: 503, sessions: 4, replayed: []int{0, 0, 0, 0}, lost: true},
 		{name: "every session after text, streamed", failAt: func(n int) bool { return n >= 2 }, stream: true, code: 200, sessions: 4,
 			replayed: []int{0, 2, 2, 2}, attempts: "1 1", content: "Hello there", lost: true},
@@ -270,13 +276,11 @@ func TestChatSessionLost(t *testing.T) {
 				}
 				return nil
 			}
-			if c.runLost {
-				fb.onRun = func(n int, _ wire.RunArgs) error {
-					if n == 1 {
-						return lost
-					}
-					return nil
+			fb.onRun = func(n int, _ wire.RunArgs) error {
+				if n > 0 && n <= len(c.runErrors) {
+					return c.runErrors[n-1]
 				}
+				return nil
 			}
 			_, ts := newTest(t, fb, nil)
 			code, r, chunks, done := postChat(t, ts.URL, chatBody("Hi", map[string]any{"stream": c.stream, "trace": true}))
@@ -291,10 +295,7 @@ func TestChatSessionLost(t *testing.T) {
 					t.Errorf("session %d: %+v", i, run)
 				}
 			}
-			started := len(runs)
-			if c.runLost {
-				started-- // one of them never was a session
-			}
+			started := len(runs) - len(c.runErrors)
 			if code != c.code || len(runs) != c.sessions || !slices.Equal(replayed, c.replayed) || len(frees) != started {
 				t.Errorf("HTTP %d %+v, %d sessions replaying %v, %d frees; want HTTP %d, %d sessions replaying %v, %d frees",
 					code, r.Error, len(runs), replayed, len(frees), c.code, c.sessions, c.replayed, started)
@@ -334,7 +335,7 @@ func TestChatSessionFailed(t *testing.T) {
 		}
 		return nil
 	}
-	_, ts := newTest(t, fb, nil)
+	_, ts := newTest(t, fb, func(c *Config) { c.Keep = 8 })
 	code, r, _, _ := postChat(t, ts.URL, chatBody("Hi", nil))
 	if runs, frees, _ := fb.recorded(); code != 502 || r.Error == nil || r.Error.Type != "bridge_error" || len(runs) != 1 || len(frees) != 1 {
 		t.Errorf("HTTP %d %+v after %d sessions and %d frees", code, r.Error, len(runs), len(frees))
@@ -360,7 +361,7 @@ func TestChatDisconnect(t *testing.T) {
 		}
 		return nil
 	}
-	s, _ := newTest(t, fb, nil)
+	s, _ := newTest(t, fb, func(c *Config) { c.Keep = 8 })
 	reqs, h := make(chan context.Context, 1), s.Handler()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reqs <- r.Context(); h.ServeHTTP(w, r) }))
 	defer ts.Close()

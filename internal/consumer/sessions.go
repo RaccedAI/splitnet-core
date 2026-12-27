@@ -76,26 +76,32 @@ func (t *table) evict(id uint64) {
 	}
 }
 
-// sweep evicts the sessions unused for longer than idle. ponytail: the worker sweeps before each call, not on a timer;
-// without calls nothing needs the memory, and a hang-up releases everything anyway.
-func (t *table) sweep() {
+// sweep evicts sessions unused for longer than idle, and returns the live ones it dropped so their stages can stop.
+// ponytail: the worker sweeps before each call, not on a timer; without calls nothing needs the memory, and a hang-up
+// releases everything anyway.
+func (t *table) sweep() []uint64 {
 	if t.idle <= 0 {
-		return
+		return nil
 	}
 	now := t.now()
+	var live []uint64
 	for id, e := range t.m {
 		if now.Sub(e.last) > t.idle {
+			if !e.kept {
+				live = append(live, id)
+			}
 			t.evict(id)
 		}
 	}
+	return live
 }
 
-// lru is the least recently used live session, or kept one, but spare (0 when there is none). ponytail: a linear
+// lru is the least recently used kept session but spare (0 when there is none). ponytail: a linear
 // scan, fine for the handful of sessions a GPU holds; a container/list LRU if they ever reach the thousands.
-func (t *table) lru(kept bool, spare uint64) uint64 {
+func (t *table) lru(spare uint64) uint64 {
 	lru, oldest := uint64(0), uint64(math.MaxUint64)
 	for id, e := range t.m {
-		if e.kept == kept && id != spare && e.use < oldest {
+		if e.kept && id != spare && e.use < oldest {
 			lru, oldest = id, e.use
 		}
 	}
@@ -113,22 +119,7 @@ func (t *table) count(kept bool) int {
 	return n
 }
 
-// makeRoom drops least recently used live sessions until one more fits: those whose stage ended and whose release has
-// not come yet. Kept sessions have a limit of their own (keep).
-func (t *table) makeRoom() {
-	for t.count(false) >= t.max {
-		t.drop(t.lru(false, 0))
-	}
-}
-
-// reclaim is the memory makeRoom would release: the least recently used live session's when the live ones are at the
-// limit (only add grows them, after makeRoom, so there are never more than max).
-func (t *table) reclaim() int64 {
-	if t.count(false) < t.max {
-		return 0
-	}
-	return t.m[t.lru(false, 0)].s.Bytes()
-}
+var errFull = errors.New("no free session slot")
 
 // bytes is the device memory all sessions hold.
 func (t *table) bytes() int64 {
@@ -155,7 +146,7 @@ func (t *table) fit(used, more, budget int64, spare uint64) bool {
 		return false
 	}
 	for used+more > budget {
-		id := t.lru(true, spare)
+		id := t.lru(spare)
 		used -= t.get(id).s.Bytes()
 		t.evict(id)
 	}
@@ -190,7 +181,7 @@ func (t *table) keep(id uint64, at int, eng Engine) (pos int, marks []int, prefi
 	e.kept = true
 	t.touch(e)
 	for t.count(true) > t.maxKept {
-		t.evict(t.lru(true, 0))
+		t.evict(t.lru(0))
 	}
 	if t.m[id] == nil {
 		return 0, nil, 0, errors.New("this consumer keeps no sessions")
@@ -211,6 +202,8 @@ func (t *table) resume(id uint64, at int, eng Engine) error {
 	switch {
 	case e == nil || !e.kept:
 		return errors.New("its state is not kept here (evicted, or never was)")
+	case t.count(false) >= t.max:
+		return errFull
 	case e.s.Pos() == at:
 	default:
 		i := slices.IndexFunc(e.marks, func(m Mark) bool { return m.Pos() == at })

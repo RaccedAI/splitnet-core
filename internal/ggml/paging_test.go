@@ -89,7 +89,8 @@ func TestPagedProfile(t *testing.T) {
 // orders their rounded softmax, and where two experts' scores are that close the two pick differently: on the
 // 35B-A3B in 2 of 10000 picks (measured on a V100: 6110 loads against 6089 for 97024 picks). Either expert is as
 // good to the router, and the logits then differ like those of two pass sizes do there (up to 0.5), so on CUDA the
-// test asks for the same best token, logits within 1, and loads within one in a hundred.
+// test asks for the same best token, logits within 1, and loads within one in a hundred. On the CPU the tiny
+// model's long prompt does the same, by less: see the bound in the test.
 func TestHostRouting(t *testing.T) {
 	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
 		whole := load(t, path, -1, -1)
@@ -101,6 +102,12 @@ func TestHostRouting(t *testing.T) {
 		bound, slack := 1e-3, int64(0) // how far the logits and the loads may be apart
 		if strings.HasPrefix(Device(), "CUDA") && E > 64 {
 			bound, slack = 1, 1
+		} else if strings.HasPrefix(Device(), "CPU") {
+			// linux/amd64, ggml 1.2.0 with GGML_NATIVE=OFF: the tiny model's long prompt and its split files differed
+			// by 0.00242 with the same best token, and the host loaded 2058 experts where the graph loaded 2054.
+			// The merged layout matched within 1e-3 and loaded the same 2054. 0.01 leaves room for another CPU's
+			// rounding; the next token must still match.
+			bound, slack = 0.01, 1
 		}
 		// One chunk on the device at a time: three of a real model do not fit a 32 GB Mac.
 		cut := func(rc refCase) int { return min(rc.Pass, slots/K) } // the same cuts for all three: CUDA's kernels round differently by row count
@@ -125,12 +132,17 @@ func TestHostRouting(t *testing.T) {
 			for j := range got {
 				worst = max(worst, math.Abs(float64(got[j]-want[i][j])))
 			}
+			t.Logf("%s: host-routed and whole differ by up to %.3g (argmax %d and %d)", rc.Name, worst, argmax(got), argmax(want[i]))
 			if worst > bound || argmax(got) != argmax(want[i]) {
 				t.Errorf("%s: host-routed and whole differ by up to %.3g (argmax %d and %d)", rc.Name, worst, argmax(got), argmax(want[i]))
 			}
 		}
 		t.Logf("%d of %d experts per layer on the device: %d experts loaded with the graph routing, %d with the host", slots, E, byGraph.Loads, host.Stats.Loads)
-		if d := host.Stats.Loads - byGraph.Loads; max(d, -d) > slack*byGraph.Loads/100 || host.Stats.Loads == 0 || host.Stats.Picks != byGraph.Picks {
+		allowed := slack * byGraph.Loads / 100
+		if slack > 0 {
+			allowed = max(allowed, 1) // 1% of fewer than 100 loads is otherwise 0
+		}
+		if d := host.Stats.Loads - byGraph.Loads; max(d, -d) > allowed || host.Stats.Loads == 0 || host.Stats.Picks != byGraph.Picks {
 			t.Errorf("the host loaded %d experts for %d picks, the graph %d for %d", host.Stats.Loads, host.Stats.Picks, byGraph.Loads, byGraph.Picks)
 		}
 	})

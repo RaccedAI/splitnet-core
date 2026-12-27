@@ -11,7 +11,7 @@ permissions:
 jobs:
   ci:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 270
     env:
       MODEL: Qwen3.5-0.8B-Q4_K_M
     steps:
@@ -51,7 +51,14 @@ jobs:
             config.json tokenizer.json tokenizer_config.json chat_template.jinja
 
       - name: Go unit tests
+        env:
+          SPLITMESH_REQUIRE_MODELS: "1"
         run: go test -short ./...
+
+      - name: Go race tests
+        env:
+          SPLITMESH_REQUIRE_MODELS: "1"
+        run: go test -race -short ./...
 
       - name: Web unit tests
         run: yarn --cwd web test
@@ -65,9 +72,38 @@ jobs:
       - name: Build CPU-only ggml
         run: |
           cmake -S ggml -B ggml/build -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/ggml" \
-            -DGGML_CUDA=OFF -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
+            -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
           cmake --build ggml/build -j "$(nproc)"
           cmake --install ggml/build
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Tiny inference fixtures
+        run: |
+          uv run --no-project --with gguf==0.19.0 --with numpy==2.5.5 python3 internal/ggml/testdata/tiny_qwen4exp.py \
+            "models/$MODEL/Qwen_$MODEL.gguf" models/tiny-qwen4exp/tiny-qwen4exp.gguf \
+            models/tiny-qwen4exp-merged/tiny-qwen4exp-merged.gguf
+          uv run --no-project --with gguf==0.19.0 --with numpy==2.5.5 python3 internal/ggml/testdata/tiny_qwen4exp.py \
+            "models/$MODEL/Qwen_$MODEL.gguf" models/tiny-qwen4exp/tiny-qwen4exp.gguf \
+            models/tiny-qwen4exp-merged/tiny-qwen4exp-merged.gguf --mtp
+          curl -fsSL -o "$RUNNER_TEMP/llama.tgz" \
+            https://github.com/ggml-org/llama.cpp/releases/download/b12977/llama-b12977-bin-ubuntu-x64.tar.gz
+          echo "59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b  $RUNNER_TEMP/llama.tgz" | sha256sum -c
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/llama.tgz"
+          mkdir -p models/tiny-qwen4exp-split
+          LD_LIBRARY_PATH="$RUNNER_TEMP/llama-b12977" "$RUNNER_TEMP/llama-b12977/llama-gguf-split" \
+            --split --split-max-tensors 60 models/tiny-qwen4exp/tiny-qwen4exp.gguf \
+            models/tiny-qwen4exp-split/tiny-qwen4exp
+
+      - name: Inference tests
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/ggml/lib/pkgconfig
+          LD_LIBRARY_PATH: ${{ runner.temp }}/ggml/lib
+          SPLITMESH_REQUIRE_MODELS: "1"
+        run: |
+          go vet -tags ggml ./...
+          go test -tags ggml -timeout 90m -count=1 ./internal/ggml
+          go test -race -tags ggml -timeout 120m -count=1 ./internal/ggml
 
       - name: Qwen3.5-0.8B E2E
         env:

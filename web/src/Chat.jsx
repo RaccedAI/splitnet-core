@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
+import { unanswered } from './chats.js'
 import { renderMarkdown } from './markdown.js'
 import { missingLabel } from './network.js'
 
@@ -57,13 +58,11 @@ export default function Chat({ health, chat, active, onPanel }) {
 
   const down = unavailable(health)
 
-  function send(e) {
-    e.preventDefault()
-    const text = input.trim()
+  function send(text, retry) {
     if (!text || busy || down) return
-    setInput('')
+    if (retry == null) setInput('')
     stick.current = true
-    chat.send(text, { thinking, temperature: temp, maxTokens })
+    chat.send(text, { thinking, temperature: temp, maxTokens }, retry)
   }
 
   return (
@@ -73,6 +72,7 @@ export default function Chat({ health, chat, active, onPanel }) {
         <button type="button" className="secondary" onClick={() => onPanel('info')}>Model and network</button>
       </div>
       {down && <div className="banner" role="status">{down}</div>}
+      {chat.unsaved && <div className="banner" role="status">Couldn’t save chat history. Recent changes may be lost on reload.</div>}
       <div className="msgs" ref={boxRef}
         onScroll={e => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60 }}>
         {!msgs.length && (health
@@ -97,11 +97,15 @@ export default function Chat({ health, chat, active, onPanel }) {
                   </div>
                 )}
               {m.meta && <div className={m.failed ? 'meta error' : 'meta'}>{m.meta}</div>}
+              {m.role === 'user' && unanswered(msgs[i + 1]) && (
+                <div className="meta"><button type="button" className="secondary" disabled={!!busy || !!down}
+                  onClick={() => send(m.content, i)}>Retry</button></div>
+              )}
             </div>
           )
         })}
       </div>
-      <form className="composer" onSubmit={send}>
+      <form className="composer" onSubmit={e => { e.preventDefault(); send(input.trim()) }}>
         <textarea rows={2} value={input} aria-label="Message" placeholder="Ask something… (Enter to send, Shift+Enter for a newline)"
           onChange={e => setInput(e.target.value)}
           onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form.requestSubmit() } }} />

@@ -324,6 +324,7 @@ func TestChatFork(t *testing.T) {
 	}
 	t.Run("from a kept session", func(t *testing.T) {
 		fb, s, url := keepTest(t, 8)
+		fb.script = append(fb.script, encode(t, "Still fine.<|im_end|>")...) // the copy and the continue each answer
 		first, ids1, prefix := systemOf(t, s, turn1...)
 		postChat(t, url, body(first, nil))
 		runs, _, _ := fb.recorded()
@@ -334,7 +335,9 @@ func TestChatFork(t *testing.T) {
 		// its own next turn continues it, from its generation prompt, as it would have without the copy
 		second, ids2, _ := systemOf(t, s, turn2...)
 		_, mark1 := promptOf(t, s, first)
-		postChat(t, url, body(second, nil))
+		if code, r, _, _ := postChat(t, url, body(second, nil)); code != http.StatusOK {
+			t.Fatalf("continued answer: HTTP %d, %+v", code, r.Error)
+		}
 		runs, frees, _ := fb.recorded()
 		if last := runs[len(runs)-1]; last.Session != runs[0].Session || last.At != mark1 || last.From != 0 || !slices.Equal(last.Tokens, ids2[mark1:]) || len(frees) != 0 {
 			t.Errorf("the first chat's next turn: session %x at %d from %x (want %x at %d), frees %x", last.Session, last.At, last.From, runs[0].Session, mark1, frees)

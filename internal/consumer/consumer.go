@@ -32,7 +32,7 @@ type Config struct {
 
 	MaxSessions  int           // sessions it is a stage of at once; one more is refused (at least 1)
 	KeepSessions int           // sessions whose state it keeps after their run for a continue (Keep); 0: none
-	SessionIdle  time.Duration // a session's state unused for longer is released when the next pass comes in (0: never)
+	SessionIdle  time.Duration // a session unused for longer is released when the next pass comes in (0: never)
 	MaxPos       int           // most positions a session may reach
 	MaxKVBytes   int64         // device memory all sessions together may hold (0: no limit)
 	Pass         int           // for measurements: a stage that is the whole path cuts passes of this many tokens whatever Assign.Pass says (0: as assigned)
@@ -117,7 +117,7 @@ type Consumer struct {
 
 	mu     sync.Mutex
 	busy   bool              // a connection is being served
-	stages map[uint64]*stage // the sessions it is a stage of, by session
+	stages map[uint64]*stage // includes stopping stages until the worker processes their last job
 	dead   error             // the engine failed: nothing is served any more
 
 	holdRows  atomic.Int64 // the most rows a first stage puts in a pass of a prompt while another session is mid-answer (Config.PromptHold); the worker sets it
@@ -297,12 +297,12 @@ func (c *Consumer) handle(wc *wire.Conn, m *wire.Msg) {
 	case m.End != nil:
 		c.mu.Lock()
 		st := c.stages[m.End.Session]
-		delete(c.stages, m.End.Session)
-		c.mu.Unlock()
-		switch {
-		case st != nil:
+		if st != nil {
+			st.keep.Store(false)
 			st.cancel()
-		case c.cfg.KeepSessions > 0: // a kept session's state, if it has one here
+		}
+		c.mu.Unlock()
+		if st == nil && c.cfg.KeepSessions > 0 { // a kept session's state, if it has one here
 			go c.do(context.Background(), &job{pass: pass{session: m.End.Session}, free: true})
 		}
 	case m.Keep != nil:
@@ -444,12 +444,12 @@ func marksFit(at int, marks []int, maxPos int) bool {
 // has stopped (stage.exit). A consumer that keeps no sessions, or is no stage of this one, answers at once.
 func (c *Consumer) keep(wc *wire.Conn, k *wire.Keep) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	st := c.stages[k.Session]
-	c.mu.Unlock()
 	switch {
 	case c.cfg.KeepSessions == 0:
 		wc.Send(&wire.Msg{Kept: &wire.Kept{Session: k.Session, Err: "this consumer keeps no sessions"}})
-	case st == nil:
+	case st == nil || st.ctx.Err() != nil:
 		wc.Send(&wire.Msg{Kept: &wire.Kept{Session: k.Session, Err: "not a stage of the session"}})
 	default:
 		st.keepAt.Store(int64(k.Pos))
@@ -475,8 +475,7 @@ func (c *Consumer) alone() bool {
 	return len(c.stages) == 1
 }
 
-// forget takes a stage out of the sessions, unless its session's end or a failure took it out already, and reports
-// whether it did.
+// forget returns the slot once the worker reaches the stage's last job. Only a disconnect removes it earlier.
 func (c *Consumer) forget(st *stage) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -505,7 +504,7 @@ func (c *Consumer) deliver(from string, b []byte, direct bool) {
 	c.mu.Unlock()
 	// a session's tokens come from its bridge: to the first stage, and to a head that may draft from them
 	fed := from == "" && f.Kind == wire.KindTokens && st != nil && (st.a.First || st.a.Head && st.a.Window > 0)
-	if st == nil || f.Run != st.a.Run || st.keep.Load() || from != st.a.Pred && !fed {
+	if st == nil || f.Run != st.a.Run || st.ctx.Err() != nil || from != st.a.Pred && !fed {
 		return
 	}
 	select {
@@ -515,11 +514,24 @@ func (c *Consumer) deliver(from string, b []byte, direct bool) {
 	}
 }
 
+// failIdle ends a live session the table dropped for sitting unused, so its stage releases the slot.
+func (c *Consumer) failIdle(id uint64) {
+	c.mu.Lock()
+	st := c.stages[id]
+	c.mu.Unlock()
+	if st != nil {
+		c.fail(st, errors.New("session idle"))
+	}
+}
+
 // fail ends a session this stage cannot go on with, and tells the bridge why.
 func (c *Consumer) fail(st *stage, err error) {
-	if !c.forget(st) {
+	c.mu.Lock()
+	if c.stages[st.a.Session] != st || st.ctx.Err() != nil {
+		c.mu.Unlock()
 		return
 	}
 	st.cancel()
+	c.mu.Unlock()
 	st.conn.Send(&wire.Msg{Fail: &wire.Fail{Session: st.a.Session, Err: err.Error()}})
 }

@@ -165,10 +165,12 @@ func (s *Server) answerTokens(ctx context.Context, cancel context.CancelFunc, se
 			cancel()
 		}
 	}})
-	defer g.close() // after the last message, before the slot is released
+	defer g.close(ctx) // after the last message, before the slot is released
 	switch {
 	case err == nil:
-		send(map[string]any{"finish_reason": g.finish, "usage": g.usage()})
+		if send(map[string]any{"finish_reason": g.finish, "usage": g.usage()}) != nil {
+			cancel()
+		}
 	case errors.Is(err, context.Canceled): // by the client: if it is still there, it waits to hear that this is over
 		send(map[string]any{"finish_reason": "cancelled", "usage": g.usage()})
 	default:

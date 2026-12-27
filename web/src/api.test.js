@@ -97,6 +97,7 @@ test('subscribeEvents: sends the token, reconnects after the stream ends, stops 
 test('tokenStore: round trip, clear, and storage that throws reads as empty', t => {
   const m = new Map()
   let store = { getItem: k => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: k => m.delete(k) }
+  if (!('localStorage' in globalThis)) Object.defineProperty(globalThis, 'localStorage', { configurable: true, get: () => undefined })
   t.mock.getter(globalThis, 'localStorage', () => store)
   tokenStore.set('abc')
   assert.equal(m.get('splitmesh.adminToken'), 'abc')

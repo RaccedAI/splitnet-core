@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"splitmeshai/internal/wire"
 	"splitmeshai/internal/ws"
 )
 
@@ -176,7 +177,7 @@ func TestTokensCancel(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(release)
-	s, ts := newTest(t, fb, func(c *Config) { c.MaxConcurrent = 1 })
+	s, ts := newTest(t, fb, func(c *Config) { c.MaxConcurrent, c.Keep = 1, 8 })
 	sock := dialTokens(t, ts.URL)
 	req := map[string]any{"tokens": []int32{1, 2, 3}}
 
@@ -214,7 +215,6 @@ func TestTokensCancel(t *testing.T) {
 		t.Fatalf("the new request: %v, ended %+v", got, end)
 	}
 	waitFree(t, fb)
-	waitFree(t, fb)
 	release()
 
 	free.Store(1)
@@ -228,6 +228,52 @@ func TestTokensCancel(t *testing.T) {
 	for start := time.Now(); len(s.sem) != 0 || len(s.sockets) != 1; time.Sleep(time.Millisecond) { // other's is still open
 		if time.Since(start) > 10*time.Second {
 			t.Fatalf("after the client hung up: %d slots and %d sockets held", len(s.sem), len(s.sockets))
+		}
+	}
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if len(fb.runs) != 4 || !slices.Equal(fb.keeps, []uint64{fb.runs[2].Session}) || len(fb.frees) != 3 || len(fb.live) != 0 {
+		t.Fatalf("only the completed answer should be kept: runs %d, keeps %x, frees %x, live %d", len(fb.runs), fb.keeps, fb.frees, len(fb.live))
+	}
+}
+
+// Cancellation must finish promptly even if Run has not installed the session yet. A Free sent before then
+// would succeed without releasing anything.
+func TestTokensCancelDuringRun(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		fb, s, url := keepTest(t, 8)
+		sock := dialTokens(t, url)
+		ids, mark := promptOf(t, s, turn1)
+		if resume {
+			sock.send(map[string]any{"tokens": ids, "mark": mark})
+			if _, end := sock.answer(); end.Finish != "stop" {
+				t.Fatal(end)
+			}
+			ids, _ = promptOf(t, s, turn2)
+		}
+		started, release := make(chan wire.RunArgs, 1), make(chan struct{})
+		fb.mu.Lock()
+		fb.onRun = func(_ int, a wire.RunArgs) error {
+			started <- a
+			select {
+			case <-release:
+			case <-fb.quit:
+			}
+			return nil
+		}
+		fb.mu.Unlock()
+		sock.send(map[string]any{"tokens": ids})
+		a := <-started
+		sock.send(map[string]any{"cancel": true})
+		if m := sock.next(); m.Finish != "cancelled" || (a.At > 0) != resume {
+			t.Fatalf("continue=%v: at %d, answer %+v", resume, a.At, m)
+		}
+		if _, frees, _ := fb.recorded(); len(frees) > 0 {
+			t.Fatalf("freed before Run returned: %x", frees)
+		}
+		close(release)
+		if freed := waitFree(t, fb); freed != a.Session {
+			t.Fatalf("freed %x, want %x", freed, a.Session)
 		}
 	}
 }

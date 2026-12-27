@@ -7,7 +7,6 @@ import (
 	"math"
 	"os"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -58,15 +57,12 @@ func forMTP(t *testing.T, f func(t *testing.T, path, mtp string, cases []mtpCase
 				t.Skip("set " + m.env + "=1 to run it")
 			}
 			for _, p := range []string{m.path, m.mtp} {
-				if _, err := os.Stat(p); err != nil {
-					t.Skip("needs " + p)
-				}
+				needModel(t, p)
 			}
-			refs := m.refs
-			if strings.HasPrefix(Device(), "CUDA") {
-				if refs = strings.TrimSuffix(refs, ".json") + "-cuda.json"; !exists(refs) {
-					t.Skip("needs this device's references, " + refs + ": refs.py --cuda")
-				}
+			refs, tol := backendRefs(m.refs)
+			needDeviceRefs(t, tol)
+			if tol != 0.01 {
+				t.Skip("needs this device's references: refs.py --cuda or refs.py --cpu")
 			}
 			b, err := os.ReadFile(refs)
 			if err != nil {

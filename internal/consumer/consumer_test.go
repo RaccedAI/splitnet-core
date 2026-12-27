@@ -22,20 +22,21 @@ const fakeHidden = 2
 // records the sizes of its passes, the requests that asked for nothing back (Quiet) and the sessions released, and
 // waits for gate before each pass when there is one.
 type fakeEngine struct {
-	memory   bool
-	gate     chan struct{}
-	entered  atomic.Int32 // passes that began
-	released atomic.Int32
-	marksOut atomic.Int32 // marks released
-	saves    atomic.Int32 // states kept for a window ahead (Save), and
-	restores atomic.Int32 // those put back
-	spare    int64        // what a session's Reserve takes (SaveBytes)
-	noSave   bool         // Save fails
-	mu       sync.Mutex
-	batches  []int
-	ids      [][]int32 // of each request it ran, the token ids it was told its rows have
-	rows     []int     // of each request it ran, its T
-	quiet    int
+	memory    bool
+	gate      chan struct{}
+	entered   atomic.Int32 // passes that began
+	released  atomic.Int32
+	marksOut  atomic.Int32 // marks released
+	saves     atomic.Int32 // states kept for a window ahead (Save), and
+	restores  atomic.Int32 // those put back
+	spare     int64        // what a session's Reserve takes (SaveBytes)
+	cacheStep int          // rows allocated at once, one by default
+	noSave    bool         // Save fails
+	mu        sync.Mutex
+	batches   []int
+	ids       [][]int32 // of each request it ran, the token ids it was told its rows have
+	rows      []int     // of each request it ran, its T
+	quiet     int
 }
 
 // drafter is a fakeEngine that drafts: its guesses of the tokens after a position are the tokens truth holds there,
@@ -89,15 +90,19 @@ type fakeSession struct {
 	}
 }
 
-func (s *fakeSession) Pos() int { return s.pos }
-func (s *fakeSession) Bytes() int64 {
-	if s.spare.made {
-		return int64(s.pos) + s.e.spare
-	}
-	return int64(s.pos)
+func (s *fakeSession) Pos() int     { return s.pos }
+func (s *fakeSession) Bytes() int64 { return s.BytesAt(s.pos) }
+func (s *fakeSession) CopyBytes(n int) int64 {
+	step := max(s.e.cacheStep, 1)
+	return int64((n + step - 1) / step * step)
 }
-func (s *fakeSession) BytesAt(n int) int64 { return s.Bytes() - int64(s.pos) + int64(n) }
-func (s *fakeSession) Release()            { s.e.released.Add(1) }
+func (s *fakeSession) BytesAt(n int) int64 {
+	if s.spare.made {
+		return s.CopyBytes(n) + s.e.spare
+	}
+	return s.CopyBytes(n)
+}
+func (s *fakeSession) Release() { s.e.released.Add(1) }
 
 // Reserve, Save, Restore, Saved and SaveBytes make the engine a Saver: the session as it is, good for its next two
 // passes, in room of spare bytes that the session holds from its Reserve on.
@@ -127,7 +132,7 @@ func (e *fakeEngine) Restore(s Session, pos int) error {
 }
 
 func (e *fakeEngine) SaveBytes(s Session) int64 {
-	if s.(*fakeSession).spare.made {
+	if s != nil && s.(*fakeSession).spare.made {
 		return 0
 	}
 	return e.spare
@@ -156,7 +161,7 @@ func (m *fakeMark) Release() {
 }
 
 func (e *fakeEngine) NewSession() (Session, error) { return &fakeSession{e: e}, nil }
-func (e *fakeEngine) KVBytesPerPos() int64         { return 1 }
+func (e *fakeEngine) NewBytes(n int) int64         { return (&fakeSession{e: e}).CopyBytes(n) }
 
 func (e *fakeEngine) Fork(s Session, m Mark) (Session, error) {
 	fs, fm := s.(*fakeSession), m.(*fakeMark)
@@ -863,6 +868,32 @@ func TestFirstStageCut(t *testing.T) {
 		if out, err := wire.ParseFrame(m.Relay.Frame); err != nil || out.T != c.want {
 			t.Errorf("case %d (marks %v, inner %v): a first pass of %d rows, want %d (%v)", i, c.marks, c.inner, out.T, c.want, err)
 		}
+	}
+}
+
+// Ending the most recently used session must not let its replacement evict the older, still running session.
+func TestEndHoldsSlotUntilRelease(t *testing.T) {
+	eng := &fakeEngine{gate: make(chan struct{}, 1)}
+	c, wc, msgs := bridgedC(t, Config{Engine: eng, Info: fakeInfo(0, 24), MaxSessions: 2, KeepSessions: 1, MaxPos: 1024})
+	t.Cleanup(func() { close(eng.gate) })
+	r := &ring{t, wc, msgs, 0}
+	eng.gate <- struct{}{}
+	r.generate(1, 0, 0, nil, []int32{1, 2}, 1)
+	if a := r.assign(2, 0, 0, nil, 1); a.Err != "" || a.Busy {
+		t.Fatal(a)
+	}
+	r.feed(2, 0, 0, []int32{3})
+	waitFor(t, "the second session's pass", func() bool { return eng.entered.Load() == 2 })
+	wc.Send(&wire.Msg{End: &wire.End{Session: 2}})
+	if a := r.assign(3, 0, 0, nil, 1); !a.Busy {
+		t.Fatalf("replacement while the worker still holds both sessions: %+v", a)
+	}
+	eng.gate <- struct{}{}
+	waitFor(t, "the slot to be released", func() bool { return c.alone() && eng.released.Load() == 1 })
+	eng.gate <- struct{}{}
+	r.generate(3, 0, 0, nil, []int32{4}, 1)
+	if k := r.keep(1); k.Err != "" || k.Pos != 2 {
+		t.Fatalf("older session lost: %+v", k)
 	}
 }
 

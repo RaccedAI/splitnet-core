@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { streamChat } from './api.js'
-import { loadChats, newChatId, saveChats, titleOf } from './chats.js'
+import { loadChats, newChatId, nextTurn, saveChats, titleOf } from './chats.js'
 
 /**
  * useChat is the chat session, kept above the screens so that an answer goes on streaming while another screen or
@@ -15,18 +15,24 @@ export function useChat(health) {
   const [busy, setBusy] = useState(null)
   const [steps, setSteps] = useState([])
   const [timing, setTiming] = useState(null)
+  const [unsaved, setUnsaved] = useState(false)
   const abortRef = useRef(null)
+  const last = useRef(chats)
 
-  useEffect(() => { if (!busy) saveChats(chats) }, [chats, busy])
+  useEffect(() => {
+    if (busy || chats === last.current) return // never write back an empty initial read
+    last.current = chats
+    setUnsaved(saveChats(chats) < chats.length)
+  }, [chats, busy])
 
-  const send = useCallback(async (text, { thinking, temperature, maxTokens }) => {
+  const send = useCallback(async (text, { thinking, temperature, maxTokens }, retry) => {
     if (busy) return
     const cid = id ?? newChatId()
     const prev = chats.find(c => c.id === cid)
-    const history = [...(prev?.msgs ?? []), { role: 'user', content: text }]
+    const { history, messages } = nextTurn(prev?.msgs ?? [], text, retry)
     const chat = { id: cid, title: prev?.title ?? titleOf(text), at: Date.now(), msgs: history }
     const rest = chats.filter(c => c.id !== cid)
-    saveChats([chat, ...rest]) // the question survives a reload even if its answer does not
+    setUnsaved(saveChats([chat, ...rest]) < rest.length + 1) // the question survives a reload if saved
     setChats([{ ...chat, msgs: [...history, { role: 'assistant', content: '', reasoning: '' }] }, ...rest])
     setId(cid); setBusy(cid); setSteps([])
     const patch = fn => setChats(cs => cs.map(c => (c.id === cid ? { ...c, msgs: [...c.msgs.slice(0, -1), fn(c.msgs.at(-1))] } : c)))
@@ -39,9 +45,7 @@ export function useChat(health) {
       await streamChat({
         model: health?.model, temperature, max_tokens: maxTokens,
         chat_template_kwargs: { enable_thinking: thinking },
-        messages: history.map(m => (m.reasoning
-          ? { role: m.role, content: m.content, reasoning_content: m.reasoning }
-          : { role: m.role, content: m.content })),
+        messages,
       }, {
         signal: ac.signal,
         onDelta: d => {
@@ -77,5 +81,5 @@ export function useChat(health) {
     setId(cur => (cur === cid ? null : cur))
   }, [busy])
 
-  return { chats, id, msgs: chats.find(c => c.id === id)?.msgs ?? [], busy, steps, timing, send, stop, remove, select: setId, create: () => setId(null) }
+  return { chats, id, msgs: chats.find(c => c.id === id)?.msgs ?? [], busy, steps, timing, unsaved, send, stop, remove, select: setId, create: () => setId(null) }
 }

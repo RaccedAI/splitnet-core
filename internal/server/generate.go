@@ -85,7 +85,7 @@ type gen struct {
 	finish  string
 }
 
-// generate runs prompt to the end of the answer. The returned gen is never nil; the caller frees it (g.free) after
+// generate runs prompt to the end of the answer. The returned gen is never nil; the caller closes it after
 // writing the response, while it still holds the generation slot.
 func (s *Server) generate(ctx context.Context, prompt []int32, p genParams, out sink) (*gen, error) {
 	g := &gen{s: s, p: p, out: out, prompt: prompt}
@@ -98,7 +98,10 @@ func (s *Server) generate(ctx context.Context, prompt []int32, p genParams, out 
 	pause := s.replayPause
 	for {
 		err := g.run(ctx, t)
-		if !isLost(err) || g.attempt > maxReplays {
+		if ctx.Err() != nil {
+			return g, ctx.Err()
+		}
+		if g.attempt > maxReplays || !retryGeneration(err, g.attempt > 1 && g.session == 0) {
 			return g, err
 		}
 		log.Printf("session %x: %q; replaying its %d tokens on a new one", g.session, err.Error(), len(g.prompt)+len(g.sampled))
@@ -110,6 +113,23 @@ func (s *Server) generate(ctx context.Context, prompt []int32, p genParams, out 
 			pause *= 2
 		}
 	}
+}
+
+// startSession also owns cleanup when the caller leaves before Run replies. Free must follow Run: a Free
+// that reaches the bridge first would find no session. A failed continue still owns the state taken from keep.
+func (s *Server) startSession(ctx context.Context, a wire.RunArgs, rep *wire.RunReply) error {
+	pending, _, err := s.bridge.do(ctx, wire.BridgeRun, a, rep)
+	id, continuing := a.Session, a.At > 0 && a.From == 0
+	if pending != nil {
+		go func() {
+			if call := <-pending; call.Error == nil || continuing {
+				s.freeSession(id)
+			}
+		}()
+	} else if err != nil && continuing {
+		s.freeSession(id)
+	}
+	return err
 }
 
 // run generates on a new session, from the prompt and what was sampled before, until the answer ends or the session
@@ -138,7 +158,7 @@ func (g *gen) run(ctx context.Context, t *turn) error {
 		session := newSession()
 		args := wire.RunArgs{Session: session, Model: s.model, Tokens: fed, Sampling: sampling, Marks: g.marks(0, len(fed)), Prefix: g.p.prefix}
 		var rep wire.RunReply
-		if err := s.bridge.call(ctx, wire.BridgeRun, args, &rep); err != nil {
+		if err := s.startSession(ctx, args, &rep); err != nil {
 			return err
 		}
 		g.session, g.at, g.from, g.prefix = session, 0, "", rep.Prefix
@@ -154,6 +174,9 @@ func (g *gen) run(ctx context.Context, t *turn) error {
 			s.keep.running(&kept{session: session, tokens: fed[:g.prefix], prefix: g.prefix, conn: s.bridge.dialed()})
 		}
 		for _, tk := range r.Tokens {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if g.out.trace != nil {
 				st := traceStep{Attempt: g.attempt, Pos: len(fed) + n - 1, TokensIn: 1, Token: tk.ID, Piece: s.tk.Decode([]int32{tk.ID})}
 				if n == 0 {
@@ -218,9 +241,8 @@ func (g *gen) resume(ctx context.Context, fed []int32, sampling wire.Sampling, f
 			args.Prefix = g.p.prefix
 		}
 		var rep wire.RunReply
-		if err := s.bridge.call(ctx, wire.BridgeRun, args, &rep); err != nil {
+		if err := s.startSession(ctx, args, &rep); err != nil {
 			log.Printf("session %x: no continue at %d (%q)", e.session, at, err.Error())
-			s.freeSession(e.session)
 			continue
 		}
 		g.session, g.at, g.from, g.prefix = e.session, at, map[bool]string{true: "end", false: "mark"}[end], rep.Prefix
@@ -243,7 +265,7 @@ func (g *gen) fork(ctx context.Context, fed []int32, sampling wire.Sampling) boo
 		return false
 	}
 	args := wire.RunArgs{Session: newSession(), Model: s.model, Tokens: fed[prefix:], Sampling: sampling, At: prefix, Marks: g.marks(prefix, len(fed)), From: src.session}
-	if err := s.bridge.call(ctx, wire.BridgeRun, args, &wire.RunReply{}); err != nil {
+	if err := s.startSession(ctx, args, &wire.RunReply{}); err != nil {
 		log.Printf("session %x: no copy at %d (%q)", src.session, prefix, err.Error())
 		if strings.Contains(err.Error(), wire.ErrNoSource) {
 			s.keep.noSource(src.session)
@@ -304,11 +326,10 @@ func (g *gen) free() {
 	g.session = 0
 }
 
-// close ends the bridge session in use, if any, once the request is answered: the bridge keeps it on its consumers for
-// a later request to continue, when this server keeps sessions and the bridge can keep this one; else it is freed.
-func (g *gen) close() {
+// close keeps only a completed answer. A failure or a disconnected client releases the session instead.
+func (g *gen) close(request context.Context) {
 	s := g.s
-	if g.session == 0 || s.keep == nil {
+	if g.session == 0 || s.keep == nil || g.finish == "" || request.Err() != nil {
 		g.free()
 		return
 	}

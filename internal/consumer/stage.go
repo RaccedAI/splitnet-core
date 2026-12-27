@@ -135,6 +135,9 @@ func newStage(c *Consumer, conn *wire.Conn, a wire.Assign) *stage {
 // run is the stage's loop, until the session ends, fails or is kept. It leaves the session's state released, or kept.
 func (st *stage) run() {
 	defer close(st.done)
+	if st.a.At > 0 && !st.resume() {
+		return
+	}
 	defer st.exit()
 	if s := st.a.Sampling; st.a.Head && s != nil {
 		defer func() {
@@ -143,9 +146,6 @@ func (st *stage) run() {
 	}
 	defer st.answer(false)
 	defer st.land(math.MaxInt) // what it had under way counts for its consumer no longer
-	if st.a.At > 0 && !st.resume() {
-		return
-	}
 	for {
 		var err error
 		if in, ok := st.held(); ok {
@@ -246,7 +246,8 @@ func (st *stage) resume() bool {
 	reply := &wire.Assigned{Session: id}
 	if err != nil {
 		reply.Err = fmt.Sprintf("cannot %s at %d: %v", what, at, err)
-		st.c.forget(st)
+		st.cancel()
+		st.exit() // return the slot before the bridge tries another assignment
 	}
 	st.conn.Send(&wire.Msg{Assigned: reply})
 	return err == nil
@@ -255,28 +256,29 @@ func (st *stage) resume() bool {
 // exit leaves the session's state behind the stage's last pass: released, or, when the bridge asked to keep it, kept
 // for a continue and reported. Queued after any pass the stage left with the worker, the keeping reads the position
 // the engine is at, which the stage's own may lag. Coming from the stage's goroutine, the report follows every token
-// and progress report the stage sent. A stage that its session's end or failure took out of the sessions meanwhile
-// keeps nothing.
+// and progress report the stage sent. Until the worker reaches this job a replacement would need another live slot.
 func (st *stage) exit() {
 	id := st.a.Session
 	last := &job{pass: pass{session: id}, free: true} // it names the session, so that no pass waits for a step of it (worker.take)
 	if !st.keep.Load() {
 		st.c.do(context.Background(), last)
+		st.c.forget(st)
 		return
 	}
 	k := &wire.Kept{Session: id}
-	if !st.c.forget(st) {
-		st.c.do(context.Background(), last)
-		k.Err = "the session ended"
-	} else {
+	last.free, last.call = false, func(t *table) {
+		if !st.c.forget(st) || !st.keep.Load() { // End overtook Keep
+			t.drop(id)
+			k.Err = "the session ended"
+			return
+		}
 		var err error
-		at := int(st.keepAt.Load())
-		last.free, last.call = false, func(t *table) { k.Pos, k.Marks, k.Prefix, err = t.keep(id, at, st.c.cfg.Engine) }
-		st.c.do(context.Background(), last)
+		k.Pos, k.Marks, k.Prefix, err = t.keep(id, int(st.keepAt.Load()), st.c.cfg.Engine)
 		if err != nil {
 			k.Err = err.Error()
 		}
 	}
+	st.c.do(context.Background(), last)
 	st.conn.Send(&wire.Msg{Kept: k})
 }
 

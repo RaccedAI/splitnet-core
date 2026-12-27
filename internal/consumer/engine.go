@@ -7,7 +7,8 @@ import "splitmeshai/internal/wire"
 type Session interface {
 	Pos() int
 	Bytes() int64
-	BytesAt(n int) int64 // what the session will hold once it reaches n positions, cache growth included
+	BytesAt(n int) int64   // what the session will hold once it reaches n positions, cache growth included
+	CopyBytes(n int) int64 // a fresh copy at n positions; at 0, just the state a mark copies
 	Release()
 }
 
@@ -57,6 +58,8 @@ type Mark interface {
 type Engine interface {
 	// NewSession allocates the state of a new sequence at position 0.
 	NewSession() (Session, error)
+	// NewBytes is the device memory a new session holds once it reaches n positions, cache growth included.
+	NewBytes(n int) int64
 	// Forward runs every request of batch in one pass and advances each session by its T. A batch of several holds
 	// distinct sessions: single-row steps that share Head and MaxToken, and, where Config.Mix says the engine takes
 	// them, windows beside those, and one request of several rows (or a session's first) before them, which is no
@@ -67,8 +70,6 @@ type Engine interface {
 	// Fork starts a new session as a copy of s at its mark m, at m's position with the state s had there; s and m stay
 	// as they are.
 	Fork(s Session, m Mark) (Session, error)
-	// KVBytesPerPos is the device memory one more position costs a session.
-	KVBytesPerPos() int64
 	// Rewind puts a mark of the session back: the session is at the mark's position again, with the state it had
 	// there, and runs on from it. It refuses a mark past the session's position.
 	Rewind(Session, Mark) error
@@ -112,7 +113,7 @@ type Saver interface {
 	// refuses when nothing good is kept from pos, and the session then stays as it is.
 	Restore(s Session, pos int) error
 	// SaveBytes is the device memory that Reserve, or a first Save without it, takes on top of what the session holds:
-	// none once it has been taken.
+	// none once it has been taken. A nil session is one not yet created.
 	SaveBytes(Session) int64
 	// Saved is the position of what Save kept, while that is good, else 0.
 	Saved(Session) int

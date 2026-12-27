@@ -56,6 +56,7 @@ type Chunk struct {
 	pool           pool       // the caches of every session (pool.go)
 	sessions       []*Session // the live ones, whose views a pool that moves points anew
 	kvLimit        int64      // Options.KVBytes
+	stateBytes     int64      // of one session's recurrent state, measured at load
 	pager                     // routed experts kept on the host, and the stop after each layer's routing (paging.go)
 
 	scale    map[tensor]scales // of the weights that have or need one, the MTP head's too (scale.go); nil: none does

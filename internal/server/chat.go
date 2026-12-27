@@ -126,7 +126,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, ids []int32,
 		}
 	}
 	g, err := s.generate(ctx, ids, p, out)
-	defer g.close() // after the last chunk, before the slot is released
+	defer g.close(ctx) // after the last chunk, before the slot is released
 	if err != nil {
 		sw.fail(err)
 		return g, err
@@ -150,7 +150,7 @@ func (s *Server) answerChat(w http.ResponseWriter, r *http.Request, ids []int32,
 			}
 		},
 	})
-	defer g.close() // after the response, before the slot is released
+	defer g.close(r.Context()) // after the response, before the slot is released
 	if err != nil {
 		fail(w, err)
 		return g, err

@@ -87,10 +87,11 @@ func classify(err error) *apiError {
 	return &apiError{http.StatusServiceUnavailable, "bridge_unavailable", redact(err.Error())}
 }
 
-// isLost reports whether err is the bridge's session lost.
-func isLost(err error) bool {
-	var se rpc.ServerError
-	return errors.As(err, &se) && strings.HasPrefix(string(se), wire.ErrSessionLost)
+// A lost consumer may still be redialing when the first replay starts. Only retry admission failures
+// during replay: a new request on an incomplete or busy pipeline still gets an immediate response.
+func retryGeneration(err error, replaying bool) bool {
+	e := classify(err)
+	return e != nil && (e.Type == "session_lost" || replaying && (e.Type == "pipeline_incomplete" || e.Type == "pipeline_busy"))
 }
 
 // writeJSON writes v with the given status.

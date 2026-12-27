@@ -5,9 +5,9 @@
 const KEY = 'splitmesh.chats'
 
 /** loadChats reads the saved chats; a missing, unreadable or foreign value reads as none. */
-export function loadChats(store = globalThis.localStorage) {
+export function loadChats(store) {
   try {
-    const v = JSON.parse(store?.getItem(KEY) ?? '[]')
+    const v = JSON.parse((store ?? globalThis.localStorage)?.getItem(KEY) ?? '[]')
     return Array.isArray(v) ? v.filter(c => c && typeof c.id === 'string' && Array.isArray(c.msgs)) : []
   } catch {
     return []
@@ -15,19 +15,44 @@ export function loadChats(store = globalThis.localStorage) {
 }
 
 /**
- * saveChats writes the chats and returns how many of them the store took.
- * ponytail: one JSON blob, rewritten whole; when the store is full the oldest chats are left out until it fits (they
- * stay on screen until the page reloads). IndexedDB if histories outgrow localStorage's few megabytes.
+ * saveChats writes the chats and returns how many of them the store took, or -1 if the write failed.
+ * A failed setItem leaves the previous snapshot intact. Only trim an initial save to an empty store;
+ * never replace saved chats with a partial list or clear them unless the user deleted them.
  */
-export function saveChats(chats, store = globalThis.localStorage) {
-  for (let keep = chats; ; keep = keep.slice(0, -1)) {
-    try {
-      store?.setItem(KEY, JSON.stringify(keep))
-      return keep.length
-    } catch (err) {
-      if (err?.name !== 'QuotaExceededError' || !keep.length) return 0 // no storage at all (private mode): this page only
+export function saveChats(chats, store) {
+  try {
+    store ??= globalThis.localStorage
+    if (!store) return -1
+    for (let keep = chats; ; keep = keep.slice(0, -1)) {
+      try {
+        store.setItem(KEY, JSON.stringify(keep))
+        return keep.length
+      } catch (err) {
+        if (err?.name !== 'QuotaExceededError' || keep.length <= 1 || store.getItem(KEY) != null) return -1
+      }
     }
+  } catch {
+    return -1
   }
+}
+
+// A reload can leave just the question. Older stopped answers have meta but no failed flag.
+export const unanswered = reply => reply?.role !== 'assistant' || reply.failed || reply.meta === 'stopped'
+
+/** nextTurn keeps failures visible in history, but sends only completed pairs and the new question. */
+export function nextTurn(msgs, text, retry) {
+  const history = msgs.slice(), messages = []
+  if (retry != null && history[retry]?.role === 'user' && unanswered(history[retry + 1])) {
+    history.length = retry // drop this turn and anything after it; the question is appended below
+  }
+  for (const [i, m] of history.entries()) {
+    const reply = history[i + 1]
+    if (m.role !== 'user' || unanswered(reply)) continue
+    messages.push({ role: 'user', content: m.content }, { role: 'assistant', content: reply.content,
+      ...(reply.reasoning ? { reasoning_content: reply.reasoning } : {}) })
+  }
+  const question = { role: 'user', content: text }
+  return { history: [...history, question], messages: [...messages, question] }
 }
 
 /** newChatId makes a chat's id. Not crypto.randomUUID: that is missing on a page served over plain http from a LAN address. */

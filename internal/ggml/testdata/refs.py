@@ -8,7 +8,10 @@
 # attention, whose heads are 32 wide) sums in an order that depends on the thread count when a pass has one row.
 #
 #   uv run --with 'tokenizers<1' python3 internal/ggml/testdata/refs.py OUT_DIR [--models DIR] [--bin llama-debug]
-#       [--cuda] [--old] [--only 0.8B,tiny,tiny-merged,35B,tiny-wide,qwen4] [--dump-full DIR]
+#       [--cuda] [--cpu] [--old] [--only 0.8B,tiny,tiny-merged,35B,tiny-wide,qwen4] [--dump-full DIR]
+# --cpu runs llama-debug on the CPU (-ngl 0) without weight repacking (--no-repack) and writes *-cpu.json.
+# Those references must use the ggml the engine links, built with GGML_NATIVE=OFF: llama.cpp's own ggml differs and
+# moves batched CPU logits. Put that library first on the loader path, ahead of llama.cpp's.
 #
 # The MTP heads' references (llamacpp*-mtp.json, see mtp_test.go) are made only when --only names them (tiny-mtp,
 # tiny-merged-mtp, qwen4-mtp, flash-mtp), with llama-speculative-simple from beside --bin: for each case (name, tokens, pass, n)
@@ -51,11 +54,18 @@ ap.add_argument("out")
 ap.add_argument("--models", default=os.path.join(here, "../../../models"))
 ap.add_argument("--bin", default="llama-debug")
 ap.add_argument("--cuda", action="store_true")
+ap.add_argument("--cpu", action="store_true")  # llama.cpp on the CPU: -ngl 0, files ending in -cpu.json
 ap.add_argument("--old", action="store_true")
 ap.add_argument("--only", default=",".join(MODELS))
 ap.add_argument("--dump-full")
 a = ap.parse_args()
-suffix = "-cuda" if a.cuda else ""  # the references of a CUDA device have files of their own
+if a.cuda and a.cpu:
+    sys.exit("refs.py: --cuda and --cpu are different devices")
+suffix = "-cuda" if a.cuda else "-cpu" if a.cpu else ""  # a device's references have files of their own
+ngl = "0" if a.cpu else "99"
+# The engine loads weights as the file stores them. llama.cpp repacks CPU weights by default, which moves
+# Qwen3.5-0.8B logits by a few tenths, so CPU references are made without that repack.
+repack = ["--no-repack"] if a.cpu else []
 os.makedirs(a.out, exist_ok=True)
 cache = ["-fa", "off", "-ctk", "f32", "-ctv", "f32"] if a.old else ["-fa", "on", "-ctk", "f16", "-ctv", "f16"]
 
@@ -89,7 +99,7 @@ def mtp_refs(name):
         with tempfile.TemporaryDirectory() as d:
             cmd = [os.path.join(os.path.dirname(a.bin), "llama-speculative-simple"), "-m", model, "-md", head, "--spec-type", "draft-mtp",
                    "--spec-draft-n-max", "3", "-f", prompt_file(d, text), "--no-escape", "-n", str(c["n"] + 8), "--temp", "0",
-                   *cache, "-ngl", "99", "-t", "4", "-b", str(max(512, len(c["tokens"]))), "-ub", str(c["pass"]), "-lv", "5",
+                   *cache, *repack, "-ngl", ngl, "-t", "4", "-b", str(max(512, len(c["tokens"]))), "-ub", str(c["pass"]), "-lv", "5",
                    *os.environ.get("REFS_EXTRA", "").split()]  # more of its arguments, for a model that fills its card
             r = subprocess.run(cmd, env=fusion_off, capture_output=True, text=True, errors="replace")
         if r.returncode:
@@ -135,7 +145,7 @@ for name in a.only.split(","):
         with tempfile.TemporaryDirectory() as d:
             text = tok.decode(c["tokens"], skip_special_tokens=False)
             cmd = [a.bin, "-m", model, "-f", prompt_file(d, text), "--no-escape", "--save-logits",
-                   "--logits-output-dir", d, *cache, *EXTRA.get(name, []), "-ngl", "99", "-t", "4",
+                   "--logits-output-dir", d, *cache, *repack, *EXTRA.get(name, []), "-ngl", ngl, "-t", "4",
                    "-b", str(max(512, len(c["tokens"]))), "-ub", str(c["pass"])]  # -b: the whole prompt
             r = subprocess.run(cmd, env=fusion_off, capture_output=True, text=True)
             if r.returncode:

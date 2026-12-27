@@ -36,6 +36,9 @@ var loadTok = sync.OnceValues(func() (*tok.Tokenizer, error) { return tok.Load(m
 func testTokenizer(t *testing.T) *tok.Tokenizer {
 	t.Helper()
 	if _, err := os.Stat(filepath.Join(modelDir, "tokenizer.json")); err != nil {
+		if os.Getenv("SPLITMESH_REQUIRE_MODELS") != "" {
+			t.Fatalf("no model at %s", modelDir)
+		}
 		t.Skipf("no model at %s", modelDir)
 	}
 	tk, err := loadTok()

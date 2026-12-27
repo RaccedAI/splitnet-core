@@ -190,13 +190,14 @@ func (e *echoEngine) Fork(s cons.Session, m cons.Mark) (cons.Session, error) {
 	return nil, errors.New("echo: a mark of another session")
 }
 
-func (s *echoSession) Pos() int            { s.mu.Lock(); defer s.mu.Unlock(); return s.pos }
-func (s *echoSession) Bytes() int64        { return int64(s.Pos()) * 8 }
-func (s *echoSession) BytesAt(n int) int64 { return int64(n) * 8 }
-func (s *echoSession) Release()            {}
+func (s *echoSession) Pos() int              { s.mu.Lock(); defer s.mu.Unlock(); return s.pos }
+func (s *echoSession) Bytes() int64          { return int64(s.Pos()) * 8 }
+func (s *echoSession) BytesAt(n int) int64   { return int64(n) * 8 }
+func (s *echoSession) CopyBytes(n int) int64 { return int64(n) * 8 }
+func (s *echoSession) Release()              {}
 
 func (e *echoEngine) NewSession() (cons.Session, error) { return &echoSession{}, nil }
-func (e *echoEngine) KVBytesPerPos() int64              { return 8 }
+func (e *echoEngine) NewBytes(n int) int64              { return int64(n) * 8 }
 
 func (e *echoEngine) Forward(batch []*cons.Request) error {
 	time.Sleep(e.delay)
@@ -862,8 +863,18 @@ func TestBusyAndOwnership(t *testing.T) {
 		own := n.b.registry.own()
 		return len(own) == 1 && own[0].sessions.Load() == 0 && len(n.b.sessions.all()) == 0
 	})
-	if s := generate(t, other, []int32{2}, 2); !slices.Equal(s.ids(), echo(2, 2)) {
-		t.Fatalf("a session after the first one's server left: %v", s.ids())
+	// The bridge unpins before the consumer finishes the slow pass and releases its slot.
+	var s *session
+	await(t, "the consumer to release the slot", func() bool {
+		s, err = start(other, []int32{2}, 2)
+		return err == nil || !strings.HasPrefix(err.Error(), wire.ErrBusy)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.free()
+	if err := s.read(3); err != nil || !slices.Equal(s.ids(), echo(2, 2)) {
+		t.Fatalf("a session after the first one's server left: %v, %v", s.ids(), err)
 	}
 }
 

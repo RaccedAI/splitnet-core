@@ -202,6 +202,15 @@ func Load(path string, o Options) (*Chunk, error) {
 	if c.rowed = c.rowedDevice(); !c.rowed {
 		log.Printf("ggml: %s attends for one session at a time, so sessions that share a pass run one by one through the layers' states", Device())
 	}
+	st, err := c.newState(0)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	if st.buf != nil {
+		c.stateBytes = int64(C.ggml_backend_buffer_get_size(st.buf))
+	}
+	st.free()
 	log.Printf("ggml: %.2f GB of weights for layers [%d,%d)", float64(C.ggml_backend_buffer_get_size(c.buf))/1e9, layer0, layer1)
 	if o.KV != "" {
 		log.Printf("ggml: KV caches of type %s, %d bytes a position", o.KV, 2*c.nAttn*c.kvRow())
