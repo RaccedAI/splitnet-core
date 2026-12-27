@@ -29,6 +29,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 BRIDGE=${BRIDGE:-bridge-ai.racccoin.org:7100}
 HF=${HF:-}
+HF_REV=${HF_REV:-}
 DISK=${DISK:-100}
 GEO=${GEO:-}
 CONSUMER_FLAGS=${CONSUMER_FLAGS:-}
@@ -73,7 +74,7 @@ deploy() {
     sleep 10
   done
   COPYFILE_DISABLE=1 tar --no-xattrs -czf - go.mod cmd internal | "${s[@]}" "$h" 'rm -rf splitmeshai && mkdir splitmeshai && tar -xzf - -C splitmeshai'
-  "${s[@]}" "$h" "$(printf 'GOV=%q MODEL=%q CHUNK=%q BRIDGE=%q HF=%q LAYERS=%q FLAGS=%q' "$GOV" "$MODEL" "$2" "$BRIDGE" "$HF" "$layers" "$CONSUMER_FLAGS") bash -s" << 'EOF'
+  "${s[@]}" "$h" "$(printf 'GOV=%q MODEL=%q CHUNK=%q BRIDGE=%q HF=%q HF_REV=%q LAYERS=%q FLAGS=%q' "$GOV" "$MODEL" "$2" "$BRIDGE" "$HF" "$HF_REV" "$layers" "$CONSUMER_FLAGS") bash -s" << 'EOF'
 set -euo pipefail
 cd splitmeshai
 export PATH=/usr/local/go/bin:/usr/local/cuda/bin:$PATH # nvcc is not on the PATH of an ssh command
@@ -90,7 +91,11 @@ fi
 go build -tags ggml -o bin/ ./cmd/consumer ./cmd/pull
 if [ -n "$HF" ]; then # a chunk file of its layers alone, under the id the server's model dir gives
   read -ra hf <<< "$HF"
-  bin/pull -layers "$LAYERS" -model-id "$MODEL" -out "models/$MODEL-chunk$CHUNK" "${hf[@]}"
+  if [ -n "$HF_REV" ]; then
+    bin/pull -rev "$HF_REV" -layers "$LAYERS" -model-id "$MODEL" -out "models/$MODEL-chunk$CHUNK" "${hf[@]}"
+  else
+    bin/pull -layers "$LAYERS" -model-id "$MODEL" -out "models/$MODEL-chunk$CHUNK" "${hf[@]}"
+  fi
 else
   bin/pull -bridge "$BRIDGE" -model "$MODEL" -chunk "$CHUNK" -wait 30m
 fi

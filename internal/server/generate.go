@@ -17,7 +17,8 @@ const (
 	freeTimeout = 5 * time.Second
 	keepTimeout = 15 * time.Second // over the bridge's own wait for every stage to say what it keeps
 	pollWait    = 20 * time.Second // one long poll for a session's tokens
-	maxReplays  = 3                // sessions started for one request after its first was lost
+	maxReplays  = 3                // lost sessions replayed for one request after its first was lost
+	replayWait  = 30 * time.Second // how long a replay may keep finding the pipeline incomplete or busy
 )
 
 // sink receives a generation's output in order: text deltas, and trace steps (nil: no trace).
@@ -96,12 +97,23 @@ func (s *Server) generate(ctx context.Context, prompt []int32, p genParams, out 
 	}
 	t := newTurn(&s.ids, s.tk, p, out.text)
 	pause := s.replayPause
+	lost := 0
+	var until time.Time
 	for {
 		err := g.run(ctx, t)
 		if ctx.Err() != nil {
 			return g, ctx.Err()
 		}
-		if g.attempt > maxReplays || !retryGeneration(err, g.attempt > 1 && g.session == 0) {
+		if !retryGeneration(err, g.attempt > 1 && g.session == 0) {
+			return g, err
+		}
+		if classify(err).Type == "session_lost" {
+			lost++
+			until = time.Now().Add(s.replayWait) // a later loss gets its own reconnect window
+			if lost > maxReplays {
+				return g, err
+			}
+		} else if until.IsZero() || !time.Now().Before(until) {
 			return g, err
 		}
 		log.Printf("session %x: %q; replaying its %d tokens on a new one", g.session, err.Error(), len(g.prompt)+len(g.sampled))
@@ -110,7 +122,7 @@ func (s *Server) generate(ctx context.Context, prompt []int32, p genParams, out 
 		case <-ctx.Done():
 			return g, ctx.Err()
 		case <-time.After(pause):
-			pause *= 2
+			pause = min(pause*2, 8*time.Second)
 		}
 	}
 }

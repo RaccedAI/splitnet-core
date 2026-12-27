@@ -4,7 +4,7 @@ import "slices"
 
 // lookupMin is the fewest tokens that must have stood before for a head to guess from them where its engine makes no
 // guesses, and lookupSure the fewest for it to guess before its engine does; Config.LookupMin and LookupSure name
-// others. By Flash-Next on an RTX PRO 6000 and Qwen4-35B-A3B on an M1 Pro (README, Measured, Drafts by lookup): after
+// others. By Flash-Next on an RTX PRO 6000 and Qwen4-35B-A3B on an M1 Pro (docs/LEFT-OUT.md, Drafts by lookup): after
 // a run of 16 a text is being copied, as an edited function copies its prompt, and 96 to 100% of the guesses were
 // right; with a run of 6 before the head a third of them were right in JSON, where nine in ten of the MTP head's are,
 // and JSON lost 6% and 10%. Where no head guesses, a short run's guesses cost their rows and nothing else. Runs under

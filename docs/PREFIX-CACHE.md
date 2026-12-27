@@ -1,7 +1,7 @@
 # Prefix caching by keeping sessions
 
 Status: a plan, written on 2026-11-27, and built the same day, with sessions through peer bridges kept in the first
-version too. The README (Kept sessions, and Measured) says how the build works, and docs/LEFT-OUT.md what it leaves out.
+version too. [PROTOCOL-SERVER.md](PROTOCOL-SERVER.md) describes kept sessions, and [LEFT-OUT.md](LEFT-OUT.md) what the build leaves out.
 
 Today a KV cache lives for one request. Every chat request renders and tokenizes the whole conversation
 (`internal/server/chat.go`), starts a bridge session under a new random id with all the tokens
@@ -10,7 +10,7 @@ consumer releases its state. Turn N of a chat pays the prefill for turns 1 to N-
 
 The plan: when a request ends, its session stays on its consumers instead of being freed. A later request whose prompt
 starts with the same tokens continues that session, so only the tokens after the shared part go through the ring. For
-scale, the README's 926-token prompt takes 3.3 to 8.5 s to first token over a 30 ms, 20 Mbit/s relay; a continued turn
+scale, a 926-token prompt takes 3.3 to 8.5 s to first token over a 30 ms, 20 Mbit/s relay ([LEFT-OUT.md](LEFT-OUT.md)); a continued turn
 would send only its new tokens.
 
 ## Design
@@ -96,7 +96,7 @@ evicted, a consumer gone or at its session limit), it starts a fresh session as 
 ### 5. UI and docs
 
 - The chat's meta line and the Stats prompt line show the reused tokens; the consumers table shows kept sessions.
-- README (How it works, flags, API) and `docs/LEFT-OUT.md`.
+- [PROTOCOL-SERVER.md](PROTOCOL-SERVER.md), [PROTOCOL-BRIDGE.md](PROTOCOL-BRIDGE.md), [PROTOCOL-CONSUMER.md](PROTOCOL-CONSUMER.md) and [LEFT-OUT.md](LEFT-OUT.md).
 
 ### 6. Measure
 

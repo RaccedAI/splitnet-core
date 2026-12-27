@@ -53,7 +53,7 @@ func (h *ggufHub) serve(w http.ResponseWriter, r *http.Request) {
 	defer h.mu.Unlock()
 	name, isFile := strings.CutPrefix(r.URL.Path, "/o/m/resolve/"+testCommit+"/")
 	switch {
-	case r.URL.Path == "/api/models/o/m/revision/main":
+	case r.URL.Path == "/api/models/o/m/revision/main", r.URL.Path == "/api/models/o/m/revision/v1":
 		json.NewEncoder(w).Encode(map[string]any{"id": "o/m", "sha": testCommit})
 	case r.URL.Path == "/api/models/o/m/tree/"+testCommit:
 		blob := sha1.Sum(append([]byte(fmt.Sprintf("blob %d\x00", len(h.config))), h.config...))
@@ -199,7 +199,7 @@ func TestPullLayers(t *testing.T) {
 			out := t.TempDir()
 			dst := filepath.Join(out, "model.gguf")
 			var progress bytes.Buffer
-			if err := PullLayers(ctx, h.URL, "o/m", out, Layers{Chunk: 2, Of: 4}, "", &progress, "*.gguf", "config.json"); err != nil {
+			if err := PullLayers(ctx, h.URL, "o/m", "main", out, Layers{Chunk: 2, Of: 4}, "", &progress, "*.gguf", "config.json"); err != nil {
 				t.Fatal(err)
 			}
 			full := check(dst)
@@ -229,7 +229,7 @@ func TestPullLayers(t *testing.T) {
 
 			// a rerun, by the chunk's layers this time, reads the headers again and nothing else
 			progress.Reset()
-			if err := PullLayers(ctx, h.URL, "o/m", out, Layers{L0: 2, L1: 4}, "", &progress, "*.gguf", "config.json"); err != nil {
+			if err := PullLayers(ctx, h.URL, "o/m", "main", out, Layers{L0: 2, L1: 4}, "", &progress, "*.gguf", "config.json"); err != nil {
 				t.Fatal(err)
 			}
 			if strings.Count(progress.String(), "already here") != 2 {
@@ -249,7 +249,7 @@ func TestPullLayers(t *testing.T) {
 			if err := os.WriteFile(dst+".part", full[:keep], 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if err := PullLayers(ctx, h.URL, "o/m", out, Layers{L0: 2, L1: 4}, "", nil, "*.gguf"); err != nil {
+			if err := PullLayers(ctx, h.URL, "o/m", "main", out, Layers{L0: 2, L1: 4}, "", nil, "*.gguf"); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(check(dst), full) {
@@ -263,14 +263,14 @@ func TestPullLayers(t *testing.T) {
 			// a response that ends early leaves what arrived, and the rerun asks for the rest
 			os.Remove(dst)
 			h.set(func(h *ggufHub) { h.cut = runs[0] })
-			if err := PullLayers(ctx, h.URL, "o/m", out, Layers{L0: 2, L1: 4}, "", nil, "*.gguf"); !errors.Is(err, io.ErrUnexpectedEOF) {
+			if err := PullLayers(ctx, h.URL, "o/m", "main", out, Layers{L0: 2, L1: 4}, "", nil, "*.gguf"); !errors.Is(err, io.ErrUnexpectedEOF) {
 				t.Fatalf("a response cut short: %v, want io.ErrUnexpectedEOF", err)
 			}
 			if part, _ := os.ReadFile(dst + ".part"); !bytes.Equal(part, full[:hdr+1000]) {
 				t.Fatalf(".part holds %d bytes, want the header and the 1000 that arrived", len(part))
 			}
 			h.set(func(h *ggufHub) { h.cut = "" })
-			if err := PullLayers(ctx, h.URL, "o/m", out, Layers{L0: 2, L1: 4}, "", nil, "*.gguf"); err != nil {
+			if err := PullLayers(ctx, h.URL, "o/m", "main", out, Layers{L0: 2, L1: 4}, "", nil, "*.gguf"); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(check(dst), full) {
@@ -287,7 +287,7 @@ func TestPullLayers(t *testing.T) {
 				t.Fatal(err)
 			}
 			h.takeReqs()
-			if err := PullLayers(ctx, h.URL, "o/m", out, Layers{L0: 2, L1: 4}, "", nil, "*.gguf"); err != nil {
+			if err := PullLayers(ctx, h.URL, "o/m", "main", out, Layers{L0: 2, L1: 4}, "", nil, "*.gguf"); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(check(dst), full) {
@@ -299,7 +299,7 @@ func TestPullLayers(t *testing.T) {
 
 			// a model file the Hub now lists another hash for is another source: the chunk in place is not it
 			h.set(func(h *ggufHub) { h.resum = strings.Repeat("ab", 32) })
-			if err := PullLayers(ctx, h.URL, "o/m", out, Layers{L0: 2, L1: 4}, "", nil, "*.gguf"); err != nil {
+			if err := PullLayers(ctx, h.URL, "o/m", "main", out, Layers{L0: 2, L1: 4}, "", nil, "*.gguf"); err != nil {
 				t.Fatal(err)
 			}
 			if again := check(dst); bytes.Equal(again, full) || !bytes.Contains(again, []byte(strings.Repeat("ab", 32))) {
@@ -333,7 +333,7 @@ func TestPullLayersRefuses(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := filepath.Join(t.TempDir(), "out")
-			if err := PullLayers(ctx, h.URL, "o/m", out, c.layers, "", nil, c.only...); err == nil || !strings.Contains(err.Error(), c.err) {
+			if err := PullLayers(ctx, h.URL, "o/m", "main", out, c.layers, "", nil, c.only...); err == nil || !strings.Contains(err.Error(), c.err) {
 				t.Fatalf("PullLayers: %v, want an error containing %q", err, c.err)
 			}
 			if _, err := os.Stat(out); err == nil {
@@ -344,17 +344,33 @@ func TestPullLayersRefuses(t *testing.T) {
 	out := t.TempDir()
 	h.takeReqs()
 	h.set(func(h *ggufHub) { h.ignoreRange = true })
-	if err := PullLayers(ctx, h.URL, "o/m", out, Layers{L0: 0, L1: 2}, "", nil, "tiny.gguf"); err == nil || !strings.Contains(err.Error(), "want a 206") {
+	if err := PullLayers(ctx, h.URL, "o/m", "main", out, Layers{L0: 0, L1: 2}, "", nil, "tiny.gguf"); err == nil || !strings.Contains(err.Error(), "want a 206") {
 		t.Errorf("a Hub that ignores Range: %v, want a refusal", err)
 	}
 	if reqs := h.takeReqs(); len(reqs) != 1 {
 		t.Errorf("%d requests to a Hub that ignores Range, want to stop at the first", len(reqs))
 	}
-	if err := PullLayers(ctx, h.URL, "o/missing", out, Layers{L0: 0, L1: 2}, "", nil); err == nil || !strings.Contains(err.Error(), "no such public model repo") {
+	if err := PullLayers(ctx, h.URL, "o/missing", "main", out, Layers{L0: 0, L1: 2}, "", nil); err == nil || !strings.Contains(err.Error(), "no such public model repo") {
 		t.Errorf("a missing repo: %v", err)
 	}
 	if entries, _ := os.ReadDir(out); len(entries) != 0 {
 		t.Errorf("%d entries were left in the output dir", len(entries))
+	}
+}
+
+// Two layer pulls of the same revision resolve to the same commit.
+func TestPullLayersRev(t *testing.T) {
+	h := newGGUFHub(t, gguftest.Model("tiny", 8, 1))
+	var progress bytes.Buffer
+	for i := 0; i < 2; i++ {
+		out := t.TempDir()
+		progress.Reset()
+		if err := PullLayers(context.Background(), h.URL, "o/m", "v1", out, Layers{L0: 0, L1: 2}, "", &progress, "*.gguf"); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(progress.String(), "o/m: "+testCommit) {
+			t.Fatalf("progress %q, want the pinned commit", progress.String())
+		}
 	}
 }
 

@@ -17,10 +17,12 @@ import (
 	"splitmeshai/internal/auth"
 	"splitmeshai/internal/bridge"
 	"splitmeshai/internal/mesh"
+	"splitmeshai/internal/version"
 	"splitmeshai/internal/wire"
 )
 
 func main() {
+	version.ExitIfRequested()
 	listen := flag.String("listen", ":7100", "listen address for consumers, servers, pull clients and peer bridges (TCP), and for the "+
 		"consumers' STUN requests (UDP)")
 	wsListen := flag.String("ws", "", "listen address for pages in a browser, which reach the bridge over WebSocket as an app (sessions on tokens "+

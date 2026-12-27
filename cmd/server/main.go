@@ -16,9 +16,11 @@ import (
 
 	"splitmeshai/internal/auth"
 	"splitmeshai/internal/server"
+	"splitmeshai/internal/version"
 )
 
 func main() {
+	version.ExitIfRequested()
 	var cfg server.Config
 	flag.StringVar(&cfg.ModelDir, "model", "", "model dir: tokenizer, config, sampling defaults and chat template (a chunk dir works)")
 	flag.StringVar(&cfg.ModelID, "model-id", "", "model id to ask the bridge for (default: a chunk file's own, else the dir's name)")

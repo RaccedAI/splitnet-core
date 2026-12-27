@@ -209,3 +209,36 @@ func TestQwen4(t *testing.T) {
 		t.Errorf("thinking off with an effort: HTTP %d %+v", code, r.Error)
 	}
 }
+
+// A chunk dir that carries only tokenizer-compat/, as split and pull -bridge now write for Qwen4, starts the server.
+func TestChunkDirCompat(t *testing.T) {
+	testTokenizer(t)
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "tokenizer-compat"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"config.json", "chat_template.jinja", "tokenizer.json"} {
+		src := filepath.Join(modelDir, name)
+		dst := filepath.Join(dir, name)
+		if name != "config.json" {
+			dst = filepath.Join(dir, "tokenizer-compat", name)
+		}
+		b, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tmp := t.TempDir()
+	s, err := New(Config{ModelDir: dir, ModelID: "m", BridgeAddr: "bridge.test:7100", KeyFile: filepath.Join(tmp, "key"),
+		AdminToken: filepath.Join(tmp, "admin_token"), MaxBody: 64 << 10, MaxPromptTokens: 2048, MaxTokensLimit: 64,
+		DefaultMaxTokens: 32, MaxConcurrent: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.tk == nil || s.nlayers <= 0 {
+		t.Fatalf("server started without a tokenizer or layers: %+v", s)
+	}
+}

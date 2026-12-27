@@ -21,7 +21,10 @@ cd "$(dirname "$0")"
 HOST=${1:-}
 [[ $# -eq 1 && -n $HOST && $HOST != -* && $HOST != *[[:space:]]* ]] || { echo "usage: ./deploy.sh [user@]host" >&2; exit 1; }
 ARCH=$(ssh "$HOST" uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH go build -trimpath -o "dist/bridge-linux-$ARCH" ./cmd/bridge
+VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+LDFLAGS="-X splitmeshai/internal/version.Version=$VERSION -X splitmeshai/internal/version.Commit=$COMMIT"
+CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH go build -trimpath -ldflags "$LDFLAGS" -o "dist/bridge-linux-$ARCH" ./cmd/bridge
 scp -q "dist/bridge-linux-$ARCH" "$HOST:splitmesh-bridge"
 # the lines for the host have nothing for this shell to expand but the flags
 ssh "$HOST" sudo sh -e <<EOF

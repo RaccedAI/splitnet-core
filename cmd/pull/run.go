@@ -17,9 +17,9 @@ func run(ctx context.Context, cfg config, stdout, stderr io.Writer) error {
 	switch {
 	case cfg.Bridge != "":
 	case cfg.Layers != hub.Layers{}:
-		return hub.PullLayers(ctx, huggingFace, cfg.Repo, cfg.Out, cfg.Layers, cfg.ID, stderr, cfg.Files...)
+		return hub.PullLayers(ctx, huggingFace, cfg.Repo, cfg.Rev, cfg.Out, cfg.Layers, cfg.ID, stderr, cfg.Files...)
 	default:
-		return hub.Pull(ctx, huggingFace, cfg.Repo, cfg.Out, stderr, cfg.Files...)
+		return hub.Pull(ctx, huggingFace, cfg.Repo, cfg.Rev, cfg.Out, stderr, cfg.Files...)
 	}
 	key, err := auth.LoadKey(cfg.Key)
 	if err != nil {

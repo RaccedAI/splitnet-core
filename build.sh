@@ -9,7 +9,10 @@ cd "$(dirname "$0")"
 if [ -z "${TAGS+x}" ]; then
   if pkg-config --print-errors --exists ggml; then TAGS=ggml; else TAGS=; echo "no ggml found by pkg-config (its reason is above): consumer is built to seed files only" >&2; fi
 fi
-go build ${TAGS:+-tags $TAGS} -o bin/ ./cmd/...
+VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+LDFLAGS="-X splitmeshai/internal/version.Version=$VERSION -X splitmeshai/internal/version.Commit=$COMMIT"
+go build -ldflags "$LDFLAGS" ${TAGS:+-tags $TAGS} -o bin/ ./cmd/...
 if [ -d web ] && command -v npm > /dev/null; then
   # ponytail: npm ci only while web/node_modules is missing (it takes seconds even when nothing changed, and run.sh
   # builds on every start); after a web/package-lock.json change, run npm ci in web/

@@ -64,6 +64,7 @@ type Server struct {
 	hub         *hub
 	bodyTimeout time.Duration // to receive a request body
 	replayPause time.Duration // before the first replay of a lost session; doubled for each one after
+	replayWait  time.Duration // how long a replay may keep finding the pipeline incomplete or busy
 
 	moeMu  sync.Mutex // held while asking the bridge, so that one asks at a time (moeReport)
 	moeAt  time.Time  // when moeRep was got
@@ -122,7 +123,7 @@ func newServer(cfg Config, tk *tok.Tokenizer, md modelFiles, tmpl chat.Template)
 	s := &Server{cfg: cfg, tk: tk, tmpl: tmpl, ids: specialIDs(tk, md.EOS), model: cfg.ModelID, nlayers: md.NLayers,
 		host: auth.SanitizeName(host), temp: 1, topP: 0.95, topK: 20, sem: make(chan struct{}, cfg.MaxConcurrent),
 		sockets: make(chan struct{}, maxSockets), hub: newHub(),
-		bodyTimeout: 30 * time.Second, replayPause: time.Second}
+		bodyTimeout: 30 * time.Second, replayPause: time.Second, replayWait: replayWait}
 	if md.hasGenDefaults {
 		s.temp, s.topP, s.topK = md.Temp, md.TopP, md.TopK
 	}

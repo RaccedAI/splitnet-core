@@ -25,8 +25,11 @@ import (
 
 const oddName = "sub/a b%20c#d.json"
 
-// fakeHub serves a three-file repo "o/r" the way the Hub does: a recursive listing, and files under resolve/main that
-// honour Range. The test changes its behaviour between pulls, so the knobs are guarded.
+const fakeCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+// fakeHub serves a three-file repo "o/r" the way the Hub does: the commit of a revision, a recursive listing at that
+// commit, and files under resolve/<commit> that honour Range. Nothing is served at the revision name itself, so a
+// pull that does not pin fails. The test changes its behaviour between pulls, so the knobs are guarded.
 type fakeHub struct {
 	*httptest.Server
 	weights, config, odd []byte
@@ -64,9 +67,11 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	switch r.URL.Path {
-	case "/api/models/o/r/tree/main":
+	case "/api/models/o/r/revision/main", "/api/models/o/r/revision/v1":
+		json.NewEncoder(w).Encode(map[string]any{"id": "o/r", "sha": fakeCommit})
+	case "/api/models/o/r/tree/" + fakeCommit:
 		json.NewEncoder(w).Encode(h.tree)
-	case "/o/r/resolve/main/model.safetensors":
+	case "/o/r/resolve/" + fakeCommit + "/model.safetensors":
 		h.ranges = append(h.ranges, r.Header.Get("Range"))
 		switch {
 		case h.stallAfter > 0:
@@ -85,9 +90,9 @@ func (h *fakeHub) serve(w http.ResponseWriter, r *http.Request) {
 		default:
 			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(h.weights))
 		}
-	case "/o/r/resolve/main/sub/config.json":
+	case "/o/r/resolve/" + fakeCommit + "/sub/config.json":
 		w.Write(h.config)
-	case "/o/r/resolve/main/" + oddName: // r.URL.Path is the unescaped path
+	case "/o/r/resolve/" + fakeCommit + "/" + oddName: // r.URL.Path is the unescaped path
 		w.Write(h.odd)
 	default:
 		http.NotFound(w, r)
@@ -123,7 +128,7 @@ func TestPull(t *testing.T) {
 		t.Fatal(err)
 	}
 	var progress bytes.Buffer
-	if err := Pull(ctx, h.URL, "o/r", out, &progress); err != nil {
+	if err := Pull(ctx, h.URL, "o/r", "main", out, &progress); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(dst); !bytes.Equal(got, h.weights) {
@@ -143,7 +148,7 @@ func TestPull(t *testing.T) {
 	}
 
 	progress.Reset()
-	if err := Pull(ctx, h.URL, "o/r", out, &progress); err != nil || len(h.takeRanges()) != 0 {
+	if err := Pull(ctx, h.URL, "o/r", "main", out, &progress); err != nil || len(h.takeRanges()) != 0 {
 		t.Fatalf("rerun: %v, want no weights requests", err)
 	}
 	if strings.Count(progress.String(), "already here") != 3 {
@@ -152,7 +157,7 @@ func TestPull(t *testing.T) {
 
 	os.Remove(dst)
 	h.set(func(h *fakeHub) { h.tree[1]["lfs"] = map[string]any{"oid": strings.Repeat("0", 64)} })
-	if err := Pull(ctx, h.URL, "o/r", out, nil); err == nil {
+	if err := Pull(ctx, h.URL, "o/r", "main", out, nil); err == nil {
 		t.Fatal("weights with the wrong hash were accepted")
 	}
 	for _, p := range []string{dst, dst + ".part"} {
@@ -164,10 +169,10 @@ func TestPull(t *testing.T) {
 	h.set(func(h *fakeHub) {
 		h.tree = []map[string]any{{"type": "file", "path": "../evil", "size": 1, "oid": "x"}}
 	})
-	if err := Pull(ctx, h.URL, "o/r", out, nil); err == nil || !strings.Contains(err.Error(), "refusing") {
+	if err := Pull(ctx, h.URL, "o/r", "main", out, nil); err == nil || !strings.Contains(err.Error(), "refusing") {
 		t.Fatalf("../evil: %v, want a refusal", err)
 	}
-	if err := Pull(ctx, h.URL, "o/missing", out, nil); err == nil || !strings.Contains(err.Error(), "no such public model repo") {
+	if err := Pull(ctx, h.URL, "o/missing", "main", out, nil); err == nil || !strings.Contains(err.Error(), "no such public model repo") {
 		t.Fatalf("a missing repo: %v", err)
 	}
 }
@@ -178,16 +183,16 @@ func TestPullSome(t *testing.T) {
 	ctx := context.Background()
 	out := t.TempDir()
 	var progress bytes.Buffer
-	if err := Pull(ctx, h.URL, "o/r", out, &progress, "sub/*.json", "sub/config.json"); err != nil {
+	if err := Pull(ctx, h.URL, "o/r", "main", out, &progress, "sub/*.json", "sub/config.json"); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(progress.String(), "o/r: 2 files") || len(h.takeRanges()) != 0 {
 		t.Fatalf("progress %q, want the two files of sub/ and no request for the weights", progress.String())
 	}
-	if err := Pull(ctx, h.URL, "o/r", out, nil, "*.gguf"); err == nil || !strings.Contains(err.Error(), "model.safetensors") {
+	if err := Pull(ctx, h.URL, "o/r", "main", out, nil, "*.gguf"); err == nil || !strings.Contains(err.Error(), "model.safetensors") {
 		t.Fatalf("a pattern that matches nothing: %v, want an error naming the repo's files", err)
 	}
-	if err := Pull(ctx, h.URL, "o/r", out, nil, "["); !errors.Is(err, path.ErrBadPattern) {
+	if err := Pull(ctx, h.URL, "o/r", "main", out, nil, "["); !errors.Is(err, path.ErrBadPattern) {
 		t.Fatalf("a malformed pattern: %v, want path.ErrBadPattern", err)
 	}
 }
@@ -212,7 +217,7 @@ func TestPullStartsOver(t *testing.T) {
 			if err := os.WriteFile(dst+".part", c.part(h.weights), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if err := Pull(context.Background(), h.URL, "o/r", out, nil); err != nil {
+			if err := Pull(context.Background(), h.URL, "o/r", "main", out, nil); err != nil {
 				t.Fatal(err)
 			}
 			if got, _ := os.ReadFile(dst); !bytes.Equal(got, h.weights) {
@@ -234,7 +239,7 @@ func TestPullCancelResume(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errc := make(chan error, 1)
-	go func() { errc <- Pull(ctx, h.URL, "o/r", out, nil) }()
+	go func() { errc <- Pull(ctx, h.URL, "o/r", "main", out, nil) }()
 	h.mu.Lock()
 	sent := h.sent
 	h.mu.Unlock()
@@ -260,7 +265,7 @@ func TestPullCancelResume(t *testing.T) {
 
 	h.set(func(h *fakeHub) { h.stallAfter = 0 })
 	h.takeRanges()
-	if err := Pull(context.Background(), h.URL, "o/r", out, nil); err != nil {
+	if err := Pull(context.Background(), h.URL, "o/r", "main", out, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(filepath.Join(out, "model.safetensors")); !bytes.Equal(got, h.weights) {
@@ -278,7 +283,7 @@ func TestPullShortBody(t *testing.T) {
 	cut := len(h.weights) / 2
 	h.set(func(h *fakeHub) { h.cutAt = cut })
 	out := t.TempDir()
-	if err := Pull(context.Background(), h.URL, "o/r", out, nil); !errors.Is(err, io.ErrUnexpectedEOF) {
+	if err := Pull(context.Background(), h.URL, "o/r", "main", out, nil); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("a response cut short: %v, want io.ErrUnexpectedEOF", err)
 	}
 	if part, _ := os.ReadFile(filepath.Join(out, "model.safetensors.part")); !bytes.Equal(part, h.weights[:cut]) {
@@ -286,7 +291,7 @@ func TestPullShortBody(t *testing.T) {
 	}
 	h.set(func(h *fakeHub) { h.cutAt = 0 })
 	h.takeRanges()
-	if err := Pull(context.Background(), h.URL, "o/r", out, nil); err != nil {
+	if err := Pull(context.Background(), h.URL, "o/r", "main", out, nil); err != nil {
 		t.Fatal(err)
 	}
 	if want := fmt.Sprintf("bytes=%d-", cut); !slices.Equal(h.takeRanges(), []string{want}) {
@@ -294,5 +299,21 @@ func TestPullShortBody(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(out, "model.safetensors")); !bytes.Equal(got, h.weights) {
 		t.Fatal("weights differ after the resume")
+	}
+}
+
+// Two pulls of the same revision resolve to the same commit, even when that revision is not main.
+func TestPullRev(t *testing.T) {
+	h := newFakeHub(t)
+	var progress bytes.Buffer
+	for i := 0; i < 2; i++ {
+		out := t.TempDir()
+		progress.Reset()
+		if err := Pull(context.Background(), h.URL, "o/r", "v1", out, &progress); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(progress.String(), "o/r: "+fakeCommit) {
+			t.Fatalf("progress %q, want the pinned commit", progress.String())
+		}
 	}
 }

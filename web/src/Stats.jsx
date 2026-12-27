@@ -46,8 +46,8 @@ export default function Stats({ steps }) {
       </div>
       <table className="log">
         <caption>
-          <button type="button" onClick={() => download('splitmeshai-log.json', JSON.stringify(steps, null, 2), 'application/json')}>export json</button>
-          <button type="button" onClick={() => download('splitmeshai-log.csv', toCSV(steps), 'text/csv')}>export csv</button>
+          <button type="button" onClick={() => download('splitnet-log.json', JSON.stringify(steps, null, 2), 'application/json')}>export json</button>
+          <button type="button" onClick={() => download('splitnet-log.csv', toCSV(steps), 'text/csv')}>export csv</button>
         </caption>
         <thead>
           <tr><th>step</th><th>pos</th><th>token</th>{cols.map(i => <th key={i}>c{i} ms</th>)}<th>links</th><th>total</th><th>direct</th></tr>

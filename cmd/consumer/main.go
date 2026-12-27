@@ -15,6 +15,7 @@ import (
 	"splitmeshai/internal/auth"
 	"splitmeshai/internal/consumer"
 	"splitmeshai/internal/ggml"
+	"splitmeshai/internal/version"
 	"splitmeshai/internal/wire"
 )
 
@@ -26,6 +27,7 @@ const (
 )
 
 func main() {
+	version.ExitIfRequested()
 	model := flag.String("model", "", "the model: a .gguf file, any file of a split one, or a dir holding one (a chunk dir written by split or pull included)")
 	layers := flag.String("layers", "", "layer range a:b of a full model (default: a chunk file's own range, else every layer)")
 	modelID := flag.String("model-id", "", "model id to report (default: a chunk file's own, else the dir's name)")

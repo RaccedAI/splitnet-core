@@ -261,6 +261,11 @@ func TestChatSessionLost(t *testing.T) {
 		{name: "model returns at capacity", failAt: func(n int) bool { return n == 2 }, stream: true,
 			runErrors: []error{errors.New(wire.ErrNoModel), errors.New(wire.ErrBusy)}, code: 200, sessions: 4, replayed: []int{0, 2, 2, 2},
 			attempts: "1 1 4 4 4 4", content: answer},
+		{name: "peer redialing past the lost-session budget", failAt: func(n int) bool { return n == 2 }, stream: true,
+			runErrors: []error{errors.New(wire.ErrIncomplete + ": missing layers"), errors.New(wire.ErrIncomplete + ": missing layers"),
+				errors.New(wire.ErrIncomplete + ": missing layers"), errors.New(wire.ErrIncomplete + ": missing layers"),
+				errors.New(wire.ErrIncomplete + ": missing layers")},
+			code: 200, sessions: 7, replayed: []int{0, 2, 2, 2, 2, 2, 2}, attempts: "1 1 7 7 7 7", content: answer},
 		{name: "every session", failAt: func(n int) bool { return true }, code: 503, sessions: 4, replayed: []int{0, 0, 0, 0}, lost: true},
 		{name: "every session after text, streamed", failAt: func(n int) bool { return n >= 2 }, stream: true, code: 200, sessions: 4,
 			replayed: []int{0, 2, 2, 2}, attempts: "1 1", content: "Hello there", lost: true},
@@ -322,6 +327,38 @@ func TestChatSessionLost(t *testing.T) {
 				t.Errorf("error %+v, want session_lost %q: %v", r.Error, msg, c.lost)
 			}
 		})
+	}
+}
+
+// A later loss gets its own reconnect window: an incomplete pipeline after that loss is retried even if the
+// first loss's window has already closed.
+func TestChatReplayWindowResets(t *testing.T) {
+	lost := errors.New(wire.ErrSessionLost + ": consumer left")
+	incomplete := errors.New(wire.ErrIncomplete + ": missing layers")
+	fb := newFake(t)
+	fb.script = encode(t, "Hello there, friend.<|im_end|>")
+	failed := map[int]bool{}
+	fb.hook = func(n int) error {
+		if n != 2 && n != 4 || failed[n] {
+			return nil
+		}
+		failed[n] = true
+		if n == 4 {
+			time.Sleep(40 * time.Millisecond)
+		}
+		return lost
+	}
+	fb.onRun = func(n int, _ wire.RunArgs) error {
+		if n == 1 || n == 3 {
+			return incomplete
+		}
+		return nil
+	}
+	s, ts := newTest(t, fb, nil)
+	s.replayWait = 20 * time.Millisecond
+	code, r, chunks, done := postChat(t, ts.URL, chatBody("Hi", map[string]any{"stream": true}))
+	if code != 200 || r.Error != nil || !done || text(chunks, false) != "Hello there, friend." {
+		t.Fatalf("HTTP %d error %+v done %v text %q", code, r.Error, done, text(chunks, false))
 	}
 }
 

@@ -32,13 +32,20 @@ const (
 // size and hash the Hub lists for it (sha256 for LFS files, the git blob sha1 for the rest); a rerun resumes a cut-off
 // download and skips the files already in place. With only, it downloads just the files those names or patterns match:
 // one quantization of a GGUF repo, or the config and tokenizer files of a repo of unquantized weights.
-func Pull(ctx context.Context, hub, repo, out string, progress io.Writer, only ...string) error {
+func Pull(ctx context.Context, hub, repo, rev, out string, progress io.Writer, only ...string) error {
 	if progress == nil {
 		progress = io.Discard
 	}
+	if rev == "" {
+		rev = "main"
+	}
 	client := newClient()
 	defer client.CloseIdleConnections() // the transport is this call's own
-	src := &hubSource{base: hub, repo: repo, rev: "main", client: client}
+	src := &hubSource{base: hub, repo: repo, rev: rev, client: client}
+	if err := src.pin(ctx); err != nil {
+		return err
+	}
+	fmt.Fprintf(progress, "%s: %s\n", repo, src.rev)
 	files, err := src.list(ctx)
 	if err == nil {
 		files, err = pick(files, only)
@@ -140,15 +147,19 @@ func (h *hubSource) api(ctx context.Context, v any, query string, elem ...string
 
 var commit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// pin puts the commit main is at in main's place, so that every later request is answered from one state of the repo:
+// pin puts the commit rev is at in rev's place, so that every later request is answered from one state of the repo:
 // a listing and the ranges of the files it lists, which no hash covers, then go together.
 func (h *hubSource) pin(ctx context.Context) error {
+	rev := h.rev
+	if rev == "" {
+		rev = "main"
+	}
 	var info struct{ Sha string }
-	if _, err := h.api(ctx, &info, "", "revision", "main"); err != nil {
+	if _, err := h.api(ctx, &info, "", "revision", rev); err != nil {
 		return err
 	}
 	if !commit.MatchString(info.Sha) {
-		return fmt.Errorf("%s: the Hub names no commit for main", h.repo)
+		return fmt.Errorf("%s: the Hub names no commit for %s", h.repo, rev)
 	}
 	h.rev = info.Sha
 	return nil

@@ -99,20 +99,29 @@ func (im *Image) WriteFile(path string, progress io.Writer) error {
 }
 
 // SideFiles are the small files of a model directory that a chunk directory carries along with its model.gguf (those
-// that exist), so a chunk directory also serves a server's tokenizer and template needs.
-var SideFiles = []string{"config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"}
+// that exist), so a chunk directory also serves a server's tokenizer and template needs. Names are slash-separated;
+// Qwen4 keeps its tokenizer and template in tokenizer-compat/.
+var SideFiles = []string{
+	"config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+	"tokenizer-compat/tokenizer.json", "tokenizer-compat/chat_template.jinja",
+}
 
 // CopySideFiles copies the side files that exist in src into dst and names them.
 func CopySideFiles(src, dst string) (copied []string, err error) {
 	for _, name := range SideFiles {
-		b, err := os.ReadFile(filepath.Join(src, name))
+		rel := filepath.FromSlash(name)
+		b, err := os.ReadFile(filepath.Join(src, rel))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(filepath.Join(dst, name), b, 0o644); err != nil {
+		out := filepath.Join(dst, rel)
+		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(out, b, 0o644); err != nil {
 			return nil, err
 		}
 		copied = append(copied, name)

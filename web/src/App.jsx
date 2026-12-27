@@ -99,7 +99,7 @@ export default function App() {
   return (
     <div className="app">
       <header>
-        <b>splitmeshai</b>
+        <b>splitnet</b>
         <nav aria-label="Screens">
           {SCREENS.map(([k, label]) => (
             <a key={k} href={`#/${k}`} aria-current={screen === k ? 'page' : undefined}>

@@ -26,7 +26,7 @@ func defaultDraft(model, mtp string, seed bool) int {
 }
 
 // defaultLookup is -lookup when the command line does not set it: 7 guesses, the most a window holds, on a consumer that
-// loads its weights, with or without an MTP head; a seeder hosts no sessions. Measured with 7 (README, Measured, Drafts
+// loads its weights, with or without an MTP head; a seeder hosts no sessions. Measured with 7 (docs/LEFT-OUT.md, Drafts
 // by lookup): a guess takes no pass to make, and lookup guesses only after a run of tokens that stood before. What it
 // costs is the rows the consumer then keeps pending: nothing on an RTX PRO 6000, and 2 to 10% of every pass on an M1
 // Pro, which a model without a head pays for this default (chosen on 2026-12-20, before that was measured; -lookup 0

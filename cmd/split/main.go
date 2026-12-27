@@ -11,9 +11,12 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"splitmeshai/internal/version"
 )
 
 func main() {
+	version.ExitIfRequested()
 	var cfg config
 	flag.StringVar(&cfg.Model, "model", "", "source model: a .gguf file, or the dir holding it (required)")
 	flag.StringVar(&cfg.Out, "out", "chunks", "output dir (chunk1, chunk2, ...)")

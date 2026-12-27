@@ -4,10 +4,12 @@
 
 - [Summary](#summary)
 - [Quick start](#quick-start)
+- [Supported models and platforms](#supported-models-and-platforms)
 - [Network overview](#network-overview)
 - [Network setup guide](#network-setup-guide)
 - [Public hosting](#public-hosting)
 - [Protocol docs](#protocol-docs)
+- [Contributing](#contributing)
 - [License](#license)
 
 ## Summary
@@ -22,12 +24,19 @@ browser or through an OpenAI-compatible API.
 Try the system on one machine first. This downloads about 600 MB from
 Hugging Face and runs three slices of Qwen3.5-0.8B on one GPU.
 
+Clone the repository, then work from its root:
+
+```bash
+git clone https://github.com/RaccedAI/splitnet-core.git
+cd splitnet-core
+```
+
 You need Go 1.27 or later, a C compiler, `curl`, `pkg-config` and `ggml`
 with GPU support. For the optional web UI, use Node.js 26+ with npm.
 
 - **Apple silicon (Metal):** `brew install go pkg-config ggml`
-- **Linux (NVIDIA):** build and install [ggml](https://github.com/ggml-org/ggml)
-with `-DGGML_CUDA=ON`.
+- **Linux (NVIDIA):** install `cmake` and `pkg-config`, then build and install
+[ggml](https://github.com/ggml-org/ggml) with `-DGGML_CUDA=ON`.
 
 Check that `pkg-config --modversion ggml` prints a version (tested with
 1.2.0). Without `ggml`, you can share model files but can't run the model.
@@ -56,6 +65,20 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 Press `Ctrl+C` in the first terminal to stop the network.
+
+## Supported models and platforms
+
+The engine runs these GGUF models:
+
+- Qwen3.5-0.8B (`qwen35`)
+- Qwen4-35B-A3B (`qwen4exp`)
+- Qwen3.8-Flash-Next (`qwen4exp`)
+
+Supported hosts:
+
+- Apple silicon with Metal
+- Linux with an NVIDIA GPU and CUDA
+- Any of those machines without ggml, as a file seeder only
 
 ## Network overview
 
@@ -92,21 +115,24 @@ first consumer on A for the next round.
 ### 1. Pull a slice of Qwen4-35B-A3B on each machine
 
 On **A**, the machine from the [quick start](#quick-start), pull the first
-20 layers and the server's configuration, tokenizer and chat template:
+20 layers and the server's configuration, tokenizer and chat template.
+Pass the same `-rev` on every machine, for both the GGUF repo and the
+tokenizer repo, so a Hub update cannot mix commits in one deployment.
+After the first pull, copy the commit it prints.
 
 ```bash
-bin/pull -layers 1/2 -out chunks/chunk1 ggml-org/Qwen4-35B-A3B-GGUF \
+bin/pull -rev main -layers 1/2 -out chunks/chunk1 ggml-org/Qwen4-35B-A3B-GGUF \
   'Qwen4-35B-A3B-Q2_K-*.gguf'
-bin/pull -out chunks/chunk1 Qwen/Qwen4-35B-A3B \
+bin/pull -rev main -out chunks/chunk1 Qwen/Qwen4-35B-A3B \
   config.json generation_config.json \
   tokenizer-compat/tokenizer.json tokenizer-compat/chat_template.jinja
 ```
 
 On **B**, build the tools with `./build.sh` using the same prerequisites
-as above, then pull the last 20 layers:
+as above, then pull the last 20 layers with that same `-rev`:
 
 ```bash
-bin/pull -layers 2/2 -out chunks/chunk2 ggml-org/Qwen4-35B-A3B-GGUF \
+bin/pull -rev main -layers 2/2 -out chunks/chunk2 ggml-org/Qwen4-35B-A3B-GGUF \
   'Qwen4-35B-A3B-Q2_K-*.gguf'
 ```
 
@@ -161,6 +187,13 @@ across the whole server, not requests per client.
 - [Server](docs/PROTOCOL-SERVER.md): chat, streaming and network management.
 - [Bridge](docs/PROTOCOL-BRIDGE.md): access, routing and peer bridges.
 - [Consumer](docs/PROTOCOL-CONSUMER.md): model slices, direct links and sessions.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to build, test and open a pull request,
+and [SECURITY.md](SECURITY.md) to report a vulnerability. File other bugs at
+[GitHub Issues](https://github.com/RaccedAI/splitnet-core/issues) with the
+output of `bin/server -version`, the model, the platform and the logs.
 
 ## License
 

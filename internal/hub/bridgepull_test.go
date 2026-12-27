@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -51,6 +52,20 @@ func TestPullChunk(t *testing.T) {
 	if !strings.Contains(progress.String(), "m chunk 2, layers [8,16), from consumer c1") {
 		t.Fatalf("progress: %q", progress.String())
 	}
+
+	// Nested tokenizer-compat files are written under the output dir, as a Qwen4 chunk serves them.
+	nested := map[string][]byte{
+		weights:                                []byte("weights"),
+		"config.json":                          []byte(`{"num_hidden_layers": 24}`),
+		"tokenizer-compat/tokenizer.json":      []byte(`{"model": {"type": "BPE"}}`),
+		"tokenizer-compat/chat_template.jinja": []byte("qwen4"),
+	}
+	nb := startBridge(t, nested)
+	nout := t.TempDir()
+	if err := PullChunk(context.Background(), nb.addr, nb.key, nb.known, patience, "m", 2, nout, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	assertFiles(t, nout, nested)
 
 	progress.Reset()
 	if err := PullChunk(context.Background(), b.addr, b.key, b.known, patience, "m", 2, out, &progress); err != nil {

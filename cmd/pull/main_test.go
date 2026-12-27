@@ -24,7 +24,13 @@ import (
 )
 
 func TestParse(t *testing.T) {
-	withDefaults := func(c config) config { c.Key, c.Wait = auth.KeyFile, 5*time.Minute; return c }
+	withDefaults := func(c config) config {
+		c.Key, c.Wait = auth.KeyFile, 5*time.Minute
+		if c.Bridge == "" && c.Repo != "" && c.Rev == "" {
+			c.Rev = "main"
+		}
+		return c
+	}
 	for _, c := range []struct {
 		name string
 		args []string
@@ -34,6 +40,7 @@ func TestParse(t *testing.T) {
 		{"hugging face", []string{"mlx-community/Qwen3.5-0.8B-MLX-4bit"},
 			withDefaults(config{Repo: "mlx-community/Qwen3.5-0.8B-MLX-4bit", Out: "models/Qwen3.5-0.8B-MLX-4bit"}), ""},
 		{"hugging face, own dir", []string{"-out", "x", "o/r"}, withDefaults(config{Repo: "o/r", Out: "x"}), ""},
+		{"hugging face, pinned revision", []string{"-rev", "v1", "-out", "x", "o/r"}, withDefaults(config{Repo: "o/r", Rev: "v1", Out: "x"}), ""},
 		{"hugging face, some files", []string{"-out", "x", "o/r", "*Q4_K_M*.gguf", "config.json"},
 			withDefaults(config{Repo: "o/r", Files: []string{"*Q4_K_M*.gguf", "config.json"}, Out: "x"}), ""},
 		{"layers", []string{"-layers", "12:24", "o/r", "*Q4_K_M*.gguf"},
@@ -61,6 +68,7 @@ func TestParse(t *testing.T) {
 		{"chunk 5 of 4", []string{"-layers", "5/4", "o/r"}, config{}, "bad layers"},
 		{"model id without layers", []string{"-model-id", "m", "o/r"}, config{}, "-model-id needs -layers"},
 		{"layers with a bridge", []string{"-bridge", "h:1", "-model", "m", "-chunk", "1", "-layers", "0:8"}, config{}, "not with -bridge"},
+		{"rev with a bridge", []string{"-bridge", "h:1", "-list", "-rev", "v1"}, config{}, "not with -bridge"},
 		{"model id with a bridge", []string{"-bridge", "h:1", "-list", "-model-id", "m"}, config{}, "not with -bridge"},
 		{"list without bridge", []string{"-list"}, config{}, "need -bridge"},
 		{"owner is .", []string{"./b"}, config{}, "not owner/repo"},

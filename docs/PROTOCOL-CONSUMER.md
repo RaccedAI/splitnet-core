@@ -296,7 +296,8 @@ A consumer with an engine says `Info.Fork`: it takes `Assign.Prefix` and `Assign
 
 With `-serve-files`, the default, a consumer answers `Manifest` with its chunk's files, each with its size and
 SHA-256: `model.gguf`, its layer range as `split` would write it, and those of `config.json`, `generation_config.json`,
-`tokenizer.json`, `tokenizer_config.json` and `chat_template.jinja` that its model directory has. The sums are worked
+`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `tokenizer-compat/tokenizer.json` and
+`tokenizer-compat/chat_template.jinja` that its model directory has. The sums are worked
 out once, after the start, and a `Manifest` waits for them. `Read{Name, Off, Len}` returns up to 1 MiB of one file; a
 short answer is the file's end. With `-seed-only` a consumer does only this: it says so in `Info.Seed`, loads no
 weights and refuses every `Assign`.

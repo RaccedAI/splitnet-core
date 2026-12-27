@@ -23,20 +23,22 @@ import (
 
 	"splitmeshai/internal/auth"
 	"splitmeshai/internal/hub"
+	"splitmeshai/internal/version"
 )
 
-const usage = `usage: pull [-out dir] owner/repo [file...]
-       pull -layers a:b|i/n [-model-id ID] [-out dir] owner/repo [file...]
+const usage = `usage: pull [-rev rev] [-out dir] owner/repo [file...]
+       pull -layers a:b|i/n [-rev rev] [-model-id ID] [-out dir] owner/repo [file...]
        pull -bridge host:port -list
        pull -bridge host:port -model ID -chunk N [-out dir]
 
 owner/repo is a public Hugging Face repo. Without files it is downloaded whole; with them, only the files of those
 names or patterns ('*Q4_K_M*.gguf'), since a GGUF repo holds every quantization. A model dir takes two pulls into one
 -out: the .gguf, and the config.json, tokenizer.json, tokenizer_config.json and chat_template.jinja of the repo it
-was made from. With -layers, the GGUF model among the files (one .gguf, or the files of one split model) is not
+was made from (Qwen4 keeps the tokenizer and template in tokenizer-compat/). With -layers, the GGUF model among the files (one .gguf, or the files of one split model) is not
 downloaded: only the bytes of layers [a,b), or of chunk i of n equal ones as split -n cuts them, are fetched and
 written as model.gguf, the chunk file split would cut, which a consumer hosts as it is. No hash covers a part of a
-file, so those bytes are vouched for by TLS and the Hub alone. With -bridge, -list shows the models the bridge hosts
+file, so those bytes are vouched for by TLS and the Hub alone. -rev names the Hugging Face revision (default main);
+every machine of a deployment must pass the same -rev. With -bridge, -list shows the models the bridge hosts
 with their chunk numbers; -model and -chunk download that chunk (counted from 1, in layer order) from a consumer that
 serves it, through the bridge.
 
@@ -53,11 +55,13 @@ type config struct {
 	Model  string        // id of the model whose chunk to pull
 	Chunk  int           // number of that chunk, from 1
 	Out    string        // output dir
+	Rev    string        // Hugging Face revision; empty or main: main
 	Key    string        // this host's key file
 	Wait   time.Duration // how long the bridge may take to admit the key
 }
 
 func main() {
+	version.ExitIfRequested()
 	cfg, err := parse(os.Args[1:], os.Stderr)
 	switch {
 	case errors.Is(err, flag.ErrHelp):
@@ -85,6 +89,7 @@ func parse(args []string, errOut io.Writer) (config, error) {
 		return err
 	})
 	fs.StringVar(&cfg.ID, "model-id", "", "with -layers: the model id the chunk carries, which its consumer reports (default: the model file's name)")
+	fs.StringVar(&cfg.Rev, "rev", "", "Hugging Face revision to pin (default main); every machine of a deployment must use the same one")
 	fs.StringVar(&cfg.Bridge, "bridge", "", "host:port of a bridge: pull through it, from a consumer, instead of from Hugging Face")
 	fs.BoolVar(&cfg.List, "list", false, "with -bridge: list its models with their chunk numbers, layer ranges and consumers")
 	fs.StringVar(&cfg.Model, "model", "", "with -bridge: id of the model to pull a chunk of")
@@ -114,6 +119,9 @@ func (c *config) resolve(args []string) error {
 		if c.List || c.Model != "" || c.Chunk != 0 {
 			return errors.New("-list, -model and -chunk need -bridge")
 		}
+		if c.Rev == "" {
+			c.Rev = "main"
+		}
 		if c.ID != "" && !cut {
 			return errors.New("-model-id needs -layers")
 		}
@@ -136,8 +144,8 @@ func (c *config) resolve(args []string) error {
 		}
 		return nil
 	}
-	if cut || c.ID != "" {
-		return errors.New("-layers and -model-id are for a Hugging Face repo, not with -bridge")
+	if cut || c.ID != "" || c.Rev != "" {
+		return errors.New("-layers, -model-id and -rev are for a Hugging Face repo, not with -bridge")
 	}
 	if len(args) != 0 {
 		return fmt.Errorf("unexpected argument %q with -bridge", args[0])

@@ -36,7 +36,7 @@ type Files struct {
 func NewFiles(dir, name string, image *gguf.Image) *Files {
 	f := &Files{dir: dir, image: image, imageName: name, names: []string{name}}
 	for _, n := range gguf.SideFiles {
-		if regular(filepath.Join(dir, n)) {
+		if regular(filepath.Join(dir, filepath.FromSlash(n))) {
 			f.names = append(f.names, n)
 		}
 	}
@@ -104,7 +104,7 @@ func (f *Files) open(name string) (*io.SectionReader, func() error, error) {
 	if name == f.imageName {
 		return io.NewSectionReader(f.image, 0, f.image.Size()), func() error { return nil }, nil
 	}
-	fh, err := os.Open(filepath.Join(f.dir, name))
+	fh, err := os.Open(filepath.Join(f.dir, filepath.FromSlash(name)))
 	if err != nil {
 		return nil, nil, fmt.Errorf("consumer: %w", err)
 	}

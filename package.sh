@@ -19,19 +19,29 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 rm -rf dist
+VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+LDFLAGS="-X splitmeshai/internal/version.Version=$VERSION -X splitmeshai/internal/version.Commit=$COMMIT"
 TAGS=ggml
 pkg-config --print-errors --exists ggml || { TAGS=; echo "no ggml found by pkg-config (its reason is above): the consumer is built to seed files only" >&2; }
-go build -trimpath ${TAGS:+-tags $TAGS} -o "dist/consumer-$(go env GOOS)-$(go env GOARCH)" ./cmd/consumer
+go build -trimpath -ldflags "$LDFLAGS" ${TAGS:+-tags $TAGS} -o "dist/consumer-$(go env GOOS)-$(go env GOARCH)" ./cmd/consumer
 for t in darwin/arm64 linux/amd64 linux/arm64; do
   for c in split pull; do
-    CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -o "dist/$c-${t%/*}-${t#*/}" "./cmd/$c"
+    CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -ldflags "$LDFLAGS" -o "dist/$c-${t%/*}-${t#*/}" "./cmd/$c"
   done
 done
-command -v docker > /dev/null || { echo "no docker: skipped the app and bridge images"; ls -l dist; exit 0; }
+checksums() {
+  if command -v sha256sum >/dev/null; then
+    (cd dist && sha256sum * > SHA256SUMS)
+  else
+    (cd dist && shasum -a 256 * > SHA256SUMS)
+  fi
+}
+command -v docker > /dev/null || { echo "no docker: skipped the app and bridge images"; checksums; ls -l dist; exit 0; }
 (cd web && npm ci && npm run build)
 for a in amd64 arm64; do
   d=dist/image-$a
-  CGO_ENABLED=0 GOOS=linux GOARCH=$a go build -trimpath -o "$d/" ./cmd/server ./cmd/bridge
+  CGO_ENABLED=0 GOOS=linux GOARCH=$a go build -trimpath -ldflags "$LDFLAGS" -o "$d/" ./cmd/server ./cmd/bridge
   cp -R web/dist "$d/ui"
   mkdir "$d/home"   # a HOME the server and bridge can write to (~/.splitmesh/key)
   docker build --platform "linux/$a" -t "splitmesh-app:$a" -f - "$d" <<'EOF'
@@ -53,5 +63,6 @@ ENTRYPOINT ["/bridge"]
 EOF
   rm -rf "$d"
 done
+checksums
 ls -l dist
 docker images --filter reference='splitmesh-*'

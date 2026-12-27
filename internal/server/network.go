@@ -66,7 +66,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 // models serves GET /v1/models: the one model this server serves.
 func (s *Server) models(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{
-		map[string]any{"id": s.model, "object": "model", "created": 0, "owned_by": "splitmeshai"}}})
+		map[string]any{"id": s.model, "object": "model", "created": 0, "owned_by": "splitnet"}}})
 }
 
 // network serves GET /v1/network: the bridge's composition plus "self" (this server). Peer addresses are only shown

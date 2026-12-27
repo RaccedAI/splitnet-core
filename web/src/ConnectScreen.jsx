@@ -45,8 +45,8 @@ export default function ConnectScreen({ bridgeAddr, model, modelId, token, rejec
         <ol className="steps">
           <li>
             <b>Build the tools</b>
-            <span className="muted">Needs Go, and ggml for the GPU (macOS: brew install ggml go; Linux: the README's Build section). Without ggml a consumer can only seed files.</span>
-            <Cmd>git clone https://github.com/RaccedAI/splitmeshai.git &amp;&amp; cd splitmeshai &amp;&amp; ./build.sh</Cmd>
+            <span className="muted">Needs Go, pkg-config and ggml for the GPU (macOS: brew install go pkg-config ggml; Linux: the README Quick start). Without ggml a consumer can only seed files.</span>
+            <Cmd>git clone https://github.com/RaccedAI/splitnet-core.git &amp;&amp; cd splitnet-core &amp;&amp; ./build.sh</Cmd>
           </li>
           <li>
             <b>See what the network hosts</b>

@@ -154,8 +154,9 @@ func TestSplitGGUF(t *testing.T) {
 			t.Errorf("%s/model.gguf is not the image a consumer of layers [%d,%d) serves", dir, r.a, r.b)
 		}
 		for _, side := range gguf.SideFiles {
-			_, err := os.Stat(filepath.Join(dir, side))
-			if _, in := os.Stat(filepath.Join(src, side)); (in == nil) != (err == nil) {
+			rel := filepath.FromSlash(side)
+			_, err := os.Stat(filepath.Join(dir, rel))
+			if _, in := os.Stat(filepath.Join(src, rel)); (in == nil) != (err == nil) {
 				t.Errorf("%s/%s: %v, while the source has it: %v", dir, side, err, in == nil)
 			}
 		}
@@ -166,5 +167,48 @@ func TestSplitGGUF(t *testing.T) {
 	}
 	if _, err := os.Stat(bad); err == nil {
 		t.Error("the output dir was created")
+	}
+}
+
+// Qwen4 keeps its tokenizer and template in tokenizer-compat/. split copies those files into every chunk dir.
+func TestSplitCopiesCompat(t *testing.T) {
+	needTiny(t)
+	src := t.TempDir()
+	ggufPath, err := filepath.Abs(filepath.Join(tiny, "tiny-qwen4exp.gguf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ggufPath, filepath.Join(src, "tiny-qwen4exp.gguf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(src, "tokenizer-compat"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tok, tmpl := []byte(`{"model":{"type":"BPE"}}`), []byte("qwen4")
+	if err := os.WriteFile(filepath.Join(src, "tokenizer-compat", "tokenizer.json"), tok, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "tokenizer-compat", "chat_template.jinja"), tmpl, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "config.json"), []byte(`{"num_hidden_layers": 8}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if err := run(context.Background(), io.Discard, config{Model: src, Out: out, N: 3}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		dir := filepath.Join(out, fmt.Sprintf("chunk%d", i))
+		for name, want := range map[string][]byte{
+			"config.json":                          []byte(`{"num_hidden_layers": 8}`),
+			"tokenizer-compat/tokenizer.json":      tok,
+			"tokenizer-compat/chat_template.jinja": tmpl,
+		} {
+			got, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
+			if err != nil || !bytes.Equal(got, want) {
+				t.Errorf("chunk%d/%s: %q (%v)", i, name, got, err)
+			}
+		}
 	}
 }

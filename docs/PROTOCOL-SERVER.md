@@ -166,7 +166,7 @@ client sees a pause, and `attempt` in the trace. Only after that is it a `sessio
 starts with the tokens of a kept one continues it and runs only the rest, which `cached_tokens` counts. So a chat
 client sends the whole conversation every turn, unchanged, and for Qwen3.8 each answer's `reasoning_content` with it.
 A seeded request can come out differently with and without a kept session: the logits differ in rounding. Kept
-sessions are the server's, not a client's: see Trust in the README.
+sessions are the server's, not a client's: see [Public hosting](../README.md#public-hosting).
 
 **Shared system prompts.** A chat completion whose system turns (from the start of the prompt up to the first turn that is
 not a system one) are at least 1,024 tokens asks the bridge for a mark at the end of them. Another chat that starts with
@@ -210,7 +210,7 @@ the server does not have gets Go's plain-text 404 or 405 instead.
 ## The network
 
 **`GET /v1/models`** answers `{"object": "list", "data": [{"id", "object": "model", "created": 0, "owned_by":
-"splitmeshai"}]}`.
+"splitnet"}]}`.
 
 **`GET /health`** answers `{"status", "model", "host", "bridge", "split": {"complete", "missing"}, "limits"}`. `status`
 is `ok` with a 200. With a 503 it is `pipeline_incomplete` (`missing` lists the layer ranges nobody hosts),
@@ -255,4 +255,4 @@ again. With 256 streams open, one more without the token is refused (`too_many_s
 order, each with `id`, `host`, `layers` and one of `moe` (its report), `error`, or `bridge` (it is on that peer bridge:
 ask that bridge's server). The server asks the bridge at most once a second. `POST /v1/moe/steer` takes `{"consumer",
 "bias", "offsets": [{"layer", "expert", "delta"}]}`, which replaces that consumer's steering, and answers the
-consumer's entry after it; a steering the consumer cannot take is a 400. The report's fields are in the README (API).
+consumer's entry after it; a steering the consumer cannot take is a 400. The report's fields are listed under Routed experts above.

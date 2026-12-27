@@ -67,20 +67,24 @@ func (l Layers) of(nlayers int) (l0, l1 int, err error) {
 // is downloaded whole, as Pull does. id is the model id the chunk carries ("": the model file's name).
 //
 // No hash covers a part of a file, so what vouches for these bytes is TLS and the Hub alone: every request is made to
-// the one commit main was at when the pull began, and must be answered with exactly the range asked for of a file of
+// the one commit rev was at when the pull began, and must be answered with exactly the range asked for of a file of
 // the listed size. The chunk names the files it was cut from, with the hashes the Hub lists for them, in its metadata
 // (gguf.KeySource): a rerun resumes a cut-off model.gguf.part, or leaves a finished model.gguf alone, only if it
 // starts with the very header this pull would write, and starts over otherwise.
-func PullLayers(ctx context.Context, hub, repo, out string, layers Layers, id string, progress io.Writer, only ...string) error {
+func PullLayers(ctx context.Context, hub, repo, rev, out string, layers Layers, id string, progress io.Writer, only ...string) error {
 	if progress == nil {
 		progress = io.Discard
 	}
+	if rev == "" {
+		rev = "main"
+	}
 	client := newClient()
 	defer client.CloseIdleConnections() // the transport is this call's own
-	src := &hubSource{base: hub, repo: repo, rev: "main", client: client}
+	src := &hubSource{base: hub, repo: repo, rev: rev, client: client}
 	if err := src.pin(ctx); err != nil {
 		return err
 	}
+	fmt.Fprintf(progress, "%s: %s\n", repo, src.rev)
 	all, err := src.list(ctx)
 	if err != nil {
 		return err
