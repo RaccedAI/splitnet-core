@@ -15,7 +15,7 @@
 # Both containers share keys/key, so the bridge admits the app as its own host. The consumers have the key of this host, which
 # the bridge does not know: they wait as connection requests until you approve them in the UI (http://127.0.0.1:8080, with the
 # token from keys/admin_token: sudo cat on Linux). The bridge's key lives in keys/ and the consumers pin it on first contact: keep that directory.
-# Needs Go; the images also need npm and a running Docker (skipped where docker isn't installed, e.g. a GPU box).
+# Needs Go; the images also need yarn and a running Docker (skipped where docker isn't installed, e.g. a GPU box).
 set -euo pipefail
 cd "$(dirname "$0")"
 rm -rf dist
@@ -38,7 +38,7 @@ checksums() {
   fi
 }
 command -v docker > /dev/null || { echo "no docker: skipped the app and bridge images"; checksums; ls -l dist; exit 0; }
-(cd web && npm ci && npm run build)
+(cd web && yarn install --frozen-lockfile && yarn build)
 for a in amd64 arm64; do
   d=dist/image-$a
   CGO_ENABLED=0 GOOS=linux GOARCH=$a go build -trimpath -ldflags "$LDFLAGS" -o "$d/" ./cmd/server ./cmd/bridge

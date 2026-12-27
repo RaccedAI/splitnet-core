@@ -23,11 +23,11 @@
 # GEO is a regex the offer's location ("Poland, PL") must match: every token goes round all the instances, so one across an
 # ocean slows every token. GEO='(PL|GB|DE|BG)$' keeps them in those four countries.
 # CONSUMER_FLAGS is passed to every consumer, e.g. CONSUMER_FLAGS="-gpu-weights 29GiB -expert-stats".
-# Env: BRIDGE (default bridge-ai.racccoin.org:7100), VAST_API_KEY (default: the file `vastai set api-key` writes),
+# Env: BRIDGE (required, host:7100), VAST_API_KEY (default: the file `vastai set api-key` writes),
 # SSH_KEY (default ~/.ssh/id_ed25519, else ~/.ssh/id_rsa; its .pub is attached to each instance). Needs Go and jq.
 set -euo pipefail
 cd "$(dirname "$0")"
-BRIDGE=${BRIDGE:-bridge-ai.racccoin.org:7100}
+BRIDGE=${BRIDGE:-}
 HF=${HF:-}
 HF_REV=${HF_REV:-}
 DISK=${DISK:-100}
@@ -121,7 +121,8 @@ run() {
   MODEL=${1:-}
   local scen=${2:-B} n L list block nchunks q offers have i=0 offer gpu price chunk body id x info st host port
   local dir run_id ids= insts= bad=0
-  [[ $MODEL =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || die "usage: ./vast.sh run <model id> [A|B|C]   (ids: go run ./cmd/pull -bridge $BRIDGE -list)"
+  [ -n "$BRIDGE" ] || die "set BRIDGE to the bridge host:7100"
+  [[ $MODEL =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || die "usage: BRIDGE=host:7100 ./vast.sh run <model id> [A|B|C]   (ids: go run ./cmd/pull -bridge \$BRIDGE -list)"
   case $scen in A) n=8 ;; B) n=4 ;; C) n=2 ;; *) die "scenario is A (8 instances), B (4) or C (2), not $scen" ;; esac
   local sk=${SSH_KEY:-}
   [ -n "$sk" ] || for sk in ~/.ssh/id_ed25519 ~/.ssh/id_rsa; do [ ! -f "$sk" ] || break; done
@@ -225,7 +226,7 @@ cmd=${1:-}
 case $cmd in
   run) ;;
   cleanup) [[ $# -eq 1 && $1 =~ ^run-[[:alnum:]]{8}$ ]] || die "usage: ./vast.sh cleanup <run-id>" ;;
-  *) die "usage: ./vast.sh run <model id> [A|B|C]   or   ./vast.sh cleanup <run-id>" ;;
+  *) die "usage: BRIDGE=host:7100 ./vast.sh run <model id> [A|B|C]   or   ./vast.sh cleanup <run-id>" ;;
 esac
 command -v jq > /dev/null || die "needs jq (brew install jq)"
 KEY=${VAST_API_KEY:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/vastai/vast_api_key" 2> /dev/null || true)}

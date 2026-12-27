@@ -1,5 +1,7 @@
 # splitnet
 
+This is an alpha. Commands, protocols and on-disk layout may change.
+
 ## Table of contents
 
 - [Summary](#summary)
@@ -32,7 +34,7 @@ cd splitnet-core
 ```
 
 You need Go 1.27 or later, a C compiler, `curl`, `pkg-config` and `ggml`
-with GPU support. For the optional web UI, use Node.js 26+ with npm.
+with GPU support. For the optional web UI, use Node.js 26+ with yarn.
 
 - **Apple silicon (Metal):** `brew install go pkg-config ggml`
 - **Linux (NVIDIA):** install `cmake` and `pkg-config`, then build and install
