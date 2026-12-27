@@ -30,7 +30,7 @@ type Config struct {
 	Info   wire.Info // what it tells the bridge; New fills in MaxSessions, ServesFiles, Seed and Encs
 	Files  *Files    // what pull clients may fetch through the bridge; nil serves nothing
 
-	MaxSessions  int           // sessions it is a stage of at once; one more is refused (at least 1)
+	MaxSessions  int           // live sessions it is a stage of at once; one more is refused, or waits if a slot is still held by an ended session (at least 1)
 	KeepSessions int           // sessions whose state it keeps after their run for a continue (Keep); 0: none
 	SessionIdle  time.Duration // a session unused for longer is released when the next pass comes in (0: never)
 	MaxPos       int           // most positions a session may reach
@@ -115,10 +115,11 @@ type Consumer struct {
 	now    func() time.Time // the session clock; tests swap it
 	redial time.Duration    // pause before redialing a bridge that hung up; tests shorten it
 
-	mu     sync.Mutex
-	busy   bool              // a connection is being served
-	stages map[uint64]*stage // includes stopping stages until the worker processes their last job
-	dead   error             // the engine failed: nothing is served any more
+	mu      sync.Mutex
+	busy    bool              // a connection is being served
+	stages  map[uint64]*stage // includes stopping stages until the worker processes their last job
+	waiting []waiting         // Assigns parked until a stopping stage releases its slot
+	dead    error             // the engine failed: nothing is served any more
 
 	holdRows  atomic.Int64 // the most rows a first stage puts in a pass of a prompt while another session is mid-answer (Config.PromptHold); the worker sets it
 	answering atomic.Int32 // stages that are mid-answer (stage.mid)
@@ -258,6 +259,7 @@ func (c *Consumer) ServeConn(ctx context.Context, conn net.Conn) (welcomed bool,
 	c.mu.Lock()
 	stages := c.stages
 	c.stages = map[uint64]*stage{}
+	c.waiting = nil
 	c.mu.Unlock()
 	for _, st := range stages {
 		st.cancel()
@@ -300,6 +302,10 @@ func (c *Consumer) handle(wc *wire.Conn, m *wire.Msg) {
 		if st != nil {
 			st.keep.Store(false)
 			st.cancel()
+		} else if w, ok := c.takeWaiting(m.End.Session); ok {
+			c.mu.Unlock()
+			w.wc.Send(&wire.Msg{Assigned: &wire.Assigned{Session: m.End.Session, Err: "the session ended"}})
+			return
 		}
 		c.mu.Unlock()
 		if st == nil && c.cfg.KeepSessions > 0 { // a kept session's state, if it has one here
@@ -372,10 +378,17 @@ func (c *Consumer) read(a *wire.ReadArgs) ([]byte, error) {
 	return buf[:n], nil
 }
 
+// waiting is an Assign parked until a stopping stage releases its slot.
+type waiting struct {
+	wc *wire.Conn
+	a  wire.Assign
+}
+
 // assign makes the consumer a stage of a session and says so, or says why not: a seeder takes none, an assignment
-// that does not fit the chunk is refused, and so is one more session than MaxSessions (Busy: another consumer of the
-// range may have room); a copy counts as one more. A stage that continues a kept session, or starts as a copy of
-// another (From), answers itself, once its state is at At.
+// that does not fit the chunk is refused, and so is one more live session than MaxSessions (Busy: another consumer of
+// the range may have room); a copy counts as one more. A slot still held by an ended session parks the Assign until
+// the worker releases it. A stage that continues a kept session, or starts as a copy of another (From), answers
+// itself, once its state is at At.
 func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
 	in := &c.cfg.Info
 	reply := &wire.Assigned{Session: a.Session}
@@ -415,16 +428,64 @@ func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case c.stages[a.Session] != nil:
+	case c.stages[a.Session] != nil || c.waitingFor(a.Session):
 		reply.Err = "the session is assigned here already"
-	case len(c.stages) >= c.cfg.MaxSessions:
+	case c.live() >= c.cfg.MaxSessions:
 		reply.Busy = true
+	case len(c.stages) >= c.cfg.MaxSessions:
+		c.waiting = append(c.waiting, waiting{wc, *a})
+		answer = false
 	default:
 		st := newStage(c, wc, *a)
 		c.stages[a.Session] = st
 		answer = a.At == 0 // a continue or a copy answers once its state is at At
 		go st.run()
 	}
+}
+
+// live is how many stages are still running: a cancelled one keeps its slot until forget, but does not count here.
+func (c *Consumer) live() int {
+	n := 0
+	for _, st := range c.stages {
+		if st.ctx.Err() == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *Consumer) waitingFor(id uint64) bool {
+	return slices.ContainsFunc(c.waiting, func(w waiting) bool { return w.a.Session == id })
+}
+
+// takeWaiting removes a parked Assign of a session the bridge ended before it was admitted. Caller holds mu.
+func (c *Consumer) takeWaiting(id uint64) (waiting, bool) {
+	for i, w := range c.waiting {
+		if w.a.Session == id {
+			c.waiting = slices.Delete(c.waiting, i, i+1)
+			return w, true
+		}
+	}
+	return waiting{}, false
+}
+
+// admitWaiting starts parked Assigns while a slot is free. Caller holds mu; the answers are sent after it is released.
+func (c *Consumer) admitWaiting() []waiting {
+	var answered []waiting
+	for len(c.waiting) > 0 && len(c.stages) < c.cfg.MaxSessions {
+		w := c.waiting[0]
+		c.waiting = c.waiting[1:]
+		if c.stages[w.a.Session] != nil {
+			continue
+		}
+		st := newStage(c, w.wc, w.a)
+		c.stages[w.a.Session] = st
+		go st.run()
+		if w.a.At == 0 {
+			answered = append(answered, w)
+		}
+	}
+	return answered
 }
 
 // marksFit reports whether marks are positions where a session that starts at at can take marks: at most
@@ -478,11 +539,16 @@ func (c *Consumer) alone() bool {
 // forget returns the slot once the worker reaches the stage's last job. Only a disconnect removes it earlier.
 func (c *Consumer) forget(st *stage) bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.stages[st.a.Session] != st {
+		c.mu.Unlock()
 		return false
 	}
 	delete(c.stages, st.a.Session)
+	answered := c.admitWaiting()
+	c.mu.Unlock()
+	for _, w := range answered {
+		w.wc.Send(&wire.Msg{Assigned: &wire.Assigned{Session: w.a.Session}})
+	}
 	return true
 }
 

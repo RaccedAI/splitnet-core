@@ -517,7 +517,7 @@ func (n *network) awaitComplete(complete bool) {
 	})
 }
 
-var sessionSeq uint64
+var sessionSeq uint64 = 1 << 20 // above the small ids tests pick by hand, so start never collides with them
 
 // session is one run through a server connection.
 type session struct {

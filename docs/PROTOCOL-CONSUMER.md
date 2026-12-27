@@ -43,7 +43,7 @@ it; `Pass` is not 1 to 4096 or `Index` not 0 to 255; it does not know `Enc`; a h
 negative or past `-max-pos`; `Marks` are more than 2, do not ascend from past `At`, or go past `-max-pos`; `Prefix` is
 negative, past `-max-pos` or one of `Marks`; `From` is set without `At`, with a `Prefix` or to the session itself; `At`
 is set and it cannot continue the session (Kept sessions, below) or copy `From` (Copies, below); or it has the session
-already. At `-max-sessions` it answers `Busy`, and the bridge tries another consumer of the range.
+already. At `-max-sessions` live sessions it answers `Busy`, and the bridge tries another consumer of the range. A slot still held by an ended session delays the answer until the worker releases it.
 
 ## A session
 
@@ -286,7 +286,7 @@ A consumer with an engine says `Info.Fork`: it takes `Assign.Prefix` and `Assign
   its prefix mark, which must be at `At`. Before it answers `Assigned`, the stage copies `From`'s state there into a
   new state of the session; then it runs from `At` as a continued stage does. `From` stays as it is, and counts as just
   used, so that a source in use is evicted late.
-- **Limits.** A copy is one session more: at `-max-sessions` the stage answers `Busy`. Its positions up to `At` count
+- **Limits.** A copy is one session more: at `-max-sessions` live sessions the stage answers `Busy`. Its positions up to `At` count
   toward `-max-kv-bytes`: kept sessions go for it as for a live one, least recently used first, but never `From`; when
   that is not enough the copy is refused.
 - **Refusals.** No state of `From`, or no prefix mark of it at `At`, and the stage answers `Assigned` with `Err` and

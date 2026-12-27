@@ -874,7 +874,7 @@ func TestFirstStageCut(t *testing.T) {
 // Ending the most recently used session must not let its replacement evict the older, still running session.
 func TestEndHoldsSlotUntilRelease(t *testing.T) {
 	eng := &fakeEngine{gate: make(chan struct{}, 1)}
-	c, wc, msgs := bridgedC(t, Config{Engine: eng, Info: fakeInfo(0, 24), MaxSessions: 2, KeepSessions: 1, MaxPos: 1024})
+	_, wc, msgs := bridgedC(t, Config{Engine: eng, Info: fakeInfo(0, 24), MaxSessions: 2, KeepSessions: 1, MaxPos: 1024})
 	t.Cleanup(func() { close(eng.gate) })
 	r := &ring{t, wc, msgs, 0}
 	eng.gate <- struct{}{}
@@ -885,15 +885,56 @@ func TestEndHoldsSlotUntilRelease(t *testing.T) {
 	r.feed(2, 0, 0, []int32{3})
 	waitFor(t, "the second session's pass", func() bool { return eng.entered.Load() == 2 })
 	wc.Send(&wire.Msg{End: &wire.End{Session: 2}})
-	if a := r.assign(3, 0, 0, nil, 1); !a.Busy {
-		t.Fatalf("replacement while the worker still holds both sessions: %+v", a)
+	wc.Send(&wire.Msg{Assign: &wire.Assign{Session: 3, First: true, Head: true, Pass: 4, Sampling: &wire.Sampling{MaxNew: 1}}})
+	if m, _ := next(t, msgs, 50*time.Millisecond); m != nil {
+		t.Fatalf("replacement while the worker still holds the ended session: %+v", m)
 	}
 	eng.gate <- struct{}{}
-	waitFor(t, "the slot to be released", func() bool { return c.alone() && eng.released.Load() == 1 })
+	waitFor(t, "the slot to be released", func() bool { return eng.released.Load() == 1 })
+	if a := assigned(t, msgs, 3); a.Err != "" || a.Busy {
+		t.Fatalf("replacement after the slot was released: %+v", a)
+	}
 	eng.gate <- struct{}{}
-	r.generate(3, 0, 0, nil, []int32{4}, 1)
+	r.feed(3, 0, 0, []int32{4})
+	if m := await(t, msgs); m.Token == nil || m.Token.Session != 3 {
+		t.Fatalf("the replacement's token: %+v", m)
+	}
 	if k := r.keep(1); k.Err != "" || k.Pos != 2 {
 		t.Fatalf("older session lost: %+v", k)
+	}
+}
+
+// assigned waits for the answer to an assignment of session, skipping tokens of a session that ended meanwhile.
+func assigned(t *testing.T, msgs <-chan *wire.Msg, session uint64) *wire.Assigned {
+	t.Helper()
+	for {
+		m := await(t, msgs)
+		if m.Assigned != nil && m.Assigned.Session == session {
+			return m.Assigned
+		}
+	}
+}
+
+// With one slot, a replacement waits until the ended session's worker releases it, rather than being refused as busy.
+func TestAssignWaitsForEndedSlot(t *testing.T) {
+	eng := &fakeEngine{gate: make(chan struct{}, 1)}
+	_, wc, msgs := bridgedC(t, Config{Engine: eng, Info: fakeInfo(0, 24), MaxSessions: 1, MaxPos: 1024})
+	t.Cleanup(func() { close(eng.gate) })
+	wc.Send(&wire.Msg{Assign: &wire.Assign{Session: 1, First: true, Head: true, Pass: 4, Sampling: &wire.Sampling{MaxNew: 1}}})
+	if m := await(t, msgs); m.Assigned == nil || m.Assigned.Err != "" || m.Assigned.Busy {
+		t.Fatalf("the first assignment: %+v", m)
+	}
+	f := wire.Frame{Kind: wire.KindTokens, Session: 1, T: 1, Payload: wire.Tokens([]int32{1})}
+	wc.Send(&wire.Msg{Relay: &wire.Relay{Session: 1, Frame: f.Append(nil)}})
+	waitFor(t, "the first session's pass", func() bool { return eng.entered.Load() == 1 })
+	wc.Send(&wire.Msg{End: &wire.End{Session: 1}})
+	wc.Send(&wire.Msg{Assign: &wire.Assign{Session: 2, First: true, Head: true, Pass: 4, Sampling: &wire.Sampling{MaxNew: 1}}})
+	if m, _ := next(t, msgs, 50*time.Millisecond); m != nil {
+		t.Fatalf("replacement while the ended session still held the slot: %+v", m)
+	}
+	eng.gate <- struct{}{}
+	if a := assigned(t, msgs, 2); a.Err != "" || a.Busy {
+		t.Fatalf("replacement after the slot was released: %+v", a)
 	}
 }
 
