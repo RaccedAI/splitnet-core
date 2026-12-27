@@ -112,9 +112,14 @@ func TestDialAdmit(t *testing.T) {
 	}
 	host, _ := os.Hostname()
 	var strangerPeer Peer
-	for _, p := range seen() {
-		if p.Key == Public(stranger) {
-			strangerPeer = p
+	for deadline := time.Now().Add(HandshakeTimeout); strangerPeer.Key == ""; time.Sleep(time.Millisecond) {
+		for _, p := range seen() {
+			if p.Key == Public(stranger) {
+				strangerPeer = p
+			}
+		}
+		if strangerPeer.Key == "" && time.Now().After(deadline) {
+			t.Fatal("bridge never recorded the refused peer")
 		}
 	}
 	if strangerPeer.Role != RoleServer || strangerPeer.Host != SanitizeName(host) || strangerPeer.Fingerprint() != Fingerprint(stranger.Public().(ed25519.PublicKey)) {
