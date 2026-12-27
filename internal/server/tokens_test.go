@@ -115,6 +115,56 @@ func TestTokens(t *testing.T) {
 	}
 }
 
+// The next request may arrive after finish_reason and before Keep returns. That is not a disconnect: the completed
+// answer is kept, and the next turn continues it.
+func TestTokensKeepBeforeNext(t *testing.T) {
+	fb, s, url := keepTest(t, 8)
+	ids1, mark1 := promptOf(t, s, turn1)
+	ids2, mark2 := promptOf(t, s, turn2)
+	keeping, release := make(chan struct{}), make(chan struct{})
+	var held sync.Once
+	fb.mu.Lock()
+	fb.onKeep = func(session uint64, r *wire.KeepReply) error {
+		fb.mu.Lock()
+		for _, a := range fb.runs {
+			if a.Session == session {
+				r.Marks, r.Prefix = a.Marks, a.Prefix
+			}
+		}
+		fb.mu.Unlock()
+		held.Do(func() { close(keeping) })
+		select {
+		case <-release:
+		case <-fb.quit:
+		}
+		return nil
+	}
+	fb.mu.Unlock()
+	sock := dialTokens(t, url)
+	sock.send(map[string]any{"tokens": ids1, "mark": mark1})
+	if _, end := sock.answer(); end.Finish != "stop" {
+		t.Fatalf("the first answer: %+v", end)
+	}
+	sock.send(map[string]any{"tokens": ids2, "mark": mark2, "trace": true})
+	select {
+	case <-keeping:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first answer was not kept")
+	}
+	close(release)
+	m := sock.next()
+	if m.Token == nil || m.Trace == nil || m.Trace.Cached != mark1 || m.Trace.TokensIn != len(ids2)-mark1 {
+		t.Fatalf("the second answer's first message: %+v, trace %+v", m, m.Trace)
+	}
+	if _, end := sock.answer(); end.Finish != "stop" || end.Usage["cached_tokens"] != mark1 {
+		t.Fatalf("the second answer: %+v", end)
+	}
+	runs, frees, _ := fb.recorded()
+	if len(runs) != 2 || runs[1].Session != runs[0].Session || runs[1].At != mark1 || len(frees) != 0 {
+		t.Fatalf("runs %+v, frees %x", runs, frees)
+	}
+}
+
 // max_tokens ends an answer as it does over HTTP, and a request that cannot be served gets an error that leaves the
 // socket open for the next one.
 func TestTokensRejects(t *testing.T) {

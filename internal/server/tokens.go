@@ -96,7 +96,7 @@ func (s *Server) tokens(w http.ResponseWriter, r *http.Request) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				s.answerTokens(ctx, cancel, send, q)
+				s.answerTokens(ctx, r.Context(), cancel, send, q)
 			}()
 			var next *tokensRequest
 			select {
@@ -121,8 +121,9 @@ func (s *Server) allowed(origin, host string) bool {
 }
 
 // answerTokens answers one request of a token socket through send. cancel ends its generation, which a client that
-// reads no more is no reason to go on with.
-func (s *Server) answerTokens(ctx context.Context, cancel context.CancelFunc, send func(any) error, q *tokensRequest) {
+// reads no more is no reason to go on with. client is the socket's lifetime: a following request cancels ctx, but a
+// completed answer is kept unless the client is gone.
+func (s *Server) answerTokens(ctx, client context.Context, cancel context.CancelFunc, send func(any) error, q *tokensRequest) {
 	fail := func(e *apiError) {
 		if e != nil {
 			send(map[string]any{"error": e})
@@ -165,11 +166,12 @@ func (s *Server) answerTokens(ctx context.Context, cancel context.CancelFunc, se
 			cancel()
 		}
 	}})
-	defer g.close(ctx) // after the last message, before the slot is released
+	defer g.close(client) // after the last message, before the slot is released
 	switch {
 	case err == nil:
 		if send(map[string]any{"finish_reason": g.finish, "usage": g.usage()}) != nil {
 			cancel()
+			g.free() // the client did not get the completed answer
 		}
 	case errors.Is(err, context.Canceled): // by the client: if it is still there, it waits to hear that this is over
 		send(map[string]any{"finish_reason": "cancelled", "usage": g.usage()})
