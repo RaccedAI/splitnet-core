@@ -1,29 +1,125 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing git tag to release (e.g. v0.1.0)
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  package:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+  binaries:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-15
+            platform: darwin-arm64
+          - os: ubuntu-24.04
+            platform: linux-amd64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Check tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9] ]]
+          test "$(git describe --tags --exact-match)" = "$TAG"
+
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: false
+
       - uses: actions/setup-node@v6
         with:
           node-version: '26'
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ggml-org/ggml
+          ref: 4b326040f9303c302abf1ab9703261be2286b167 # v1.2.0
+          path: ggml
+
+      - name: Build ggml
+        run: |
+          cmake -S ggml -B ggml/build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/ggml" \
+            -DGGML_CUDA=OFF -DGGML_NATIVE=OFF \
+            -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
+          cmake --build ggml/build -j "$(getconf _NPROCESSORS_ONLN)"
+          cmake --install ggml/build
+
       - name: Package
-        run: ./package.sh
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/ggml/lib/pkgconfig
+          LD_LIBRARY_PATH: ${{ runner.temp }}/ggml/lib
+          DYLD_LIBRARY_PATH: ${{ runner.temp }}/ggml/lib
+        run: ./release.sh "${{ inputs.tag }}"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: dist
-          path: dist/
+          name: ${{ matrix.platform }}
+          path: dist/splitnet-${{ inputs.tag }}-${{ matrix.platform }}.zip
           if-no-files-found: error
+
+  release:
+    needs: binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Source archive and checksums
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p dist
+          git archive --format=zip --prefix="splitnet-${TAG}/" \
+            -o "dist/splitnet-${TAG}-src.zip" "$TAG"
+          (cd dist && sha256sum splitnet-"$TAG"-darwin-arm64.zip \
+            splitnet-"$TAG"-linux-amd64.zip splitnet-"$TAG"-src.zip > SHA256SUMS)
+          ls -l dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          commit=$(git rev-parse --short HEAD)
+          printf '%s\n' \
+            "Splitnet Core ${TAG} (${commit})." \
+            "" \
+            "Alpha: commands, protocols and on-disk layout may change." \
+            "" \
+            "Models: Qwen3.5-0.8B, Qwen4-35B-A3B, Qwen3.8-Flash-Next." \
+            "Hosts: Apple silicon with Metal; Linux amd64 with NVIDIA CUDA." \
+            "The consumer needs ggml 1.2.0 on the machine that runs it." \
+            "" \
+            "Verify downloads with SHA256SUMS." \
+            > notes.txt
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.txt \
+            "dist/splitnet-${TAG}-darwin-arm64.zip" \
+            "dist/splitnet-${TAG}-linux-amd64.zip" \
+            "dist/splitnet-${TAG}-src.zip" \
+            dist/SHA256SUMS

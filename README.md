@@ -1,5 +1,7 @@
 # splitnet
 
+[![CI](https://github.com/RaccedAI/splitnet-core/actions/workflows/ci.yml/badge.svg)](https://github.com/RaccedAI/splitnet-core/actions/workflows/ci.yml)
+
 This is an alpha. Commands, protocols and on-disk layout may change.
 
 ## Table of contents
