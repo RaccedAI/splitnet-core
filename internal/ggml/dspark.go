@@ -394,14 +394,17 @@ func (c *Chunk) draftOne(s *Session, token int32, n int) ([]int32, error) {
 		state = C.ggml_add(b.ctx, cand, C.ggml_mul(b.ctx, gate, C.ggml_sub(b.ctx, state, cand)))
 		markov := C.ggml_tanh(b.ctx, C.ggml_view_2d(b.ctx, joint, rank, 1, joint.nb[1], C.size_t(2*rank)*joint.nb[0]))
 		base := b.mm(c.output, hidden)
+		if int(base.ne[0]) > c.hp.vocab {
+			base = C.ggml_cont(b.ctx, C.ggml_view_2d(b.ctx, base, i64(c.hp.vocab), 1, base.nb[1], 0))
+		}
 		bias := b.mm(h.markovW2, markov)
 		if h.markovW2B != nil {
 			bias = C.ggml_add(b.ctx, bias, h.markovW2B)
 		}
-		logits := C.ggml_add(b.ctx, base, bias)
-		if int(logits.ne[0]) > c.hp.vocab {
-			logits = C.ggml_view_2d(b.ctx, logits, i64(c.hp.vocab), 1, logits.nb[1], 0)
+		if int(bias.ne[0]) > c.hp.vocab {
+			bias = C.ggml_cont(b.ctx, C.ggml_view_2d(b.ctx, bias, i64(c.hp.vocab), 1, bias.nb[1], 0))
 		}
+		logits := C.ggml_add(b.ctx, base, bias)
 		if h.cap != 0 {
 			logits = C.ggml_scale(b.ctx, C.ggml_tanh(b.ctx, C.ggml_scale(b.ctx, logits, C.float(1/h.cap))), C.float(h.cap))
 		}

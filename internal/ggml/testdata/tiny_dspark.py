@@ -1,7 +1,8 @@
 # Writes a tiny Inkling-2 DSpark drafter (dflash GGUF, f_rnn layout) with random weights.
-# Hidden size and vocab must match the target tiny inkling2 / inkling2_loop file.
+# Hidden size must match the target tiny inkling2 / inkling2_loop file. Vocab is the unpadded
+# size (280), as on the published drafters; the target output.weight stays padded (288).
 #
-#   uv run --with gguf --with numpy python3 tiny_dspark.py ../../../models/tiny-inkling2/dspark-tiny-inkling2.gguf 64 288 1,3,5,6
+#   uv run --with gguf --with numpy python3 tiny_dspark.py ../../../models/tiny-inkling2/dspark-tiny-inkling2.gguf 64 280 1,3,5,6
 import sys
 
 import gguf
