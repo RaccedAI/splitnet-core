@@ -147,6 +147,7 @@ type Assign struct {
 	Prefix      int    `json:",omitempty"`
 	Ahead       int    `json:",omitempty"`
 	Spec        int    `json:",omitempty"`
+	Taps        []int  `json:",omitempty"`
 }
 
 // MaxMarks is the most marks a run asks for, and the most a stage holds for a session.

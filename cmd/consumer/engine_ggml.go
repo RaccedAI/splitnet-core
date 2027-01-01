@@ -131,8 +131,13 @@ func loadEngine(path string, hidden int, o ggml.Options) (consumer.Engine, int, 
 		c.Close()
 		return nil, 0, 0, 0, fmt.Errorf("%s: ggml passes %d floats per token between chunks, its GGUF layout says %d", path, c.Hidden(), hidden)
 	}
+	e := engine{c}
 	if c.HasMTP() {
-		return drafter{engine{c}}, c.MaxPos(), c.MaxRows(), c.Window(), nil
+		return drafter{e}, c.MaxPos(), c.MaxRows(), c.Window(), nil
 	}
-	return engine{c}, c.MaxPos(), c.MaxRows(), c.Window(), nil
+	return e, c.MaxPos(), c.MaxRows(), c.Window(), nil
 }
+
+func (e engine) SetTaps(taps []int) { e.c.SetTaps(taps) }
+func (e engine) Hop() int           { return e.c.Hop() }
+func (e engine) Taps() []int        { return e.c.Taps() }

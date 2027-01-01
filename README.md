@@ -95,7 +95,8 @@ Metal does not run flash attention with indexed relative bias. Other
 Inkling-2 ops stay on the GPU. llama.cpp on the same ggml does the same.
 Mini splits around the loop core: a chunk that holds any of layers 6–17
 holds all of them. Equal `split -n` and `run.sh` ranges that cut the core
-are refused.
+are refused. `-lookup` and `-draft` work on Inkling-2; a `dspark-*.gguf`
+beside the model is the DSpark drafter, and split hops carry its tap rows.
 
 ## Network overview
 

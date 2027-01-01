@@ -92,6 +92,8 @@ type Info struct {
 	Layers      Range  `json:"layers"`
 	NLayers     int    `json:"nlayers"`
 	Hidden      int    `json:"hidden"`
+	Embd        int    `json:"embd,omitempty"`
+	Taps        []int  `json:"taps,omitempty"`
 	Vocab       int    `json:"vocab"`
 	HasEmbed    bool   `json:"embed"`
 	HasHead     bool   `json:"head"`
@@ -107,6 +109,14 @@ type Info struct {
 	Keep        int    `json:"keep,omitempty"`
 	Window      int    `json:"window,omitempty"`
 	Fork        bool   `json:"fork,omitempty"`
+}
+
+// Hop is the floats of one hidden-state row: Info.Hidden, plus one embedding row for each DSpark tap.
+func (in Info) Hop() int {
+	if len(in.Taps) == 0 || in.Embd <= 0 {
+		return in.Hidden
+	}
+	return in.Hidden + len(in.Taps)*in.Embd
 }
 
 // FileInfo describes one file a consumer serves.

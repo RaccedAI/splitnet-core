@@ -95,10 +95,10 @@ ahead).
   window's end says that only the rows before it count: the stage goes on from there, as if the rows from there on had
   never run, and writes over their rows of its caches. One that starts where the window did is a copy of the window's
   frame, and is dropped. A consumer keeps rows pending with `-draft` or `-lookup` (both by default: `-lookup 7` where
-  it loads its weights, `-draft 3` where the model's MTP head is beside the model), and says how many in
+  it loads its weights, `-draft 3` where the model's MTP head or DSpark drafter is beside the model), and says how many in
   `Info.Window`; `Assign.Window` is the least on the path, so one stage that keeps none (`-draft 0 -lookup 0`) means
-  no windows.
-- **Drafts.** A head whose consumer has the model's MTP head (`-draft` with an `mtp-*.gguf` beside the model) sends
+  no windows. With DSpark the head also lists `Info.Taps` and the bridge copies them to every `Assign.Taps`.
+- **Drafts.** A head whose consumer has the model's MTP head or DSpark drafter (`-draft` with an `mtp-*.gguf` or `dspark-*.gguf` beside the model) sends
   each token with up to `-draft` guesses of the tokens after it, as one frame of token ids, no longer than
   `Assign.Window` or `Assign.Pass`: the stages run it as a window. When it comes round, the head samples for every
   row in turn and reports each token, as long as the row after it ran the token just sampled; the next frame starts
@@ -183,7 +183,7 @@ stalls. A consumer from before the turn and `ahead` bits drops a frame that sets
 | Kind | Payload | |
 |---|---|---|
 | Tokens | T ids, i32 each | For the first stage: the prompt, a sampled token, or one with the head's guesses after it. From the bridge to a head that drafts: the prompt, to read |
-| Hidden | T rows of `Info.Hidden` floats, encoded | From a stage to the next |
+| Hidden | T rows of `Info.Hidden` floats, encoded; with `Assign.Taps`, each row is `Info.Hidden + len(Taps)*Info.Embd` floats: the packed residual, then one embedding row per tap | From a stage to the next |
 | Next | None | From the head to the first stage: the passes up to its position went through |
 | Warm | None | No meaning. Sent every 100 ms along an edge that is relayed, while nothing waits in the sender's queue to its bridge, so that the TCP connections on the way keep their windows open. A bridge passes it on only to a connection with nothing queued. The receiver drops it |
 

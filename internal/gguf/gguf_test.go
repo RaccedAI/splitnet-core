@@ -193,6 +193,20 @@ func TestFindMTP(t *testing.T) {
 	}
 }
 
+func TestFindDSpark(t *testing.T) {
+	dir := t.TempDir()
+	model := filepath.Join(dir, "model.gguf")
+	head := filepath.Join(dir, "dspark-tiny.gguf")
+	os.WriteFile(model, nil, 0o644)
+	os.WriteFile(head, nil, 0o644)
+	if p, err := Find(dir); err != nil || p != model {
+		t.Errorf("the model beside its DSpark file: %q, %v", p, err)
+	}
+	if p, err := FindDSpark(model); err != nil || p != head {
+		t.Errorf("the DSpark file beside the model: %q, %v", p, err)
+	}
+}
+
 // TestKeepScales checks that a weight's scale tensors go into the chunk that takes the weight, and no other.
 func TestKeepScales(t *testing.T) {
 	for _, c := range []struct {

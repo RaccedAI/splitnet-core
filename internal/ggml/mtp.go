@@ -202,6 +202,9 @@ func (b *builder) buildDraft() tensor {
 // rows' ids (Step.Tokens or Step.IDs). It changes nothing a pass of a session reads but the head's rows from the
 // session's position on, which the pass that runs those positions writes again; a session's caches grow to hold them.
 func (c *Chunk) Draft(ss []*Session, tokens []int32, n []int) ([][]int32, error) {
+	if c.dspark != nil {
+		return c.draftDSpark(ss, tokens, n)
+	}
 	ids, _, err := c.draft(ss, tokens, n, 1)
 	out := make([][]int32, len(ss))
 	for i := range ids {

@@ -40,6 +40,11 @@ type builder struct {
 	out           tensor   // the hidden states of the wanted rows, or the head's logits, [vocab, rows]; nil when no row is wanted
 	topIDs, top   tensor   // the head's candidates and their logits, [k, rows]
 	logits        []tensor // per layer of the chunk: the router's logits, where the host picks (Chunk.routed)
+	tap           []tensor // inkling2 DSpark: the residual of each captured visit, [embd, T]
+	dsRopePos     tensor   // DSpark inject: i32 [T] positions
+	dsPos         []dsPos
+	dsMask        []dsMask
+	dsRing        []dsRing
 }
 
 // lane is one step's part of a pass: rows [t0, t0+T), and after them, in a group whose lanes have more rows, its last
@@ -86,11 +91,14 @@ func (b *builder) build() {
 		b.ids = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(T)))
 		x = C.ggml_get_rows(ctx, c.embed, b.ids)
 	default:
-		b.xin = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(c.Hidden()), i64(T)))
+		b.xin = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(c.Hop()), i64(T)))
 		x = b.xin
 	}
 	if c.hp.inkling {
 		b.tau = b.input(C.ggml_new_tensor_3d(ctx, C.GGML_TYPE_F32, 1, 1, i64(T)))
+	}
+	if c.dspark != nil && b.head {
+		b.dsRopePos = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(T)))
 	}
 	if c.nAttn > 0 {
 		b.pos = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(4*T)))
@@ -124,7 +132,7 @@ func (b *builder) build() {
 		}
 		i32 := func(n, m int) tensor { return b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, i64(n), i64(m))) }
 		if c.window > 0 && !b.draft {
-			g.repN, g.repCols = i32(L, 1), i32(c.hp.convK-1, L)
+			g.repN, g.repCols = i32(L, 1), i32(c.hp.convHist(), L)
 			if c.ple != nil {
 				g.repColsP = i32((c.hp.pleConvK-1)*c.hp.pleNgram, L)
 			}
@@ -202,7 +210,7 @@ func (b *builder) setInputs() {
 	var ids, mtp []int32
 	var x []float32
 	for _, ln := range b.lanes {
-		ids, x = append(ids, ln.filled(ln.Tokens)...), append(x, fill(ln.X, b.c.Hidden(), ln.g.T)...)
+		ids, x = append(ids, ln.filled(ln.Tokens)...), append(x, fill(ln.X, b.c.Hop(), ln.g.T)...)
 		if ln.Tokens != nil {
 			mtp = append(mtp, ln.filled(ln.Tokens)...)
 		} else {
@@ -258,6 +266,22 @@ func (b *builder) setInputs() {
 		}
 	}
 	setInput(b.pos, pos)
+	if b.dsRopePos != nil {
+		p := make([]int32, T)
+		for _, ln := range b.lanes {
+			for t := 0; t < ln.g.T; t++ {
+				p[ln.t0+t] = int32(ln.pos + t)
+			}
+		}
+		setInput(b.dsRopePos, p)
+	}
+	for _, r := range b.dsRing {
+		idx := make([]int64, r.n)
+		for i := range idx {
+			idx[i] = int64((r.pos + i) % 16)
+		}
+		setInput(r.t, idx)
+	}
 	if b.tau != nil {
 		hp := &b.c.hp
 		tau := make([]float32, T)
@@ -330,7 +354,7 @@ func (b *builder) results() []Result {
 		return res
 	}
 	if !b.head {
-		h := b.c.Hidden()
+		h := b.c.Hop()
 		all := getOutput[float32](b.out)
 		for _, ln := range b.lanes {
 			row := ln.t0 + ln.T - ln.wants() - (b.T - b.want)

@@ -167,6 +167,14 @@ func (hp *hparams) visits() int {
 	return hp.nLayer
 }
 
+// convHist is how many columns a conv history keeps: the gated-delta-net kernel less one, or Inkling-2's short conv.
+func (hp *hparams) convHist() int {
+	if hp.inkling {
+		return hp.nConv - 1
+	}
+	return hp.convK - 1
+}
+
 // reader reads GGUF metadata of the model's architecture, keeping the first error. It checks each value's type first,
 // since ggml aborts the process on a mismatch.
 type reader struct {

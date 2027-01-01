@@ -309,7 +309,7 @@ func (c *Chunk) check(steps []Step) error {
 			return fmt.Errorf("ggml: position %d exceeds the cap %d", s.pos+st.T, c.maxPos)
 		case c.HasEmbed() != (st.Tokens != nil):
 			return errors.New("ggml: the first chunk takes token ids, the others hidden states")
-		case st.Tokens != nil && len(st.Tokens) != st.T, st.Tokens == nil && len(st.X) != st.T*c.Hidden():
+		case st.Tokens != nil && len(st.Tokens) != st.T, st.Tokens == nil && len(st.X) != st.T*c.Hop():
 			return fmt.Errorf("ggml: got %d ids and %d floats for T=%d", len(st.Tokens), len(st.X), st.T)
 		case st.Head && !c.HasHead():
 			return errors.New("ggml: chunk has no output layer")

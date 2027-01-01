@@ -303,7 +303,11 @@ func (b *Bridge) passFor(path []*node) int {
 		if next.info.Encs>>wire.EncRows&1 == 0 {
 			enc = wire.EncRaw
 		}
-		pass = min(pass, wire.MaxRows(enc, next.info.Hidden))
+		hop := next.info.Hidden
+		if head := path[len(path)-1].info; len(head.Taps) > 0 && next.info.Embd > 0 {
+			hop += len(head.Taps) * next.info.Embd
+		}
+		pass = min(pass, wire.MaxRows(enc, hop))
 	}
 	return max(1, pass)
 }
@@ -378,7 +382,7 @@ func (b *Bridge) assign(ctx context.Context, r *run, a *wire.RunArgs) (busy *nod
 	for i, st := range r.path {
 		as := &wire.Assign{Session: r.id, Index: i, Pred: ids[(i+n-1)%n], Succ: ids[(i+1)%n], First: i == 0, Head: i == n-1, Pass: pass,
 			Enc: b.encFor(r.path[(i+1)%n]), At: a.At, Marks: a.Marks, Inner: innerFor(r.path), Run: gen, Window: window, From: a.From, Prefix: prefix,
-			Ahead: ahead, Spec: specFor(r.path)}
+			Ahead: ahead, Spec: specFor(r.path), Taps: r.path[n-1].info.Taps}
 		if as.Head {
 			s := a.Sampling
 			as.Sampling = &s

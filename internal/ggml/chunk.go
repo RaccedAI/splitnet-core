@@ -9,6 +9,7 @@ import "C"
 
 import (
 	"fmt"
+	"slices"
 	"syscall"
 )
 
@@ -63,6 +64,8 @@ type Chunk struct {
 	fellBack       bool // an op of a pass ran on the CPU, which was logged
 	window         int  // rows a pass may leave pending (Options.Window), 0: none
 	mtp            *mtpHead
+	dspark         *dsparkHead
+	taps           []int      // DSpark visit IDs this chunk captures
 	pool           pool       // the caches of every session (pool.go)
 	sessions       []*Session // the live ones, whose views a pool that moves points anew
 	kvLimit        int64      // Options.KVBytes
@@ -104,7 +107,21 @@ func (c *Chunk) Window() int {
 }
 
 // HasMTP reports whether the chunk drafts with the model's MTP head (Options.MTP).
-func (c *Chunk) HasMTP() bool { return c.mtp != nil }
+func (c *Chunk) HasMTP() bool { return c.mtp != nil || c.dspark != nil }
+
+// Hop is the floats of one hidden-state row this chunk hands on: Hidden, plus one embedding row for each tap.
+func (c *Chunk) Hop() int {
+	if len(c.taps) == 0 {
+		return c.Hidden()
+	}
+	return c.Hidden() + len(c.taps)*c.hp.embd
+}
+
+// Taps are the DSpark visit IDs this chunk captures.
+func (c *Chunk) Taps() []int { return slices.Clone(c.taps) }
+
+// SetTaps has the chunk capture and carry these DSpark visit IDs.
+func (c *Chunk) SetTaps(taps []int) { c.taps = slices.Clone(taps) }
 
 // stateful are the layers a session holds state for: the chunk's, and after them the MTP head's block.
 func (c *Chunk) stateful() []layer {
@@ -237,14 +254,20 @@ func (c *Chunk) bind(tied bool) error {
 	bd := &binder{ctx: c.ctx}
 	if c.HasEmbed() || (tied && c.HasHead()) {
 		c.embed = bd.get("token_embd.weight")
+	} else if c.HasHead() && c.hp.inkling {
+		c.embed = bd.opt("token_embd.weight")
 	}
-	if c.HasEmbed() && c.hp.inkling {
+	if c.hp.inkling && c.HasEmbed() {
 		c.tokNorm = bd.get("token_embd_norm.weight")
+	} else if c.hp.inkling && c.HasHead() {
+		c.tokNorm = bd.opt("token_embd_norm.weight")
 	}
 	if c.HasHead() {
 		c.output = c.embed
 		if !tied {
 			c.output = bd.get("output.weight")
+		} else if c.output == nil {
+			c.output = bd.get("token_embd.weight")
 		}
 		if c.hp.hc > 0 {
 			c.hcHead = bd.mixer("output_hc") // it is the output norm
@@ -310,6 +333,7 @@ func (c *Chunk) Close() {
 	}
 	c.stopPager()
 	c.mtp.free()
+	c.dspark.free()
 	c.freeNeutrals()
 	if c.buf != nil {
 		C.ggml_backend_buffer_free(c.buf)

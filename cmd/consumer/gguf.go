@@ -44,7 +44,7 @@ func load(path, modelID string, serveFiles, seed, draft bool, o ggml.Options) (l
 		modelID = filepath.Base(filepath.Dir(f.Path))
 	}
 	l := loaded{maxPos: o.MaxPos, info: wire.Info{Model: modelID, ConfigHash: f.ConfigHash(), Layers: wire.Range{Layer0: o.Layer0, Layer1: o.Layer1},
-		NLayers: f.NLayers, Hidden: f.Hidden, Vocab: f.Vocab, HasEmbed: o.Layer0 == 0, HasHead: o.Layer1 == f.NLayers,
+		NLayers: f.NLayers, Hidden: f.Hidden, Embd: f.Embd, Vocab: f.Vocab, HasEmbed: o.Layer0 == 0, HasHead: o.Layer1 == f.NLayers,
 		Arch: f.Arch, Context: f.Context, Experts: f.Experts, ExpertsUsed: f.ExpertsUsed}}
 	if !seed {
 		// The chunk with the output layer drafts, with the model's MTP head: the file named, or the one beside the model.
@@ -53,12 +53,20 @@ func load(path, modelID string, serveFiles, seed, draft bool, o ggml.Options) (l
 			err = fmt.Errorf("-mtp goes with -draft on the consumer of the output layer: this one hosts layers %s of %d", l.info.Layers, f.NLayers)
 		case head && o.MTP == "":
 			if o.MTP, err = gguf.FindMTP(f.Path); err == nil && o.MTP == "" {
-				err = fmt.Errorf("-draft on the consumer of the output layer needs the model's MTP head, and there is no mtp-*.gguf beside %s: "+
+				o.MTP, err = gguf.FindDSpark(f.Path)
+			}
+			if err == nil && o.MTP == "" {
+				err = fmt.Errorf("-draft on the consumer of the output layer needs the model's MTP head or DSpark drafter, and there is no mtp-*.gguf or dspark-*.gguf beside %s: "+
 					"pull the one its repo publishes, or name one with -mtp", f.Path)
 			}
 		}
 		if err == nil {
 			l.eng, l.maxPos, l.maxRows, l.window, err = loadEngine(f.Path, f.Hidden, o)
+		}
+		if err == nil {
+			if t, ok := l.eng.(interface{ Taps() []int }); ok {
+				l.info.Taps = t.Taps()
+			}
 		}
 		if err != nil {
 			f.Close()

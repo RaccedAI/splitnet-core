@@ -436,6 +436,9 @@ func (c *Consumer) assign(wc *wire.Conn, a *wire.Assign) {
 		c.waiting = append(c.waiting, waiting{wc, *a})
 		answer = false
 	default:
+		if t, ok := c.cfg.Engine.(Tapper); ok {
+			t.SetTaps(a.Taps)
+		}
 		st := newStage(c, wc, *a)
 		c.stages[a.Session] = st
 		answer = a.At == 0 // a continue or a copy answers once its state is at At

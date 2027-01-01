@@ -32,6 +32,7 @@ type File struct {
 	Path           string // the model's first file
 	Arch           string // general.architecture
 	NLayers        int    // decoder layers: block_count less the MTP layers (nextn_predict_layers)
+	Embd           int    // embedding_length
 	Hidden         int    // floats per token between chunks: embedding_length, times hyper_connection.count if any
 	Vocab          int    // rows of token_embd.weight, else a chunk file's splitnet.vocab
 	Layer0, Layer1 int    // the layers whose tensors the files hold: a chunk file's range, else all
@@ -99,7 +100,7 @@ func Find(path string) (string, error) {
 	}
 	var files, firsts []string
 	for _, m := range matches {
-		if base := filepath.Base(m); !strings.HasPrefix(base, "mmproj") && !strings.HasPrefix(base, "mtp-") {
+		if base := filepath.Base(m); !strings.HasPrefix(base, "mmproj") && !strings.HasPrefix(base, "mtp-") && !strings.HasPrefix(base, "dspark-") {
 			files = append(files, m)
 			if strings.Contains(filepath.Base(m), "-00001-of-") {
 				firsts = append(firsts, m)
@@ -132,6 +133,24 @@ func FindMTP(path string) (string, error) {
 	}
 	if len(heads) > 1 {
 		return "", fmt.Errorf("%s holds %d MTP heads (mtp-*.gguf): name one", path, len(heads))
+	}
+	return heads[0], nil
+}
+
+// FindDSpark returns the model's DSpark drafter beside the model file at path: the one dspark-*.gguf file in its
+// directory. It returns "" and no error when there is none.
+func FindDSpark(path string) (string, error) {
+	if st, err := os.Stat(path); err != nil {
+		return "", err
+	} else if !st.IsDir() {
+		path = filepath.Dir(path)
+	}
+	heads, err := filepath.Glob(filepath.Join(path, "dspark-*.gguf"))
+	if err != nil || len(heads) == 0 {
+		return "", err
+	}
+	if len(heads) > 1 {
+		return "", fmt.Errorf("%s holds %d DSpark drafters (dspark-*.gguf): name one", path, len(heads))
 	}
 	return heads[0], nil
 }
@@ -200,6 +219,7 @@ func (f *File) readModel(h *header) error {
 	}
 	f.NLayers, f.MTP = blocks-nextn, nextn
 	embd := h.u32(f.Arch + ".embedding_length")
+	f.Embd = embd
 	f.Hidden = embd * max(1, h.u32(f.Arch+".hyper_connection.count")) // as ggml.Chunk.Hidden computes it
 	if f.Arch == "inkling2" || f.Arch == "inkling2_loop" {
 		visits := f.NLayers
