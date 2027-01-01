@@ -26,6 +26,58 @@ func load(t testing.TB) *Tokenizer {
 	return tk
 }
 
+const inklingDir = "../../models/Inkling-2-Mini"
+
+func TestInkling2Golden(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(inklingDir, "tokenizer.json")); err != nil {
+		t.Skip("no tokenizer at " + inklingDir)
+	}
+	tk, err := Load(inklingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tk.o200k || tk.nfc || tk.whole == nil {
+		t.Fatalf("o200k %v nfc %v ignore_merges %v", tk.o200k, tk.nfc, tk.whole != nil)
+	}
+	for in, want := range map[string][]int32{
+		"Hello world":                {32269, 150770},
+		"1234":                       {70904, 19},
+		"I'll go":                    {40, 6, 359, 150323},
+		"foo_bar":                    {32989, 62, 1206},
+		"Thinking effort level: 0.9": {34182, 279, 154554, 150628, 25, 220, 15, 13, 24},
+		"café":                       {85593},
+		"HelloWorld":                 {32269, 3402},
+		"ABC def":                    {146104, 151560},
+	} {
+		if got, err := tk.EncodeText(in); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("EncodeText(%q) = %v, %v, want %v", in, got, err, want)
+		}
+	}
+	if id, ok := tk.Special("<|content_model_end_sampling|>"); !ok || id != 200006 {
+		t.Errorf("<|content_model_end_sampling|> id %d %v", id, ok)
+	}
+}
+
+func TestO200kPretokenize(t *testing.T) {
+	tk := &Tokenizer{o200k: true}
+	for in, want := range map[string][]string{
+		"Hello world": {"Hello", " world"},
+		"1234":        {"123", "4"},
+		"I'll go":     {"I'll", " go"},
+		"foo_bar":     {"foo", "_bar"},
+	} {
+		var got []string
+		for i := 0; i < len(in); {
+			j := tk.pieceEnd(in, i)
+			got = append(got, in[i:j])
+			i = j
+		}
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestPretokenize(t *testing.T) {
 	plain := &Tokenizer{}
 	for in, want := range map[string][]string{

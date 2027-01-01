@@ -123,6 +123,9 @@ func Load(path string, o Options) (*Chunk, error) {
 	if hp.nCtxOrig > 0 {
 		maxPos = min(maxPos, hp.nCtxOrig)
 	}
+	if hp.inkling {
+		o.Window = 0 // base inkling2 keeps no pending rows: short-conv rollback is later work
+	}
 	c := &Chunk{Layer0: layer0, Layer1: layer1, hp: hp, maxPos: maxPos, kvType: C.GGML_TYPE_F16, window: o.Window, kvLimit: o.KVBytes}
 	if hp.kpool > 0 && 256%hp.kpool != 0 { // a session's run starts at a multiple of 256 rows, its pooled keys at a whole block
 		return nil, fmt.Errorf("%s: sparse attention with blocks of %d positions: the caches take blocks that divide 256", path, hp.kpool)
@@ -131,7 +134,7 @@ func Load(path string, o Options) (*Chunk, error) {
 		return nil, fmt.Errorf("%s: a window of %d rows: it holds 2 to %d, and an MTP head needs one", path, o.Window, MaxWindow)
 	}
 	switch {
-	case o.KV == "q8_0" && hp.headDim%32 == 0: // a head's keys are whole blocks of the type
+	case o.KV == "q8_0" && hp.headDim%32 == 0 && !hp.inkling: // a head's keys are whole blocks of the type; inkling2 q8 is later work
 		c.kvType = C.GGML_TYPE_Q8_0
 	case o.KV != "":
 		return nil, fmt.Errorf("%s: no KV cache of type %q for heads of %d values (q8_0 takes a multiple of 32)", path, o.KV, hp.headDim)
@@ -199,7 +202,7 @@ func Load(path string, o Options) (*Chunk, error) {
 			return nil, fmt.Errorf("the MTP head %s: %w", o.MTP, err)
 		}
 	}
-	if c.rowed = c.rowedDevice(); !c.rowed {
+	if c.rowed = c.rowedDevice() && !hp.inkling; !c.rowed {
 		log.Printf("ggml: %s attends for one session at a time, so sessions that share a pass run one by one through the layers' states", Device())
 	}
 	st, err := c.newState(0)

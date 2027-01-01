@@ -1,4 +1,4 @@
-// Package chat renders the Qwen3.5, Qwen3.8 and Qwen4 chat templates as prompts made of text and control-token
+// Package chat renders the Qwen3.5, Qwen3.8, Qwen4 and Inkling-2 chat templates as prompts made of text and control-token
 // segments, so text from API clients can never become a control token. The renderer is Go code that
 // mirrors the shipped chat_template.jinja files branch by branch; a model's template file only decides which of those
 // branches apply.
@@ -28,6 +28,8 @@ type Template struct {
 	// Qwen4: the template is Qwen4's, another format, which renderQwen4 renders: the two flags above are set for it
 	// (its file has their words) and mean nothing.
 	Qwen4 bool
+	// Inkling2: Inkling-2's format, which renderInkling2 renders.
+	Inkling2 bool
 }
 
 // ParseTemplate detects the features of a chat template's source.
@@ -37,6 +39,7 @@ func ParseTemplate(src string) Template {
 		SplitThink:       strings.Contains(src, "content.split('</think>')"),
 		PreserveThinking: strings.Contains(src, "preserve_thinking"),
 		Qwen4:            strings.Contains(src, "'Reasoning effort is set to ' + effort"),
+		Inkling2:         strings.Contains(src, "Thinking effort level:"),
 	}
 }
 

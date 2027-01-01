@@ -21,6 +21,15 @@ import (
 // times six, with ten experts a token).
 const graphSize = 32768
 
+// graphCap is the graphSize a pass of T rows needs. Inkling-2's short convs and AttnRes mixes take more nodes a
+// layer than Qwen, and a dense attention fallback grows with the rows.
+func (c *Chunk) graphCap(T int) int {
+	if !c.hp.inkling {
+		return graphSize
+	}
+	return max(graphSize, 4096+len(c.layers)*(512+48*max(T, 1)))
+}
+
 // Step is one session's share of a pass: T tokens at the session's position, ids on the first chunk, else T rows of
 // hidden states, and what to return.
 type Step struct {
@@ -157,6 +166,7 @@ func (c *Chunk) Forward(steps []Step) ([]Result, error) {
 type graphSlot struct {
 	sched C.ggml_backend_sched_t
 	prev  *builder
+	cap   int // the graph size the scheduler was made for
 }
 
 // drop forgets the slot's graph.
@@ -172,6 +182,7 @@ func (sl *graphSlot) free() {
 	if sl.sched != nil {
 		C.ggml_backend_sched_free(sl.sched)
 		sl.sched = nil
+		sl.cap = 0
 	}
 }
 
@@ -220,13 +231,18 @@ func (c *Chunk) graph(sl *graphSlot, b *builder) (_ *builder, built bool, err er
 		b = prev
 	} else {
 		sl.drop()
+		cap := c.graphCap(b.T)
+		if sl.sched != nil && sl.cap < cap {
+			sl.free()
+		}
 		if sl.sched == nil {
-			if sl.sched = C.new_sched(backend, cpu, graphSize); c.watch && !b.draft { // a draft has no layer of the model's
+			if sl.sched = C.new_sched(backend, cpu, C.size_t(cap)); c.watch && !b.draft { // a draft has no layer of the model's
 				C.watch_routed(sl.sched, C.uintptr_t(c.handle))
 			}
+			sl.cap = cap
 		}
-		b.ctx = C.new_ctx(graphSize, graphSize)
-		b.gf = C.ggml_new_graph_custom(b.ctx, graphSize, false)
+		b.ctx = C.new_ctx(C.size_t(cap), C.size_t(cap))
+		b.gf = C.ggml_new_graph_custom(b.ctx, C.size_t(cap), false)
 		b.build()
 		if i := C.first_unsupported(backend, b.gf); i >= 0 && cpu != nil && !c.fellBack {
 			c.fellBack = true

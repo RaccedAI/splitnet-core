@@ -175,7 +175,11 @@ func main() {
 		}
 	}
 	if guesses > 0 && l.window < guesses+1 { // nor more rows
-		log.Printf("a pass holds %d rows with these experts on the GPU: -draft %d and -lookup %d come to windows of %d rows", l.maxRows, *draft, *lookup, l.window)
+		if l.window == 0 {
+			log.Printf("this model keeps no rows pending: -draft %d and -lookup %d are off", *draft, *lookup)
+		} else {
+			log.Printf("a pass holds %d rows with these experts on the GPU: -draft %d and -lookup %d come to windows of %d rows", l.maxRows, *draft, *lookup, l.window)
+		}
 	}
 	host, _ := os.Hostname()
 	l.info.Host = auth.SanitizeName(host)

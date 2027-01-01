@@ -18,6 +18,9 @@ func (b *builder) experts(L *layer, h tensor) tensor {
 	ctx, hp := b.ctx, &b.c.hp
 	K, D, T := i64(hp.nExpertUsed), h.ne[0], h.ne[1]
 	logits := b.mm(L.router, h)
+	if hp.inkling {
+		C.ggml_prec_set_acc(logits, C.GGML_PREC_F32)
+	}
 	var ids, w tensor
 	if L.page != nil && b.c.hostRouted() {
 		// The host routes: with a bias, the picks lean to the experts on the device (SetExpertBias), and the host knows
@@ -44,7 +47,13 @@ func (b *builder) experts(L *layer, h tensor) tensor {
 	} else {
 		up, gate = b.mmID(L.upExps, x, ids), b.mmID(L.gateExps, x, ids)
 	}
-	ex := C.ggml_mul(ctx, b.mmID(L.downExps, C.ggml_swiglu_split(ctx, gate, up), ids), w) // [D, K, T]
+	var act tensor
+	if hp.inkling {
+		act = b.situ(gate, up)
+	} else {
+		act = C.ggml_swiglu_split(ctx, gate, up)
+	}
+	ex := C.ggml_mul(ctx, b.mmID(L.downExps, act, ids), w) // [D, K, T]
 	b.expand(ex)
 	// the views, then the adds, each expanded at once: the node order llama.cpp's build_moe_ffn gives, in which
 	// ggml-metal fuses the weighted sum into one kernel
@@ -69,10 +78,26 @@ func (b *builder) experts(L *layer, h tensor) tensor {
 func (b *builder) route(L *layer, logits tensor) (ids, w tensor) {
 	ctx, hp := b.ctx, &b.c.hp
 	E, K, T := i64(hp.nExpert), i64(hp.nExpertUsed), logits.ne[1]
-	probs := C.ggml_soft_max(ctx, logits)            // [E, T]
-	ids = C.ggml_argsort_top_k(ctx, probs, C.int(K)) // [K, T]
+	var probs, sel tensor
+	if hp.inkling {
+		probs = C.ggml_sigmoid(ctx, logits)
+		sel = probs
+		if L.expBias != nil {
+			sel = C.ggml_add(ctx, probs, L.expBias)
+		}
+	} else {
+		probs = C.ggml_soft_max(ctx, logits) // [E, T]
+		sel = probs
+	}
+	ids = C.ggml_argsort_top_k(ctx, sel, C.int(K)) // [K, T]
 	w = C.ggml_reshape_2d(ctx, C.ggml_get_rows(ctx, C.ggml_reshape_3d(ctx, probs, 1, E, T), ids), K, T)
-	w = C.ggml_div(ctx, w, C.ggml_clamp(ctx, C.ggml_sum_rows(ctx, w), 6.103515625e-5, C.float(math.Inf(1))))
+	sum := C.ggml_sum_rows(ctx, w)
+	if hp.inkling { // llama.cpp inkling2: weights / (sum + 1e-20)
+		sum = C.ggml_scale_bias(ctx, sum, 1, C.float(1e-20))
+	} else {
+		sum = C.ggml_clamp(ctx, sum, 6.103515625e-5, C.float(math.Inf(1)))
+	}
+	w = C.ggml_div(ctx, w, sum)
 	w = C.ggml_reshape_3d(ctx, w, 1, K, T)
 	if s := hp.expScale; s != 0 && s != 1 {
 		w = C.ggml_scale(ctx, w, C.float(s))
@@ -89,4 +114,13 @@ func (b *builder) route(L *layer, logits tensor) (ids, w tensor) {
 		}
 	}
 	return ids, w
+}
+
+// situ is llama.cpp's LLM_FFN_SITU: beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb).
+func (b *builder) situ(gate, up tensor) tensor {
+	ctx, hp := b.ctx, &b.c.hp
+	act := C.ggml_scale(ctx, C.ggml_tanh(ctx, C.ggml_scale(ctx, gate, C.float(1/hp.situBeta))), C.float(hp.situBeta))
+	act = C.ggml_mul(ctx, act, C.ggml_sigmoid(ctx, gate))
+	up = C.ggml_scale(ctx, C.ggml_tanh(ctx, C.ggml_scale(ctx, up, C.float(1/hp.situLin))), C.float(hp.situLin))
+	return C.ggml_mul(ctx, act, up)
 }

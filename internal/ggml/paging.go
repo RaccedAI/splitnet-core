@@ -409,8 +409,16 @@ func (c *Chunk) pickOnHost(i int, p *pagedLayer, K, rows int) {
 	if c.steer != nil {
 		off = c.steer[i]
 	}
+	var expBias []float32
+	if c.hp.inkling && c.layers[i].expBias != nil {
+		expBias = getOutput[float32](c.layers[i].expBias)
+	}
 	for r := 0; r < rows; r++ {
-		pickRow(c.scores[r*E:(r+1)*E], p.there, c.bias, off, c.hp.expScale, c.picks[r*K:(r+1)*K], c.weights[r*K:(r+1)*K])
+		if c.hp.inkling {
+			pickRowSigmoid(c.scores[r*E:(r+1)*E], p.there, c.bias, off, c.hp.expScale, c.picks[r*K:(r+1)*K], c.weights[r*K:(r+1)*K], expBias)
+		} else {
+			pickRow(c.scores[r*E:(r+1)*E], p.there, c.bias, off, c.hp.expScale, c.picks[r*K:(r+1)*K], c.weights[r*K:(r+1)*K])
+		}
 	}
 }
 

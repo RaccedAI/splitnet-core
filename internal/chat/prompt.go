@@ -9,7 +9,9 @@ import (
 
 // controlTokens are the added tokens the templates spell in their own text. Render turns each one in template text
 // into a Control segment, as HF's added-token matching does to the rendered string; message text never becomes one.
-var controlTokens = [...]string{"<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"}
+var controlTokens = [...]string{"<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+	"<|message_user|>", "<|message_model|>", "<|message_system|>", "<|content_text|>", "<|content_thinking|>",
+	"<|end_message|>", "<|content_model_end_sampling|>"}
 
 // Segment is one piece of a prompt: plain text, or (Control) the spelling of one control token, encoded by its id.
 // Own text is encoded by itself, not as one string with the text around it.
@@ -85,6 +87,9 @@ func (p Prompt) Tokens(tk *tok.Tokenizer) ([]int32, error) {
 func (p Prompt) System() Prompt {
 	for i, s := range p {
 		if s.Control && s.Text == "<|im_start|>" && !(i+1 < len(p) && strings.HasPrefix(p[i+1].Text, "system\n")) {
+			return p[:i]
+		}
+		if s.Control && (s.Text == "<|message_user|>" || s.Text == "<|message_model|>") {
 			return p[:i]
 		}
 	}

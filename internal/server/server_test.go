@@ -210,6 +210,62 @@ func TestQwen4(t *testing.T) {
 	}
 }
 
+// An Inkling-2 model dir chats with the Inkling template: thinking off is effort none, an effort names the level, and
+// enable_thinking against that effort is a 400.
+func TestInkling2(t *testing.T) {
+	const dir = "../../models/Inkling-2-Mini"
+	if _, err := os.Stat(filepath.Join(dir, "tokenizer.json")); err != nil {
+		t.Skip("no Inkling-2 model dir at " + dir)
+	}
+	tmp := t.TempDir()
+	s, err := New(Config{ModelDir: dir, ModelID: "m", BridgeAddr: "bridge.test:7100", KeyFile: filepath.Join(tmp, "key"),
+		AdminToken: filepath.Join(tmp, "admin_token"), MaxBody: 64 << 10, MaxPromptTokens: 2048, MaxTokensLimit: 64,
+		DefaultMaxTokens: 32, MaxConcurrent: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.tmpl.Inkling2 {
+		t.Fatalf("template %+v", s.tmpl)
+	}
+	script := "<|content_text|>Hello.<|end_message|><|content_model_end_sampling|>"
+	for _, c := range []struct {
+		name, effort string
+		kwargs       map[string]any
+		content      string
+	}{
+		{"the server's default", "0", nil, "Hello."},
+		{"thinking off", "0", map[string]any{"enable_thinking": false}, "Hello."},
+		{"an effort", "0.2", map[string]any{"reasoning_effort": "low"}, "Hello."},
+		{"thinking on", "0.9", map[string]any{"enable_thinking": true}, "Hello."},
+	} {
+		fb := newFake(t)
+		if fb.script, err = s.tk.Encode(script); err != nil {
+			t.Fatal(err)
+		}
+		s.bridge = &bridgeClient{dial: fb.dial}
+		ts := httptest.NewServer(s.Handler())
+		code, r, _, _ := postChat(t, ts.URL, chatBody("Hi", map[string]any{"chat_template_kwargs": c.kwargs}))
+		ts.Close()
+		runs, _, _ := fb.recorded()
+		if code != http.StatusOK || len(r.Choices) != 1 || len(runs) != 1 {
+			t.Fatalf("%s: HTTP %d: %+v after %d sessions", c.name, code, r, len(runs))
+		}
+		want := "<|message_system|><|content_text|>Thinking effort level: " + c.effort + "<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+		if got := s.tk.Decode(runs[0].Tokens); got != want {
+			t.Errorf("%s: prompt %q, want %q", c.name, got, want)
+		}
+		if m := r.Choices[0].Message; m.Content != c.content {
+			t.Errorf("%s: content %q, want %q", c.name, m.Content, c.content)
+		}
+	}
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	conflict := map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false, "reasoning_effort": "high"}}
+	if code, r, _, _ := postChat(t, ts.URL, chatBody("Hi", conflict)); code != http.StatusBadRequest || r.Error == nil || !strings.Contains(r.Error.Message, "conflicting") {
+		t.Errorf("thinking off with an effort: HTTP %d %+v", code, r.Error)
+	}
+}
+
 // A chunk dir that carries only tokenizer-compat/, as split and pull -bridge now write for Qwen4, starts the server.
 func TestChunkDirCompat(t *testing.T) {
 	testTokenizer(t)

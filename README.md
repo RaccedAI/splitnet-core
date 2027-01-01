@@ -81,12 +81,17 @@ The engine runs these GGUF models:
 - Qwen3.5-0.8B (`qwen35`)
 - Qwen4-35B-A3B (`qwen4exp`)
 - Qwen3.8-Flash-Next (`qwen4exp`)
+- Inkling-2-Small (`inkling2`)
 
 Supported hosts:
 
 - Apple silicon with Metal
 - Linux with an NVIDIA GPU and CUDA
 - Any of those machines without ggml, as a file seeder only
+
+On Apple silicon, Inkling-2 attention currently runs on the CPU: ggml 1.2.0
+Metal does not run flash attention with indexed relative bias. Other
+Inkling-2 ops stay on the GPU. llama.cpp on the same ggml does the same.
 
 ## Network overview
 

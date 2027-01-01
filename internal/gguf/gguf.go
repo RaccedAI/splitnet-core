@@ -196,8 +196,14 @@ func (f *File) readModel(h *header) error {
 		return fmt.Errorf("%s: no general.architecture or %s.block_count", f.Path, f.Arch)
 	}
 	f.NLayers, f.MTP = blocks-nextn, nextn
-	f.Hidden = h.u32(f.Arch+".embedding_length") * max(1, h.u32(f.Arch+".hyper_connection.count")) // as ggml.Chunk.Hidden computes it
-	f.Context = max(h.u32(f.Arch+".context_length"), 0)                                            // u32 is -1 for a key the file lacks
+	embd := h.u32(f.Arch + ".embedding_length")
+	f.Hidden = embd * max(1, h.u32(f.Arch+".hyper_connection.count")) // as ggml.Chunk.Hidden computes it
+	if f.Arch == "inkling2" {
+		if bs := h.u32(f.Arch + ".attn_res.block_size"); bs > 0 {
+			f.Hidden = embd * (1 + f.NLayers/bs)
+		}
+	}
+	f.Context = max(h.u32(f.Arch+".context_length"), 0) // u32 is -1 for a key the file lacks
 	f.Experts, f.ExpertsUsed = max(h.u32(f.Arch+".expert_count"), 0), max(h.u32(f.Arch+".expert_used_count"), 0)
 	if layers := h.ints(f.Arch + ".ple.layers"); len(layers) > 0 {
 		f.PLE = layers[0]
@@ -217,6 +223,16 @@ func (f *File) readModel(h *header) error {
 		case t.name == "token_embd.weight" && len(t.dims) == 2:
 			f.Vocab = int(t.dims[1])
 		}
+	}
+	if f.Arch == "inkling2" {
+		unpadded := h.u32(f.Arch + ".vocab_size_unpadded")
+		if unpadded <= 0 {
+			return fmt.Errorf("%s: no %s.vocab_size_unpadded", f.Path, f.Arch)
+		}
+		if f.Vocab > 0 && unpadded > f.Vocab {
+			return fmt.Errorf("%s: %s.vocab_size_unpadded %d exceeds the %d vocabulary rows", f.Path, f.Arch, unpadded, f.Vocab)
+		}
+		f.Vocab = unpadded
 	}
 	if f.Vocab <= 0 {
 		return fmt.Errorf("%s: no token_embd.weight to read the vocabulary size from", f.Path)
@@ -247,7 +263,9 @@ func Keep(name string, l0, l1, nlayers int, tied bool, ple int) bool {
 	switch {
 	case name == "token_embd.weight":
 		return l0 == 0 || (tied && l1 == nlayers)
-	case name == "output_norm.weight" || name == "output.weight" || strings.HasPrefix(name, "output_hc_"):
+	case name == "token_embd_norm.weight":
+		return l0 == 0
+	case name == "output_norm.weight" || name == "output.weight" || name == "output_res_query.weight" || strings.HasPrefix(name, "output_hc_"):
 		return l1 == nlayers
 	case name == "per_layer_token_embd.weight":
 		return ple >= l0 && ple < l1

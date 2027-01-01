@@ -41,12 +41,27 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.release()
 	p.thinking = s.cfg.Thinking
+	effort := req.Kwargs.ReasoningEffort
 	if req.Kwargs.EnableThinking != nil {
 		p.thinking = *req.Kwargs.EnableThinking
 	} else if e := req.Kwargs.ReasoningEffort; s.tmpl.Qwen4 && e != "" { // Qwen4's effort says it alone: off or not
 		p.thinking = e != "off"
+	} else if s.tmpl.Inkling2 && effort != "" {
+		p.thinking = effort != "none"
 	}
-	prompt, err := s.tmpl.Render(msgs, chat.Options{Thinking: p.thinking, Effort: req.Kwargs.ReasoningEffort})
+	if s.tmpl.Inkling2 {
+		switch {
+		case req.Kwargs.EnableThinking != nil && !*req.Kwargs.EnableThinking && effort != "" && effort != "none":
+			writeError(w, invalid(fmt.Sprintf("chat: conflicting thinking settings: enable_thinking false with reasoning effort %q", effort)))
+			return
+		case req.Kwargs.EnableThinking != nil && *req.Kwargs.EnableThinking && effort == "none":
+			writeError(w, invalid("chat: conflicting thinking settings: enable_thinking true with reasoning effort \"none\""))
+			return
+		case !p.thinking:
+			effort = "none"
+		}
+	}
+	prompt, err := s.tmpl.Render(msgs, chat.Options{Thinking: p.thinking, Effort: effort})
 	if err != nil {
 		writeError(w, invalid(err.Error()))
 		return

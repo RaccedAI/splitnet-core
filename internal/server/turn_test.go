@@ -1,9 +1,13 @@
 package server
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"splitmeshai/internal/tok"
 )
 
 // TestTurn feeds sampled tokens to a turn and checks what it emits and whether it ends. A turn still going when the
@@ -58,5 +62,59 @@ func TestTurn(t *testing.T) {
 	}
 	if stop := ids.stopIDs(); len(stop) < 2 {
 		t.Errorf("stop ids %v, want <|im_end|> and <|endoftext|> at least", stop)
+	}
+}
+
+func TestInklingTurn(t *testing.T) {
+	dir := "../../models/Inkling-2-Mini"
+	if _, err := os.Stat(filepath.Join(dir, "tokenizer.json")); err != nil {
+		t.Skip("no tokenizer at " + dir)
+	}
+	tk, err := tok.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := specialIDs(tk, nil)
+	if !ids.inkling {
+		t.Fatal("Inkling-2 control tokens missing")
+	}
+	end, _ := tk.Special("<|content_model_end_sampling|>")
+	if !ids.eos[end] {
+		t.Fatal("<|content_model_end_sampling|> is not a stop id")
+	}
+	for _, c := range []struct {
+		name, script, content, reasoning string
+		ended                            bool
+	}{
+		{"plain", "<|content_text|>Hello there.<|end_message|><|content_model_end_sampling|>", "Hello there.", "", true},
+		{"thinking", "<|content_thinking|>Plan it.<|end_message|><|content_text|>Answer.<|end_message|><|content_model_end_sampling|>", "Answer.", "Plan it.", true},
+		{"model header", "<|message_model|><|content_text|>Hi<|end_message|><|content_model_end_sampling|>", "Hi", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var content, reasoning strings.Builder
+			tr := newTurn(&ids, tk, genParams{}, func(s string, r bool) {
+				if r {
+					reasoning.WriteString(s)
+				} else {
+					content.WriteString(s)
+				}
+			})
+			toks, err := tk.Encode(c.script)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ended := false
+			for _, id := range toks {
+				if ended = tr.add(id); ended {
+					break
+				}
+			}
+			if !ended {
+				tr.end()
+			}
+			if ended != c.ended || content.String() != c.content || reasoning.String() != c.reasoning {
+				t.Errorf("ended %v, content %q, reasoning %q; want %v, %q, %q", ended, content.String(), reasoning.String(), c.ended, c.content, c.reasoning)
+			}
+		})
 	}
 }

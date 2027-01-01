@@ -34,6 +34,7 @@ type builder struct {
 	bankSparse    bool     // and whether one of them attends sparsely
 	key           string   // passKey
 	ids, xin, pos tensor
+	tau           tensor   // inkling2: log-scaled positions of the full-attention layers
 	mtpIDs        tensor   // the token ids the MTP head's block reads: the rows' own, or a draft's token before
 	pleEmb        tensor   // qwen4exp: the n-gram embedding of the pass's tokens, gathered on the host
 	out           tensor   // the hidden states of the wanted rows, or the head's logits, [vocab, rows]; nil when no row is wanted
@@ -52,10 +53,11 @@ type lane struct {
 	mk      *Mark // the mark the graph writes, of the session after MarkAt of the lane's rows (nil: none inside the pass)
 
 	// of a lane that runs by itself
-	n    int    // cache rows attended over (kvLen)
-	mask tensor // f16 [n, T]: causal, the padding hidden; nil when every attention layer of the lane picks its rows (qsa)
-	rows tensor // i64 [T]: the cache rows the lane's keys go to, its positions
-	qsa  *qsaInputs
+	n                    int    // cache rows attended over (kvLen)
+	mask                 tensor // f16 [n, T]: causal, the padding hidden; nil when every attention layer of the lane picks its rows (qsa)
+	rows                 tensor // i64 [T]: the cache rows the lane's keys go to, its positions
+	qsa                  *qsaInputs
+	maskSWA, rel, relSWA tensor // inkling2: SWA mask and relative-bias indices, [n, T]
 }
 
 // wants is how many of the lane's rows the pass returns something for, which are its last ones.
@@ -87,6 +89,9 @@ func (b *builder) build() {
 		b.xin = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F32, i64(c.Hidden()), i64(T)))
 		x = b.xin
 	}
+	if c.hp.inkling {
+		b.tau = b.input(C.ggml_new_tensor_3d(ctx, C.GGML_TYPE_F32, 1, 1, i64(T)))
+	}
 	if c.nAttn > 0 {
 		b.pos = b.input(C.ggml_new_tensor_1d(ctx, C.GGML_TYPE_I32, i64(4*T)))
 		for _, g := range b.groups {
@@ -101,6 +106,11 @@ func (b *builder) build() {
 			}
 			if ln.qsa == nil || c.nQSA < c.nAttn {
 				ln.mask = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F16, i64(ln.n), i64(ln.T)))
+			}
+			if c.hp.inkling {
+				ln.maskSWA = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_F16, i64(ln.n), i64(ln.T)))
+				ln.rel = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, i64(ln.n), i64(ln.T)))
+				ln.relSWA = b.input(C.ggml_new_tensor_2d(ctx, C.GGML_TYPE_I32, i64(ln.n), i64(ln.T)))
 			}
 		}
 	}
@@ -129,6 +139,8 @@ func (b *builder) build() {
 	switch {
 	case b.draft:
 		b.out = b.buildDraft()
+	case c.hp.inkling:
+		b.out = b.buildInkling2(x)
 	case c.hp.hc > 0:
 		b.out = b.buildHC(x)
 	default:
@@ -246,6 +258,20 @@ func (b *builder) setInputs() {
 		}
 	}
 	setInput(b.pos, pos)
+	if b.tau != nil {
+		hp := &b.c.hp
+		tau := make([]float32, T)
+		for _, ln := range b.lanes {
+			for t := 0; t < ln.g.T; t++ {
+				x := float64(ln.pos+t+1) / float64(hp.nLogFloor)
+				if x < 1 {
+					x = 1
+				}
+				tau[ln.t0+t] = float32(1 + float64(hp.logAlpha)*math.Log(x))
+			}
+		}
+		setInput(b.tau, tau)
+	}
 	for _, g := range b.groups {
 		if g.in != nil {
 			g.in.set(b.c, g)
@@ -266,6 +292,30 @@ func (b *builder) setInputs() {
 				}
 			}
 			setInput(ln.mask, mask)
+		}
+		if ln.maskSWA != nil {
+			hp := &b.c.hp
+			swa, rel, relSWA := make([]uint16, n*ln.T), make([]int32, n*ln.T), make([]int32, n*ln.T)
+			for t := 0; t < ln.T; t++ {
+				qpos := ln.pos + t
+				for j := 0; j < n; j++ {
+					dist := qpos - j
+					if j > qpos || dist >= hp.nSWA {
+						swa[t*n+j] = 0xfc00
+					}
+					idx, idxSWA := hp.nRelExt, hp.nSWA
+					if dist >= 0 && dist < hp.nRelExt {
+						idx = dist
+					}
+					if dist >= 0 && dist < hp.nSWA {
+						idxSWA = dist
+					}
+					rel[t*n+j], relSWA[t*n+j] = int32(idx), int32(idxSWA)
+				}
+			}
+			setInput(ln.maskSWA, swa)
+			setInput(ln.rel, rel)
+			setInput(ln.relSWA, relSWA)
 		}
 		if ln.qsa != nil {
 			ln.qsa.set(b.c, ln, n)
