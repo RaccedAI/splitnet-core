@@ -122,8 +122,17 @@ func TestInkling2LoopOpen(t *testing.T) {
 	if f.Arch != "inkling2_loop" || f.NLayers != 6 || f.Hidden != 64*4 || f.Vocab != 280 || f.Experts != 8 || f.ExpertsUsed != 2 {
 		t.Fatalf("read arch %s layers %d hidden %d vocab %d experts %d/%d", f.Arch, f.NLayers, f.Hidden, f.Vocab, f.Experts, f.ExpertsUsed)
 	}
-	if err := f.CheckRange(0, 3); err == nil {
-		t.Error("a partial inkling2_loop range was accepted")
+	if err := f.CheckRange(0, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.CheckRange(3, 6); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.CheckRange(0, 4); err == nil {
+		t.Error("a range that splits the inkling2_loop core was accepted")
+	}
+	if err := f.CheckRange(3, 5); err == nil {
+		t.Error("a partial inkling2_loop core was accepted")
 	}
 	if err := f.CheckRange(0, 6); err != nil {
 		t.Fatal(err)

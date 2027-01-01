@@ -42,6 +42,8 @@ type File struct {
 	Experts        int    // routed experts of each layer (expert_count), 0 for a dense model
 	ExpertsUsed    int    // how many of them a token runs (expert_used_count)
 	MTP            int    // MTP blocks after the decoder layers (nextn_predict_layers), which a chunk never takes
+	LoopStart      int    // inkling2_loop: first layer of the core, 0 if none
+	LoopEnd        int    // inkling2_loop: one past the last core layer, 0 if none
 
 	version uint32
 	align   int
@@ -207,6 +209,7 @@ func (f *File) readModel(h *header) error {
 			if varying || start <= 0 || start >= end || end > f.NLayers || count < 2 {
 				return fmt.Errorf("%s: unsupported inkling2_loop core [%d,%d) with %d passes, varying %v", f.Path, start, end, count, varying)
 			}
+			f.LoopStart, f.LoopEnd = start, end
 			visits += (count - 1) * (end - start)
 		}
 		if bs := h.u32(f.Arch + ".attn_res.block_size"); bs > 0 {
@@ -295,8 +298,8 @@ func (f *File) CheckRange(l0, l1 int) error {
 		return fmt.Errorf("%s holds layers [%d,%d) of %d only, not [%d,%d)", f.Path, f.Layer0, f.Layer1, f.NLayers, l0, l1)
 	case f.PLE >= l0 && f.PLE < l1 && l0 != 0:
 		return fmt.Errorf("layers [%d,%d) hold the PLE layer %d, which reads token ids: only the first chunk has them", l0, l1, f.PLE)
-	case f.Arch == "inkling2_loop" && (l0 != 0 || l1 != f.NLayers):
-		return fmt.Errorf("inkling2_loop runs unsplit: layers [%d,%d) of %d", l0, l1, f.NLayers)
+	case f.Arch == "inkling2_loop" && l0 < f.LoopEnd && l1 > f.LoopStart && (l0 > f.LoopStart || l1 < f.LoopEnd):
+		return fmt.Errorf("inkling2_loop core [%d,%d) stays on one chunk: layers [%d,%d)", f.LoopStart, f.LoopEnd, l0, l1)
 	}
 	return nil
 }

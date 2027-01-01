@@ -62,8 +62,16 @@ func TestInkling2LoopLoadForward(t *testing.T) {
 	if c.Hidden() != 64*4 || c.Vocab() != 280 || len(c.layers) != 9 {
 		t.Fatalf("hidden %d vocab %d visits %d", c.Hidden(), c.Vocab(), len(c.layers))
 	}
-	if _, err := Load(path, Options{Layer0: 0, Layer1: 3, MaxPos: 512}); err == nil {
-		t.Fatal("a partial inkling2_loop range loaded")
+	pre, err := Load(path, Options{Layer0: 0, Layer1: 3, MaxPos: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	if _, err := Load(path, Options{Layer0: 0, Layer1: 4, MaxPos: 512}); err == nil {
+		t.Fatal("a range that splits the inkling2_loop core loaded")
+	}
+	if _, err := Load(path, Options{Layer0: 3, Layer1: 5, MaxPos: 512}); err == nil {
+		t.Fatal("a partial inkling2_loop core loaded")
 	}
 	toks := []int32{72, 105, 32, 116, 104, 101, 114, 101, 33, 32, 72, 111}
 	run := func(pass int) []float32 {

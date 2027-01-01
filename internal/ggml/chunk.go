@@ -266,12 +266,13 @@ func (c *Chunk) bind(tied bool) error {
 		L.i = len(c.layers)
 		c.layers = append(c.layers, L)
 	}
-	if c.hp.loopCount == 0 {
+	core0, core1 := max(c.hp.loopStart, c.Layer0), min(c.hp.loopEnd, c.Layer1)
+	if c.hp.loopCount == 0 || core0 >= core1 {
 		for _, L := range phys {
 			add(L)
 		}
 	} else {
-		start, end := c.hp.loopStart-c.Layer0, c.hp.loopEnd-c.Layer0
+		start, end := core0-c.Layer0, core1-c.Layer0
 		for _, L := range phys[:start] {
 			add(L)
 		}

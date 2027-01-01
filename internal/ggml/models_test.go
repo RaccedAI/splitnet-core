@@ -149,9 +149,6 @@ func forModels(t *testing.T, f func(t *testing.T, path string, refs []refCase, t
 			if strings.Contains(m.path, "inkling2") && strings.Contains(t.Name(), "TestKVType") {
 				t.Skip("inkling2 q8 KV is later work")
 			}
-			if strings.Contains(m.path, "inkling2-loop") && (strings.Contains(t.Name(), "TestSplit") || strings.Contains(t.Name(), "TestBatch") || strings.Contains(t.Name(), "TestEncodings") || strings.Contains(t.Name(), "TestQuiet")) {
-				t.Skip("inkling2_loop runs unsplit")
-			}
 			if m.env != "" && os.Getenv(m.env) == "" {
 				t.Skip("set " + m.env + "=1 to run it")
 			}
@@ -178,6 +175,28 @@ func load(t *testing.T, path string, l0, l1 int) *Chunk {
 	}
 	t.Cleanup(c.Close)
 	return c
+}
+
+// splitCuts is parts contiguous ranges of n layers. Equal cuts, unless loop is set: then [loopStart, loopEnd) stays
+// on one chunk, and a model with no coda splits the prelude so three ranges still tile it.
+func splitCuts(n, loopStart, loopEnd int, loop bool, parts int) [][2]int {
+	if !loop {
+		cuts := make([][2]int, parts)
+		for i := 0; i < parts; i++ {
+			cuts[i] = [2]int{i * n / parts, (i + 1) * n / parts}
+		}
+		return cuts
+	}
+	switch parts {
+	case 2:
+		return [][2]int{{0, loopStart}, {loopStart, n}}
+	case 3:
+		if loopEnd < n {
+			return [][2]int{{0, loopStart}, {loopStart, loopEnd}, {loopEnd, n}}
+		}
+		return [][2]int{{0, max(1, loopStart/2)}, {max(1, loopStart/2), loopStart}, {loopStart, n}}
+	}
+	return [][2]int{{0, n}}
 }
 
 // between, when a test sets it, stands for the wire between two chunks in run: it gets the hidden states one chunk
@@ -318,12 +337,12 @@ func TestSplit(t *testing.T) {
 	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
 		whole := load(t, path, -1, -1)
 		n := whole.NLayers()
+		cuts := splitCuts(n, whole.hp.loopStart, whole.hp.loopEnd, whole.hp.loopCount > 0, 3)
 		want := make([][]float32, len(refs))
 		for i, rc := range refs {
 			want[i] = run(t, []*Chunk{whole}, rc.Tokens, rc.Pass)
 		}
 		whole.Close()
-		cuts := [][2]int{{0, n / 3}, {n / 3, 2 * n / 3}, {2 * n / 3, n}}
 		check := func(from string, parts []*Chunk) {
 			for i, rc := range refs {
 				got := run(t, parts, rc.Tokens, rc.Pass)
@@ -389,12 +408,9 @@ func TestPaged(t *testing.T) {
 		for i, rc := range refs {
 			want[i] = run(t, []*Chunk{whole}, rc.Tokens, min(rc.Pass, slots/K))
 		}
-		loop := whole.hp.loopCount > 0
+		two := splitCuts(n, whole.hp.loopStart, whole.hp.loopEnd, whole.hp.loopCount > 0, 2)
 		whole.Close()
-		cuts := [][][2]int{{{0, n}}, {{0, n / 2}, {n / 2, n}}}
-		if loop {
-			cuts = cuts[:1] // inkling2_loop runs unsplit
-		}
+		cuts := [][][2]int{{{0, n}}, two}
 		for _, cuts := range cuts {
 			var parts []*Chunk
 			for _, r := range cuts {
@@ -600,8 +616,9 @@ func TestBatch(t *testing.T) {
 	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
 		whole := load(t, path, -1, -1)
 		n := whole.NLayers()
+		cuts := splitCuts(n, whole.hp.loopStart, whole.hp.loopEnd, whole.hp.loopCount > 0, 2)
 		whole.Close() // so the model takes the device once
-		parts := []*Chunk{load(t, path, 0, n/2), load(t, path, n/2, n)}
+		parts := []*Chunk{load(t, path, cuts[0][0], cuts[0][1]), load(t, path, cuts[1][0], cuts[1][1])}
 		sessions := func() [][]*Session {
 			ss := make([][]*Session, 2)
 			for j := range ss {

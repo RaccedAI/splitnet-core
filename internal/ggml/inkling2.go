@@ -15,11 +15,24 @@ import "math"
 
 func (hp *hparams) nBlocks() int { return hp.visits() / hp.attnRes }
 
-func (hp *hparams) liveBlocks(layer0 int) int {
+// visitsBefore is how many layer visits run before physical layer layer0. A Mini chunk that starts in the coda
+// has already run the prelude and every core pass.
+func (hp *hparams) visitsBefore(layer0 int) int {
 	if layer0 <= 0 {
 		return 0
 	}
-	return (layer0-1)/hp.attnRes + 1
+	if hp.loopCount == 0 || layer0 <= hp.loopStart {
+		return layer0
+	}
+	return hp.loopStart + hp.loopCount*(hp.loopEnd-hp.loopStart) + (layer0 - hp.loopEnd)
+}
+
+func (hp *hparams) liveBlocks(layer0 int) int {
+	v := hp.visitsBefore(layer0)
+	if v <= 0 {
+		return 0
+	}
+	return (v-1)/hp.attnRes + 1
 }
 
 func (bd *binder) inkling(hp *hparams, il int, L layer, p string) layer {
@@ -64,7 +77,8 @@ func (b *builder) buildInkling2(x tensor) tensor {
 	} else {
 		cur, blocks = b.unpackAttnRes(x)
 	}
-	if hp.loopCount == 0 {
+	holdsCore := hp.loopCount > 0 && c.Layer0 <= hp.loopStart && c.Layer1 >= hp.loopEnd
+	if !holdsCore {
 		for i := range c.layers {
 			cur, blocks = b.inklingLayer(i, cur, blocks, nil)
 		}
@@ -74,10 +88,11 @@ func (b *builder) buildInkling2(x tensor) tensor {
 			cur, blocks = b.inklingLayer(visit, cur, blocks, messages)
 			visit++
 		}
-		for il := 0; il < hp.loopStart; il++ {
+		for il := c.Layer0; il < hp.loopStart; il++ {
 			run(nil)
 		}
 		prelude, preludeBlocks := cur, append([]tensor(nil), blocks...)
+		nCore := hp.loopEnd - hp.loopStart
 		for pass := 0; pass < hp.loopCount; pass++ {
 			var bank []tensor
 			var bankOut tensor
@@ -86,7 +101,7 @@ func (b *builder) buildInkling2(x tensor) tensor {
 				bankOut = cur
 				cur, blocks = prelude, append([]tensor(nil), preludeBlocks...)
 			}
-			for ip := hp.loopStart; ip < hp.loopEnd; ip++ {
+			for i := 0; i < nCore; i++ {
 				var messages tensor
 				if pass > 0 {
 					messages = b.attnResMix(bank, bankOut, c.layers[visit].msgQuery)
@@ -94,7 +109,7 @@ func (b *builder) buildInkling2(x tensor) tensor {
 				run(messages)
 			}
 		}
-		for il := hp.loopEnd; il < hp.nLayer; il++ {
+		for visit < len(c.layers) {
 			run(nil)
 		}
 	}
