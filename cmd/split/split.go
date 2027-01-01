@@ -19,6 +19,7 @@ type config struct {
 	N      int    // number of equal chunks, unless Ranges is set
 	Ranges string // explicit layer ranges, "0:8,8:16,16:24"
 	ID     string // model id written into the chunks; empty: a chunk file's own, else the source dir's name
+	Check  bool   // plan and CheckRange only; write nothing
 }
 
 // run cuts the GGUF model in cfg.Model (a .gguf file, any file of a split one, or a directory gguf.Find resolves) into
@@ -26,8 +27,8 @@ type config struct {
 // each holds model.gguf, a GGUF file of its layer range with the metadata a consumer reads (layer range and model id),
 // plus the config and tokenizer files the model has. It reports each chunk on w, with a status line while its weights
 // are written. Nothing is written when the ranges do not tile the model, or put a qwen4exp model's PLE layer, which
-// reads token ids, outside the first chunk. Cancelling ctx stops the chunk being written too, leaving no partial
-// weights file.
+// reads token ids, outside the first chunk, or cut an inkling2_loop core. -check stops after those checks.
+// Cancelling ctx stops the chunk being written too, leaving no partial weights file.
 func run(ctx context.Context, w io.Writer, cfg config) error {
 	if cfg.Model == "" {
 		return errors.New("-model is required")
@@ -50,6 +51,9 @@ func run(ctx context.Context, w io.Writer, cfg config) error {
 		if err := f.CheckRange(r.a, r.b); err != nil {
 			return err
 		}
+	}
+	if cfg.Check {
+		return nil
 	}
 	src, err := filepath.Abs(filepath.Dir(f.Path))
 	if err != nil {

@@ -94,7 +94,8 @@ On Apple silicon, Inkling-2 attention currently runs on the CPU: ggml 1.2.0
 Metal does not run flash attention with indexed relative bias. Other
 Inkling-2 ops stay on the GPU. llama.cpp on the same ggml does the same.
 Mini splits around the loop core: a chunk that holds any of layers 6–17
-holds all of them. Equal `split -n` ranges that cut the core are refused.
+holds all of them. Equal `split -n` and `run.sh` ranges that cut the core
+are refused.
 
 ## Network overview
 

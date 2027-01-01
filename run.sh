@@ -2,6 +2,7 @@
 # Runs a whole network on this machine: a bridge, N consumers sharing its GPU (equal layer ranges of one GGUF model
 # dir, like split -n), and the OpenAI-compatible server, with the web UI when web/dist is built.
 #   ./run.sh [model dir] [chunks]     defaults: models/Qwen3.5-0.8B-Q4_K_M, 3 (chunks: 1 to the model's layer count)
+# Equal ranges that cut an Inkling-2-Mini loop core are refused, as split -n refuses them.
 # The model dir holds one .gguf file (or the files of a split one) next to the config, tokenizer and chat template
 # files of the original repo, which the server reads.
 # Loopback ports: the bridge on BASE (7100, TCP and UDP), the server on PORT (8080). Logs: logs/$PORT/*.log, so a network on
@@ -50,6 +51,11 @@ else
   CONSUMER_FLAGS="-udp 127.0.0.1:0 $CONSUMER_FLAGS"
 fi
 ./build.sh > /dev/null
+if ! err=$(bin/split -model "$MODEL" -n "$N" -check 2>&1); then
+  echo "$err"
+  case $err in *inkling2_loop\ core*) echo "pass explicit ranges such as 0:6,6:18,18:24" ;; esac
+  exit 1
+fi
 LOGS=logs/$PORT
 mkdir -p "$LOGS" && rm -f "$LOGS"/*.log
 
