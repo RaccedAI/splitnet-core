@@ -8,7 +8,7 @@
 # attention, whose heads are 32 wide) sums in an order that depends on the thread count when a pass has one row.
 #
 #   uv run --with 'tokenizers<1' python3 internal/ggml/testdata/refs.py OUT_DIR [--models DIR] [--bin llama-debug]
-#       [--cuda] [--cpu] [--old] [--only 0.8B,tiny,tiny-merged,35B,tiny-wide,qwen4,tiny-inkling2] [--dump-full DIR]
+#       [--cuda] [--cpu] [--old] [--only 0.8B,tiny,tiny-merged,35B,tiny-wide,qwen4,tiny-inkling2,tiny-inkling2-loop] [--dump-full DIR]
 # --cpu runs llama-debug on the CPU (-ngl 0) without weight repacking (--no-repack) and writes *-cpu.json.
 # Those references must use the ggml the engine links, built with GGML_NATIVE=OFF: llama.cpp's own ggml differs and
 # moves batched CPU logits. Put that library first on the loader path, ahead of llama.cpp's.
@@ -35,6 +35,8 @@ MODELS = {  # name: model file, tokenizer, references
     "qwen4": ("Qwen4-35B-A3B-Q2_K/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf", "Qwen4-35B-A3B-Q2_K/tokenizer-compat/tokenizer.json",
               "llamacpp-qwen4-35b-a3b.json"),
     "tiny-inkling2": ("tiny-inkling2/tiny-inkling2.gguf", "tiny-inkling2/tokenizer.json", "llamacpp-tiny-inkling2.json"),
+    "tiny-inkling2-loop": ("tiny-inkling2-loop/tiny-inkling2-loop.gguf", "tiny-inkling2-loop/tokenizer.json",
+                           "llamacpp-tiny-inkling2-loop.json"),
 }
 # TestIndexerKeys's cases: the tiny model with a budget of 256 positions, where a pick turns on the indexer keys' type
 EXTRA = {"tiny-wide": ["--override-kv", "qwen4exp.attention.indexer.top_k=int:256"]}

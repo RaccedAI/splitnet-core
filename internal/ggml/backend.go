@@ -2,7 +2,7 @@
 
 // Package ggml runs a layer range of a GGUF model on the device ggml picks (Metal, CUDA, else the CPU): Go builds
 // each pass's graph from ggml's ops, and ggml brings the kernels and every quantization format GGUF files use. It
-// runs qwen35 (Qwen3.5 dense), qwen35moe, qwen4exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B) and inkling2, following llama.cpp's
+// runs qwen35 (Qwen3.5 dense), qwen35moe, qwen4exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B), inkling2 and inkling2_loop, following llama.cpp's
 // src/models graphs, and computes them as llama.cpp does, through ggml's scheduler, which lets the backend reorder and
 // fuse ops. Build with -tags ggml; cgo finds ggml through pkg-config (Homebrew's ggml on macOS, a CMake install with
 // -DGGML_CUDA=ON on Linux).

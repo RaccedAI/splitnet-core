@@ -112,7 +112,7 @@ jobs:
             "" \
             "Alpha: commands, protocols and on-disk layout may change." \
             "" \
-            "Models: Qwen3.5-0.8B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling-2-Small." \
+            "Models: Qwen3.5-0.8B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling-2-Small, Inkling-2-Mini." \
             "Hosts: Apple silicon with Metal; Linux amd64 with NVIDIA CUDA." \
             "The consumer needs ggml 1.2.0 on the machine that runs it." \
             "" \

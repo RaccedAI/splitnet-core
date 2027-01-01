@@ -140,10 +140,15 @@ func (c *Chunk) Steer(s wire.Steer) error {
 		if steer == nil {
 			steer = make([][]float32, len(c.layers))
 		}
-		if steer[o.Layer-c.Layer0] == nil {
-			steer[o.Layer-c.Layer0] = make([]float32, E)
+		for i := range c.layers {
+			if c.layers[i].phys != o.Layer {
+				continue
+			}
+			if steer[i] == nil {
+				steer[i] = make([]float32, E)
+			}
+			steer[i][o.Expert] = o.Delta // of two for one expert, the later
 		}
-		steer[o.Layer-c.Layer0][o.Expert] = o.Delta // of two for one expert, the later
 	}
 	switch {
 	case c.paged():
@@ -165,19 +170,32 @@ func (c *Chunk) MoE() wire.MoE {
 	m := wire.MoE{Experts: E, Used: c.hp.nExpertUsed, Paged: c.paged(), Counted: c.count != nil, Bias: c.bias,
 		Passes: c.Stats.Passes, Picks: c.Stats.Picks, Loads: c.Stats.Loads, LoadBytes: c.Stats.LoadBytes, Load: c.Stats.Load, Stop: c.Stats.Stop,
 		Slots: slices.Clone(c.slots), LayerLoads: slices.Clone(c.loaded), Usage: slices.Clone(c.count)}
+	seen := map[int]bool{}
 	for i, off := range c.steer {
+		phys := c.layers[i].phys
+		if seen[phys] {
+			continue
+		}
+		seen[phys] = true
 		for e, d := range off {
 			if d != 0 {
-				m.Offsets = append(m.Offsets, wire.Offset{Layer: c.Layer0 + i, Expert: e, Delta: d})
+				m.Offsets = append(m.Offsets, wire.Offset{Layer: phys, Expert: e, Delta: d})
 			}
 		}
 	}
 	if c.paged() {
 		row := (E + 7) / 8
-		m.Resident = make([]byte, row*len(c.layers))
+		n := c.Layer1 - c.Layer0
+		m.Resident = make([]byte, row*n)
+		filled := make([]bool, n)
 		for i := range c.layers {
+			pi := c.layers[i].phys - c.Layer0
+			if filled[pi] || c.layers[i].page == nil {
+				continue
+			}
+			filled[pi] = true
 			for _, e := range c.layers[i].page.expert {
-				m.Resident[i*row+int(e)/8] |= 1 << (e % 8)
+				m.Resident[pi*row+int(e)/8] |= 1 << (e % 8)
 			}
 		}
 	}
@@ -258,14 +276,20 @@ func (c *Chunk) Slots() int {
 // recorder.
 func (c *Chunk) startPager(o Options) (err error) {
 	E := c.hp.nExpert
+	pages := map[int]*pagedLayer{}
 	for i := range c.layers {
 		if !c.paged() {
 			break
 		}
 		L := &c.layers[i]
+		if p := pages[L.phys]; p != nil { // later visits of a looped layer share its slots
+			L.page = p
+			continue
+		}
 		get := func(name string) tensor { return C.ggml_get_tensor(c.ctx, cstr(name)) }
-		p := &pagedLayer{remap: get(slotsName(c.Layer0 + i)), weights: get(weightsName(c.Layer0 + i)),
-			slot: make([]int32, E), expert: make([]int32, c.slots[i]), used: make([]uint64, c.slots[i])}
+		pi := L.phys - c.Layer0
+		p := &pagedLayer{remap: get(slotsName(L.phys)), weights: get(weightsName(L.phys)),
+			slot: make([]int32, E), expert: make([]int32, c.slots[pi]), used: make([]uint64, c.slots[pi])}
 		for _, w := range []tensor{L.gateExps, L.upExps, L.gateUpExps, L.downExps} {
 			for _, t := range []tensor{w, c.scale[w].a, c.scale[w].b} { // the stack, and its scales that are one an expert
 				if t == nil {
@@ -280,6 +304,7 @@ func (c *Chunk) startPager(o Options) (err error) {
 			p.expert[s], p.slot[s] = int32(s), int32(s)
 		}
 		C.ggml_backend_tensor_set(p.remap, unsafe.Pointer(&p.slot[0]), 0, C.size_t(4*E))
+		pages[L.phys] = p
 		L.page = p
 	}
 	c.maxRows = o.MaxRows
@@ -291,7 +316,7 @@ func (c *Chunk) startPager(o Options) (err error) {
 	}
 	if c.watch = c.paged() || c.rec != nil || o.Watch && E > 0; c.watch {
 		c.handle = cgo.NewHandle(c)
-		c.count, c.loaded = make([]uint64, len(c.layers)*E), make([]int64, len(c.layers))
+		c.count, c.loaded = make([]uint64, (c.Layer1-c.Layer0)*E), make([]int64, c.Layer1-c.Layer0)
 	}
 	return nil
 }
@@ -363,20 +388,21 @@ func (c *Chunk) routed(t tensor) bool {
 	if c.rec != nil {
 		for r := 0; r < rows; r++ {
 			ln, at := c.cur.rowOf(r, rows)
-			c.rec.row(ln.S.id, ln.pos+at, c.Layer0+i, ln.T == 1, c.picks[r*K:(r+1)*K])
+			c.rec.row(ln.S.id, ln.pos+at, c.layers[i].phys, ln.T == 1, c.picks[r*K:(r+1)*K])
 		}
 	}
+	pi := c.layers[i].phys - c.Layer0
 	if p != nil {
 		before := c.pass.Loads
 		if c.pageErr = p.admit(c.picks, &c.pass); c.pageErr != nil {
 			return false
 		}
-		c.loaded[i] += c.pass.Loads - before
+		c.loaded[pi] += c.pass.Loads - before
 	}
 	if E := c.hp.nExpert; c.count != nil { // the picks, while they still name experts
 		for _, e := range c.picks {
 			if uint(e) < uint(E) { // admit checked the ids of a paged layer only, and a panic here would end the process
-				c.count[i*E+int(e)]++
+				c.count[pi*E+int(e)]++
 			}
 		}
 	}

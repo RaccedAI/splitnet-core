@@ -2,8 +2,9 @@
 
 package ggml
 
-// inkling2 (Inkling-2-Small), following llama.cpp's src/models/inkling2.cpp: short convolutions, relative-position
-// bias and attention sinks, no RoPE, AttnRes mixes over depth, SiTU experts with a sigmoid router.
+// inkling2 (Inkling-2-Small) and inkling2_loop (Inkling-2-Mini), following llama.cpp's src/models/inkling2.cpp and
+// inkling2-loop.cpp: short convolutions, relative-position bias and attention sinks, no RoPE, AttnRes mixes over
+// depth, SiTU experts with a sigmoid router, and on Mini a loop core whose later passes mix messages from the last.
 
 /*
 #include "cgo.h"
@@ -12,7 +13,7 @@ import "C"
 
 import "math"
 
-func (hp *hparams) nBlocks() int { return hp.nLayer / hp.attnRes }
+func (hp *hparams) nBlocks() int { return hp.visits() / hp.attnRes }
 
 func (hp *hparams) liveBlocks(layer0 int) int {
 	if layer0 <= 0 {
@@ -43,6 +44,14 @@ func (bd *binder) inkling(hp *hparams, il int, L layer, p string) layer {
 	L.router, L.downExps = get(p+"ffn_gate_inp.weight"), get(p+"ffn_down_exps.weight")
 	L.gateUpExps = get(p + "ffn_gate_up_exps.weight")
 	L.expBias = opt(p + "exp_probs_b.bias")
+	if hp.loopCount > 0 && il >= hp.loopStart && il < hp.loopEnd {
+		L.msgQuery = get(p + "loop_msg_query.weight")
+		for i, name := range []string{"q", "k", "v", "ffn"} {
+			L.ctrlDown[i] = get(p + "loop_" + name + "_ctrl_down.weight")
+			L.ctrlGain[i] = get(p + "loop_" + name + "_ctrl_gain.weight")
+			L.ctrlForget[i] = get(p + "loop_" + name + "_ctrl_forget.weight")
+		}
+	}
 	return L
 }
 
@@ -55,8 +64,39 @@ func (b *builder) buildInkling2(x tensor) tensor {
 	} else {
 		cur, blocks = b.unpackAttnRes(x)
 	}
-	for i := range c.layers {
-		cur, blocks = b.inklingLayer(i, cur, blocks)
+	if hp.loopCount == 0 {
+		for i := range c.layers {
+			cur, blocks = b.inklingLayer(i, cur, blocks, nil)
+		}
+	} else {
+		visit := 0
+		run := func(messages tensor) {
+			cur, blocks = b.inklingLayer(visit, cur, blocks, messages)
+			visit++
+		}
+		for il := 0; il < hp.loopStart; il++ {
+			run(nil)
+		}
+		prelude, preludeBlocks := cur, append([]tensor(nil), blocks...)
+		for pass := 0; pass < hp.loopCount; pass++ {
+			var bank []tensor
+			var bankOut tensor
+			if pass > 0 {
+				bank = append([]tensor(nil), blocks[len(preludeBlocks)+1:]...)
+				bankOut = cur
+				cur, blocks = prelude, append([]tensor(nil), preludeBlocks...)
+			}
+			for ip := hp.loopStart; ip < hp.loopEnd; ip++ {
+				var messages tensor
+				if pass > 0 {
+					messages = b.attnResMix(bank, bankOut, c.layers[visit].msgQuery)
+				}
+				run(messages)
+			}
+		}
+		for il := hp.loopEnd; il < hp.nLayer; il++ {
+			run(nil)
+		}
 	}
 	if b.want == 0 {
 		return nil
@@ -101,9 +141,8 @@ func (b *builder) packAttnRes(cur tensor, blocks []tensor) tensor {
 	return C.ggml_reshape_2d(b.ctx, b.cat(parts, 0), D*i64(1+n), T)
 }
 
-func (b *builder) inklingLayer(i int, cur tensor, blocks []tensor) (tensor, []tensor) {
+func (b *builder) inklingLayer(i int, cur tensor, blocks []tensor, messages tensor) (tensor, []tensor) {
 	L, hp := &b.c.layers[i], &b.c.hp
-	il := b.c.Layer0 + i
 	inpSA := cur
 	qIn, kIn, vIn := cur, cur, cur
 	if L.attnResQ != nil {
@@ -115,14 +154,23 @@ func (b *builder) inklingLayer(i int, cur tensor, blocks []tensor) (tensor, []te
 			kIn, vIn = b.mixQuery(mixed, 1), b.mixQuery(mixed, 2)
 		}
 	}
-	if L.swa {
+	var msgN tensor
+	if messages != nil {
+		msgN = C.ggml_rms_norm(b.ctx, messages, 1e-6)
+		qIn = b.loopControl(qIn, b.mixQuery(messages, 0), b.mixQuery(msgN, 0), L, 0)
+		kIn = b.loopControl(kIn, b.mixQuery(messages, 1), b.mixQuery(msgN, 1), L, 1)
+		vIn = b.loopControl(vIn, b.mixQuery(messages, 2), b.mixQuery(msgN, 2), L, 2)
+	}
+	if L.swa && messages != nil {
+		qIn, kIn, vIn = b.norm(qIn, L.attnNorm), b.norm(kIn, L.attnNorm), b.norm(vIn, L.attnNorm)
+	} else if L.swa {
 		qIn = b.norm(qIn, L.attnNorm)
 		kIn, vIn = qIn, qIn
 	} else {
 		qIn, kIn, vIn = b.norm(qIn, L.qInp), b.norm(kIn, L.kInp), b.norm(vIn, L.vInp)
 	}
 	attn := b.inklingAttn(i, L, qIn, kIn, vIn)
-	if il%hp.attnRes == 0 {
+	if L.phys%hp.attnRes == 0 {
 		blocks = append(blocks, inpSA)
 		cur = attn
 	} else {
@@ -130,10 +178,23 @@ func (b *builder) inklingLayer(i int, cur tensor, blocks []tensor) (tensor, []te
 	}
 	ffnIn := cur
 	h := b.mixQuery(b.attnResMix(blocks, cur, L.ffnResQ), 0)
+	if messages != nil {
+		h = b.loopControl(h, b.mixQuery(messages, 3), b.mixQuery(msgN, 3), L, 3)
+	}
 	h = b.norm(h, L.ffnNorm)
 	h = b.experts(L, h)
 	h = b.shortConv(h, L.ffnConv, nil, i, 2*hp.headDim*hp.nHeadKV+hp.embd)
 	return C.ggml_add(b.ctx, ffnIn, h), blocks
+}
+
+// loopControl mixes a cross-pass message into a looped layer input: (1-forget)*cur + gain*message.
+func (b *builder) loopControl(cur, message, messageNorm tensor, L *layer, ctrl int) tensor {
+	curNorm := C.ggml_rms_norm(b.ctx, cur, 1e-6)
+	gate := C.ggml_concat(b.ctx, curNorm, messageNorm, 0)
+	gate = b.mm(L.ctrlDown[ctrl], gate)
+	gain := C.ggml_tanh(b.ctx, b.mm(L.ctrlGain[ctrl], gate))
+	forget := C.ggml_tanh(b.ctx, b.mm(L.ctrlForget[ctrl], gate))
+	return C.ggml_add(b.ctx, C.ggml_sub(b.ctx, cur, C.ggml_mul(b.ctx, forget, cur)), C.ggml_mul(b.ctx, gain, message))
 }
 
 func (b *builder) inklingAttn(i int, L *layer, qIn, kIn, vIn tensor) tensor {

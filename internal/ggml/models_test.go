@@ -73,6 +73,7 @@ var models = []struct{ name, path, refs, env string }{
 	{"tiny-qwen4exp-merged", "../../models/tiny-qwen4exp-merged/tiny-qwen4exp-merged.gguf", "testdata/llamacpp-tiny-qwen4exp-merged.json", ""},
 	{"tiny-inkling2", "../../models/tiny-inkling2/tiny-inkling2.gguf", "testdata/llamacpp-tiny-inkling2.json", ""},
 	{"tiny-inkling2-split", "../../models/tiny-inkling2-split/tiny-inkling2-00002-of-00002.gguf", "testdata/llamacpp-tiny-inkling2.json", ""},
+	{"tiny-inkling2-loop", "../../models/tiny-inkling2-loop/tiny-inkling2-loop.gguf", "testdata/llamacpp-tiny-inkling2-loop.json", ""},
 	{"Qwen4", "../../models/Qwen4-35B-A3B-Q2_K/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf", "testdata/llamacpp-qwen4-35b-a3b.json", "SPLITMESH_TEST_QWEN4"},
 }
 
@@ -147,6 +148,9 @@ func forModels(t *testing.T, f func(t *testing.T, path string, refs []refCase, t
 			}
 			if strings.Contains(m.path, "inkling2") && strings.Contains(t.Name(), "TestKVType") {
 				t.Skip("inkling2 q8 KV is later work")
+			}
+			if strings.Contains(m.path, "inkling2-loop") && (strings.Contains(t.Name(), "TestSplit") || strings.Contains(t.Name(), "TestBatch") || strings.Contains(t.Name(), "TestEncodings") || strings.Contains(t.Name(), "TestQuiet")) {
+				t.Skip("inkling2_loop runs unsplit")
 			}
 			if m.env != "" && os.Getenv(m.env) == "" {
 				t.Skip("set " + m.env + "=1 to run it")
@@ -385,8 +389,13 @@ func TestPaged(t *testing.T) {
 		for i, rc := range refs {
 			want[i] = run(t, []*Chunk{whole}, rc.Tokens, min(rc.Pass, slots/K))
 		}
+		loop := whole.hp.loopCount > 0
 		whole.Close()
-		for _, cuts := range [][][2]int{{{0, n}}, {{0, n / 2}, {n / 2, n}}} {
+		cuts := [][][2]int{{{0, n}}, {{0, n / 2}, {n / 2, n}}}
+		if loop {
+			cuts = cuts[:1] // inkling2_loop runs unsplit
+		}
+		for _, cuts := range cuts {
 			var parts []*Chunk
 			for _, r := range cuts {
 				all := load(t, path, r[0], r[1]) // for the size of its experts

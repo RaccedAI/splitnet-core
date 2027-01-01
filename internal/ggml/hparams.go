@@ -30,6 +30,9 @@ type hparams struct {
 	qkClip, relClip                       float32
 	logAlpha, situBeta, situLin, logitCap float32
 	swa                                   []bool
+	nVisit                                int // inkling2_loop: layer visits, else nLayer
+	loopStart, loopEnd, loopCount         int
+	gateRank                              int
 	// qwen4exp
 	hc, hcLowRank                                int // hyper-connection streams (0: none) and their low rank
 	ple                                          int // the layer with the PLE n-gram embedding, -1: none
@@ -48,10 +51,10 @@ func (hp *hparams) convDim() int { return 2*hp.sK*hp.hK + hp.sV*hp.hV }
 func readHparams(g *C.struct_gguf_context) (hparams, error) {
 	r := &reader{g: g}
 	r.arch = r.str("general.architecture")
-	if r.err == nil && r.arch != "qwen35" && r.arch != "qwen35moe" && r.arch != "qwen4exp" && r.arch != "inkling2" {
-		return hparams{}, fmt.Errorf("architecture %q: this engine runs qwen35, qwen35moe, qwen4exp and inkling2 only so far", r.arch)
+	if r.err == nil && r.arch != "qwen35" && r.arch != "qwen35moe" && r.arch != "qwen4exp" && r.arch != "inkling2" && r.arch != "inkling2_loop" {
+		return hparams{}, fmt.Errorf("architecture %q: this engine runs qwen35, qwen35moe, qwen4exp, inkling2 and inkling2_loop only so far", r.arch)
 	}
-	if r.arch == "inkling2" {
+	if r.arch == "inkling2" || r.arch == "inkling2_loop" {
 		return readInkling2(r)
 	}
 	hp := hparams{
@@ -139,7 +142,29 @@ func readInkling2(r *reader) (hparams, error) {
 	}
 	hp.recurrent = make([]bool, hp.nLayer)
 	hp.sconvCh = 2*hp.headDim*hp.nHeadKV + 2*hp.embd
+	hp.nVisit = hp.nLayer
+	if r.arch == "inkling2_loop" {
+		hp.loopStart, hp.loopEnd = r.u32("loop.start"), r.u32("loop.end")
+		hp.loopCount, hp.gateRank = r.u32("loop.count"), r.u32("loop.gate_rank")
+		varying := r.boolopt("loop.varying")
+		if r.err != nil {
+			return hparams{}, r.err
+		}
+		if varying || hp.loopCount < 2 || hp.gateRank <= 0 || hp.loopStart <= 0 || hp.loopStart >= hp.loopEnd ||
+			hp.loopEnd > hp.nLayer || hp.loopStart%hp.attnRes != 0 || hp.loopEnd%hp.attnRes != 0 {
+			return hparams{}, fmt.Errorf("unsupported inkling2_loop core [%d,%d) with %d passes, gate rank %d, varying %v",
+				hp.loopStart, hp.loopEnd, hp.loopCount, hp.gateRank, varying)
+		}
+		hp.nVisit = hp.nLayer + (hp.loopCount-1)*(hp.loopEnd-hp.loopStart)
+	}
 	return hp, nil
+}
+
+func (hp *hparams) visits() int {
+	if hp.nVisit > 0 {
+		return hp.nVisit
+	}
+	return hp.nLayer
 }
 
 // reader reads GGUF metadata of the model's architecture, keeping the first error. It checks each value's type first,
@@ -225,6 +250,13 @@ func (r *reader) u32opt(key string) int {
 		return int(C.gguf_get_val_u32(r.g, id))
 	}
 	return 0
+}
+
+func (r *reader) boolopt(key string) bool {
+	if id := r.find(key, C.GGUF_TYPE_BOOL, true); id >= 0 {
+		return bool(C.gguf_get_val_bool(r.g, id))
+	}
+	return false
 }
 
 func (r *reader) f32(key string) float32 {

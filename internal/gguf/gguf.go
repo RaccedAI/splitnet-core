@@ -73,6 +73,7 @@ const (
 	typeUint16 = 2
 	typeUint32 = 4
 	typeInt32  = 5
+	typeBool   = 7
 	typeString = 8
 	typeArray  = 9
 )
@@ -198,9 +199,18 @@ func (f *File) readModel(h *header) error {
 	f.NLayers, f.MTP = blocks-nextn, nextn
 	embd := h.u32(f.Arch + ".embedding_length")
 	f.Hidden = embd * max(1, h.u32(f.Arch+".hyper_connection.count")) // as ggml.Chunk.Hidden computes it
-	if f.Arch == "inkling2" {
+	if f.Arch == "inkling2" || f.Arch == "inkling2_loop" {
+		visits := f.NLayers
+		if f.Arch == "inkling2_loop" {
+			start, end, count := h.u32(f.Arch+".loop.start"), h.u32(f.Arch+".loop.end"), h.u32(f.Arch+".loop.count")
+			varying, _ := h.flag(f.Arch + ".loop.varying")
+			if varying || start <= 0 || start >= end || end > f.NLayers || count < 2 {
+				return fmt.Errorf("%s: unsupported inkling2_loop core [%d,%d) with %d passes, varying %v", f.Path, start, end, count, varying)
+			}
+			visits += (count - 1) * (end - start)
+		}
 		if bs := h.u32(f.Arch + ".attn_res.block_size"); bs > 0 {
-			f.Hidden = embd * (1 + f.NLayers/bs)
+			f.Hidden = embd * (1 + visits/bs)
 		}
 	}
 	f.Context = max(h.u32(f.Arch+".context_length"), 0) // u32 is -1 for a key the file lacks
@@ -224,7 +234,7 @@ func (f *File) readModel(h *header) error {
 			f.Vocab = int(t.dims[1])
 		}
 	}
-	if f.Arch == "inkling2" {
+	if f.Arch == "inkling2" || f.Arch == "inkling2_loop" {
 		unpadded := h.u32(f.Arch + ".vocab_size_unpadded")
 		if unpadded <= 0 {
 			return fmt.Errorf("%s: no %s.vocab_size_unpadded", f.Path, f.Arch)
@@ -285,6 +295,8 @@ func (f *File) CheckRange(l0, l1 int) error {
 		return fmt.Errorf("%s holds layers [%d,%d) of %d only, not [%d,%d)", f.Path, f.Layer0, f.Layer1, f.NLayers, l0, l1)
 	case f.PLE >= l0 && f.PLE < l1 && l0 != 0:
 		return fmt.Errorf("layers [%d,%d) hold the PLE layer %d, which reads token ids: only the first chunk has them", l0, l1, f.PLE)
+	case f.Arch == "inkling2_loop" && (l0 != 0 || l1 != f.NLayers):
+		return fmt.Errorf("inkling2_loop runs unsplit: layers [%d,%d) of %d", l0, l1, f.NLayers)
 	}
 	return nil
 }
@@ -521,6 +533,14 @@ func (h *header) str(key string) string {
 		return string(e.val[8:])
 	}
 	return ""
+}
+
+// flag reads a BOOL entry. ok is false if there is none.
+func (h *header) flag(key string) (v, ok bool) {
+	if e := h.find(key); e != nil && e.typ == typeBool && len(e.val) > 0 {
+		return e.val[0] != 0, true
+	}
+	return false, false
 }
 
 // ints reads an array of INT32 or UINT32, nil if there is none.

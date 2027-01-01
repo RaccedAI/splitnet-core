@@ -33,6 +33,9 @@ type layer struct {
 	kConv, vConv, postConv, ffnConv                  tensor
 	qInp, kInp, vInp, kConvProj, vConvProj           tensor
 	attnResQ, ffnResQ, expBias, ffnNorm              tensor
+	msgQuery                                         tensor      // inkling2_loop: cross-pass message queries, [embd, 4]
+	ctrlDown, ctrlGain, ctrlForget                   [4]tensor   // inkling2_loop: Q, K, V, FFN controllers
+	phys                                             int         // the physical layer this visit reads
 	i                                                int         // the layer's place in its chunk; the MTP head's block comes after the last
 	page                                             *pagedLayer // its routed experts, when only some of them are on the device
 	mtp                                              bool        // the MTP head's block: no layer of the model, so nothing counts or pages its experts
@@ -76,7 +79,7 @@ func (c *Chunk) NLayers() int { return c.hp.nLayer }
 // model with hyper-connections.
 func (c *Chunk) Hidden() int {
 	if c.hp.inkling && c.hp.attnRes > 0 {
-		return c.hp.embd * (1 + c.hp.nLayer/c.hp.attnRes)
+		return c.hp.embd * (1 + c.hp.visits()/c.hp.attnRes)
 	}
 	return c.hp.embd * max(1, c.hp.hc)
 }
@@ -252,11 +255,34 @@ func (c *Chunk) bind(tied bool) error {
 			c.resQ = bd.get("output_res_query.weight")
 		}
 	}
+	phys := make([]layer, 0, c.Layer1-c.Layer0)
 	for il := c.Layer0; il < c.Layer1; il++ {
 		L := bd.layer(&c.hp, il, c.hp.recurrent[il], c.hp.qsa != nil && c.hp.qsa[il], il == c.hp.ple)
+		L.phys = il
+		phys = append(phys, L)
+	}
+	add := func(L layer) {
 		c.addCaches(&L)
 		L.i = len(c.layers)
 		c.layers = append(c.layers, L)
+	}
+	if c.hp.loopCount == 0 {
+		for _, L := range phys {
+			add(L)
+		}
+	} else {
+		start, end := c.hp.loopStart-c.Layer0, c.hp.loopEnd-c.Layer0
+		for _, L := range phys[:start] {
+			add(L)
+		}
+		for pass := 0; pass < c.hp.loopCount; pass++ {
+			for _, L := range phys[start:end] {
+				add(L)
+			}
+		}
+		for _, L := range phys[end:] {
+			add(L)
+		}
 	}
 	if bd.missing != "" {
 		return fmt.Errorf("missing tensor %s", bd.missing)
@@ -264,7 +290,7 @@ func (c *Chunk) bind(tied bool) error {
 	if c.hp.inkling {
 		for i := range c.layers {
 			if b := c.layers[i].expBias; b != nil && int(C.ggml_nelements(b)) != c.hp.nExpert {
-				return fmt.Errorf("blk.%d.exp_probs_b.bias has %d values, want %d", c.Layer0+i, C.ggml_nelements(b), c.hp.nExpert)
+				return fmt.Errorf("blk.%d.exp_probs_b.bias has %d values, want %d", c.layers[i].phys, C.ggml_nelements(b), c.hp.nExpert)
 			}
 		}
 	}
