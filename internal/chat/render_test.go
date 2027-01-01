@@ -83,11 +83,64 @@ func goldenRenders(t *testing.T) map[string]Prompt {
 	return out
 }
 
+func TestInkling2Render(t *testing.T) {
+	tmpl := ParseTemplate("Thinking effort level: <|content_thinking|>")
+	if !tmpl.Inkling2 {
+		t.Fatal("ParseTemplate missed Inkling-2")
+	}
+	got, err := tmpl.Render([]Message{{Role: "user", Content: "Hi"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := tmpl.Generation(true); len(g) != 0 {
+		t.Errorf("generation prompt %q, want empty", g.String())
+	}
+	if sys := got.System(); sys.String() != "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>" {
+		t.Errorf("System() = %q", sys.String())
+	}
+}
+
+func TestInkling2Golden(t *testing.T) {
+	tmpl := Template{Effort: true, Inkling2: true}
+	check := func(name string, msgs []Message, o Options) {
+		t.Helper()
+		p, err := tmpl.Render(msgs, o)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		want, err := os.ReadFile(filepath.Join("testdata", "inkling2_"+name+".golden"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.String(); got != string(want) {
+			t.Errorf("%s:\n got %q\nwant %q", name, got, want)
+		}
+	}
+	for _, c := range goldenCases {
+		if len(c.only) == 0 {
+			check(c.name, c.msgs, c.o)
+		}
+	}
+	check("late_system", []Message{
+		{Role: "user", Content: "Hi"},
+		{Role: "assistant", Content: "Hello", Reasoning: "Plan"},
+		{Role: "system", Content: "Be terse"},
+		{Role: "user", Content: "Bye"},
+	}, Options{Effort: "low"})
+	check("none", []Message{{Role: "user", Content: "Hi"}}, Options{Effort: "none"})
+}
+
 func TestRenderGolden(t *testing.T) {
 	renders := goldenRenders(t)
 	files, _ := filepath.Glob(filepath.Join("testdata", "*.golden"))
-	if len(files) != len(renders) {
-		t.Errorf("%d golden files for %d renders", len(files), len(renders))
+	n := 0
+	for _, f := range files {
+		if !strings.HasPrefix(filepath.Base(f), "inkling2_") {
+			n++
+		}
+	}
+	if n != len(renders) {
+		t.Errorf("%d golden files for %d renders", n, len(renders))
 	}
 	for name, p := range renders {
 		want, err := os.ReadFile(filepath.Join("testdata", name+".golden"))

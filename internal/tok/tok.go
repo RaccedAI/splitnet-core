@@ -38,6 +38,7 @@ type Tokenizer struct {
 	specials []string         // added tokens, longest first (all start with '<')
 	marks    bool             // the pretokenizer counts combining marks as letters, as the model's regex does
 	nfc      bool             // text is put in NFC first, the normalizer of tokenizer.json
+	o200k    bool             // GPT-4o / Inkling-2 pretokenizer: case-split words and 1-3 digit numbers
 	whole    map[string]int32 // ignore_merges (Qwen4): a piece that is a vocab entry is that token; nil: the merges decide
 }
 
@@ -72,7 +73,9 @@ func Load(dir string) (*Tokenizer, error) {
 	if tj.Model.Type != "BPE" {
 		return nil, fmt.Errorf("tokenizer.json: unsupported model type %q", tj.Model.Type)
 	}
-	t := &Tokenizer{merges: map[uint64]merge{}, special: map[string]int32{}, marks: strings.Contains(string(tj.PreTokenizer), `p{M}`)}
+	pre := string(tj.PreTokenizer)
+	t := &Tokenizer{merges: map[uint64]merge{}, special: map[string]int32{}, marks: strings.Contains(pre, `p{M}`),
+		o200k: strings.Contains(pre, `\p{N}{1,3}`)}
 	if n := tj.Normalizer; n != nil {
 		if n.Type != "NFC" {
 			return nil, fmt.Errorf("tokenizer.json: unsupported normalizer %q", n.Type)

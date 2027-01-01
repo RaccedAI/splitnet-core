@@ -259,6 +259,9 @@ func TestFork(t *testing.T) {
 			t.Errorf("%d live sessions after refused forks and a release, not %d", len(c.sessions), n-1)
 		}
 
+		if last := c.NLayers() - 1; c.hp.loopCount > 0 && last >= c.hp.loopStart && last < c.hp.loopEnd {
+			return // the last layer of the tiny loop model sits in the core
+		}
 		l := load(t, path, c.NLayers()-1, c.NLayers())
 		r, x := rand.New(rand.NewPCG(3, 4)), make([]float32, 40*l.Hidden())
 		for i := range x {

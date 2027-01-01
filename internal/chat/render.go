@@ -29,6 +29,9 @@ func (t Template) Render(msgs []Message, o Options) (Prompt, error) {
 	if len(msgs) == 0 {
 		return nil, errors.New("chat: no messages")
 	}
+	if t.Inkling2 {
+		return t.renderInkling2(msgs, o)
+	}
 	if t.Qwen4 {
 		return t.renderQwen4(msgs, o)
 	}
@@ -78,6 +81,9 @@ func (t Template) Render(msgs []Message, o Options) (Prompt, error) {
 // where they start is where the conversation before the new turn ends, which the next request, with this turn in its
 // history, shares.
 func (t Template) Generation(thinking bool) Prompt {
+	if t.Inkling2 {
+		return nil
+	}
 	var p Prompt
 	p.lit("<|im_start|>assistant\n")
 	switch {
@@ -143,6 +149,68 @@ func qwen4Effort(o Options) (string, error) {
 		return "", fmt.Errorf("chat: conflicting thinking settings: enable_thinking %v with reasoning effort %q", o.Thinking, e)
 	}
 	return "", fmt.Errorf("chat: unsupported reasoning effort %q (xhigh, high, low, off)", o.Effort)
+}
+
+func (t Template) renderInkling2(msgs []Message, o Options) (Prompt, error) {
+	effort, err := inklingEffort(o)
+	if err != nil {
+		return nil, err
+	}
+	var p Prompt
+	emitted := false
+	emitEffort := func() {
+		p.lit("<|message_system|><|content_text|>Thinking effort level: " + effort + "<|end_message|>")
+		emitted = true
+	}
+	roleTok := map[string]string{"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>"}
+	for _, m := range msgs {
+		tok, ok := roleTok[m.Role]
+		if !ok {
+			return nil, fmt.Errorf("chat: unexpected message role %q", m.Role)
+		}
+		if !emitted && m.Role != "system" {
+			emitEffort()
+		}
+		if m.Role == "assistant" && m.Reasoning != "" {
+			p.lit(tok + "<|content_thinking|>")
+			p.data(m.Reasoning)
+			p.lit("<|end_message|>")
+		}
+		if m.Content != "" || !(m.Role == "assistant" && m.Reasoning != "") {
+			p.lit(tok + "<|content_text|>")
+			p.data(m.Content)
+			p.lit("<|end_message|>")
+		}
+		if m.Role == "assistant" {
+			p.lit("<|content_model_end_sampling|>")
+		}
+	}
+	if !emitted {
+		emitEffort()
+	}
+	return p, nil
+}
+
+func inklingEffort(o Options) (string, error) {
+	e := o.Effort
+	if e == "" {
+		return "0.9", nil // the jinja's default, whether or not enable_thinking is set
+	}
+	switch strings.TrimSpace(e) {
+	case "none":
+		return "0", nil
+	case "minimal":
+		return "0.1", nil
+	case "low":
+		return "0.2", nil
+	case "medium":
+		return "0.7", nil
+	case "high":
+		return "0.9", nil
+	case "xhigh", "max":
+		return "0.99", nil
+	}
+	return "", fmt.Errorf("chat: unsupported reasoning effort %q (none, minimal, low, medium, high, xhigh, max)", o.Effort)
 }
 
 // effortSentence is the template's reasoning_instructions.

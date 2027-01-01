@@ -30,8 +30,9 @@ writes host and cross-built files under `dist/` for local packaging.
 - ggml: 1.2.0, found by `pkg-config`; the consumer in a release zip needs
   it on the machine that runs the model
 - Hosts: Apple silicon with Metal; Linux amd64 with NVIDIA CUDA; without
-  ggml a consumer can only seed files
-- Models: Qwen3.5-0.8B, Qwen4-35B-A3B, Qwen3.8-Flash-Next
+  ggml a consumer can only seed files. Inkling-2 attention on Apple silicon
+  currently runs on the CPU with ggml 1.2.0.
+- Models: Qwen3.5-0.8B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling-2-Small, Inkling-2-Mini
 - Release zips are darwin/arm64 and linux/amd64
 - `./package.sh` also builds `split` and `pull` for linux/arm64
 - `consumer` is built for the packaging host, because it links that host's ggml

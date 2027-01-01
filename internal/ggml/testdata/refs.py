@@ -1,4 +1,4 @@
-# Remakes the llama.cpp reference logits next to this script (llamacpp*.json, see qwen35_test.go): for each model whose
+# Remakes the llama.cpp reference logits next to this script (llamacpp*.json, see models_test.go): for each model whose
 # file exists it reads the cases (name, tokens, pass) from the committed JSON, decodes the tokens to the prompt text with
 # the model's tokenizer, runs llama-debug on it in passes of <pass> tokens with Metal's and CUDA's fusion of ops off,
 # checks that llama-debug used exactly the stored token ids, and writes llama.cpp's 32 largest last-position logits,
@@ -8,7 +8,7 @@
 # attention, whose heads are 32 wide) sums in an order that depends on the thread count when a pass has one row.
 #
 #   uv run --with 'tokenizers<1' python3 internal/ggml/testdata/refs.py OUT_DIR [--models DIR] [--bin llama-debug]
-#       [--cuda] [--cpu] [--old] [--only 0.8B,tiny,tiny-merged,35B,tiny-wide,qwen4] [--dump-full DIR]
+#       [--cuda] [--cpu] [--old] [--only 0.8B,tiny,tiny-merged,35B,tiny-wide,qwen4,tiny-inkling2,tiny-inkling2-loop] [--dump-full DIR]
 # --cpu runs llama-debug on the CPU (-ngl 0) without weight repacking (--no-repack) and writes *-cpu.json.
 # Those references must use the ggml the engine links, built with GGML_NATIVE=OFF: llama.cpp's own ggml differs and
 # moves batched CPU logits. Put that library first on the loader path, ahead of llama.cpp's.
@@ -34,6 +34,9 @@ MODELS = {  # name: model file, tokenizer, references
     "tiny-wide": ("tiny-qwen4exp/tiny-qwen4exp.gguf", "Qwen3.5-0.8B-Q4_K_M/tokenizer.json", "llamacpp-tiny-qwen4exp-wide.json"),
     "qwen4": ("Qwen4-35B-A3B-Q2_K/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf", "Qwen4-35B-A3B-Q2_K/tokenizer-compat/tokenizer.json",
               "llamacpp-qwen4-35b-a3b.json"),
+    "tiny-inkling2": ("tiny-inkling2/tiny-inkling2.gguf", "tiny-inkling2/tokenizer.json", "llamacpp-tiny-inkling2.json"),
+    "tiny-inkling2-loop": ("tiny-inkling2-loop/tiny-inkling2-loop.gguf", "tiny-inkling2-loop/tokenizer.json",
+                           "llamacpp-tiny-inkling2-loop.json"),
 }
 # TestIndexerKeys's cases: the tiny model with a budget of 256 positions, where a pick turns on the indexer keys' type
 EXTRA = {"tiny-wide": ["--override-kv", "qwen4exp.attention.indexer.top_k=int:256"]}
@@ -147,7 +150,7 @@ for name in a.only.split(","):
             cmd = [a.bin, "-m", model, "-f", prompt_file(d, text), "--no-escape", "--save-logits",
                    "--logits-output-dir", d, *cache, *repack, *EXTRA.get(name, []), "-ngl", ngl, "-t", "4",
                    "-b", str(max(512, len(c["tokens"]))), "-ub", str(c["pass"])]  # -b: the whole prompt
-            r = subprocess.run(cmd, env=fusion_off, capture_output=True, text=True)
+            r = subprocess.run(cmd, env=fusion_off, capture_output=True, text=True, errors="replace")
             if r.returncode:
                 sys.exit(f"{name} {c['name']}: llama-debug failed\n{r.stdout}{r.stderr}")
             ids = list(array.array("i", open(glob.glob(os.path.join(d, "*-tokens.bin"))[0], "rb").read()))

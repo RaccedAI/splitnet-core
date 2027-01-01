@@ -18,6 +18,9 @@ const modelDir = "../../models/Qwen3.5-0.8B-Q4_K_M"
 // qwen4Dir holds Qwen4's tokenizer.json and chat_template.jinja, where pull puts them.
 const qwen4Dir = "../../models/Qwen4-35B-A3B-Q2_K/tokenizer-compat"
 
+// inklingDir holds Inkling-2-Mini's tokenizer.json and chat_template.jinja (Small uses the same vocab).
+const inklingDir = "../../models/Inkling-2-Mini"
+
 // injectionPrompts renders, with every template, a conversation holding typed in every message field, once with the
 // thinking off and once with it on.
 func injectionPrompts(t *testing.T, typed string) map[string]Prompt {
@@ -238,6 +241,37 @@ func TestQwen4Tokens(t *testing.T) {
 	got := ids("\nHi", Options{})
 	if i := slices.Index(got, user); i < 0 || !slices.Equal(got[i:i+3], []int32{user, nl, nl}) {
 		t.Errorf("a text that starts with a line break: %v, want %d %d %d in it", got, user, nl, nl)
+	}
+}
+
+// With Mini's tokenizer and template, a user prompt has the ids HF's tokenizer gives the official jinja.
+func TestInkling2Tokens(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(inklingDir, "tokenizer.json")); err != nil {
+		t.Skip("no tokenizer at " + inklingDir)
+	}
+	tk, err := tok.Load(inklingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl, err := LoadTemplate(inklingDir)
+	if err != nil || !tmpl.Inkling2 {
+		t.Fatalf("LoadTemplate = %+v, %v; want Inkling-2", tmpl, err)
+	}
+	p, err := tmpl.Render([]Message{{Role: "user", Content: "Hi"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.Tokens(tk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int32{200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010, 200000, 200004, 4896, 200010}
+	if !slices.Equal(got, want) {
+		t.Errorf("user prompt ids:\n got %v\nwant %v", got, want)
+	}
+	sys, err := p.System().Tokens(tk)
+	if err != nil || !slices.Equal(sys, want[:12]) {
+		t.Errorf("System ids %v, %v; want the effort turn %v", sys, err, want[:12])
 	}
 }
 

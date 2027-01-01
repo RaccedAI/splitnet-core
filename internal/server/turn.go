@@ -9,8 +9,10 @@ import (
 
 // tokenIDs are the special tokens generation watches for; a missing one is -1.
 type tokenIDs struct {
-	eos      map[int32]bool // config EOS ids plus <|im_end|> and <|endoftext|>
-	thinkEnd int32
+	eos                        map[int32]bool // config EOS ids plus <|im_end|> and <|endoftext|>
+	thinkEnd                   int32
+	inkling                    bool
+	think, text, endMsg, model int32
 }
 
 // specialIDs looks the special tokens up in tk.
@@ -25,10 +27,13 @@ func specialIDs(tk *tok.Tokenizer, eos []int32) tokenIDs {
 	for _, e := range eos {
 		ids.eos[e] = true
 	}
-	for _, s := range []string{"<|im_end|>", "<|endoftext|>"} {
+	for _, s := range []string{"<|im_end|>", "<|endoftext|>", "<|content_model_end_sampling|>"} {
 		if v := id(s); v >= 0 {
 			ids.eos[v] = true
 		}
+	}
+	if ids.think, ids.text, ids.endMsg, ids.model = id("<|content_thinking|>"), id("<|content_text|>"), id("<|end_message|>"), id("<|message_model|>"); ids.think >= 0 && ids.endMsg >= 0 {
+		ids.inkling = true
 	}
 	return ids
 }
@@ -64,7 +69,11 @@ func newTurn(ids *tokenIDs, tk *tok.Tokenizer, p genParams, emit func(string, bo
 	for _, s := range p.stop {
 		hold = max(hold, len(s)-1)
 	}
-	return &turn{ids: ids, dec: tk.NewDecoder(), emit: emit, stop: p.stop, hold: hold, reasoning: p.thinking}
+	reasoning := p.thinking
+	if ids.inkling {
+		reasoning = false // Inkling-2 opens thinking with <|content_thinking|>, which the model emits
+	}
+	return &turn{ids: ids, dec: tk.NewDecoder(), emit: emit, stop: p.stop, hold: hold, reasoning: reasoning}
 }
 
 // add processes one sampled token and reports whether it ended the turn: an EOS token, or the end of a stop string.
@@ -74,6 +83,21 @@ func (t *turn) add(id int32) (ended bool) {
 	case t.ids.eos[id]:
 		t.end()
 		return true
+	case t.ids.inkling && (id == t.ids.model || id == t.ids.think || id == t.ids.text || id == t.ids.endMsg):
+		if rest := t.dec.Flush(); rest != "" {
+			if t.reasoning {
+				t.emit(rest, true)
+			} else {
+				t.content(rest)
+			}
+		}
+		switch id {
+		case t.ids.think:
+			t.reasoning = true
+		case t.ids.text, t.ids.endMsg:
+			t.reasoning = false
+		}
+		return false
 	case t.reasoning && id == t.ids.thinkEnd:
 		if rest := t.dec.Flush(); rest != "" {
 			t.emit(rest, true)

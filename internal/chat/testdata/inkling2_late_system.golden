@@ -1,0 +1,1 @@
+<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|><|content_thinking|>Plan<|end_message|><|message_model|><|content_text|>Hello<|end_message|><|content_model_end_sampling|><|message_system|><|content_text|>Be terse<|end_message|><|message_user|><|content_text|>Bye<|end_message|>

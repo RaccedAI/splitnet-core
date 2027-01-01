@@ -645,8 +645,12 @@ func TestQuiet(t *testing.T) {
 	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
 		c, toks := load(t, path, -1, -1), refs[len(refs)-1].Tokens
 		n := c.NLayers()
+		cuts := [][]int{{0, n}, {0, n - 1, n}}
+		if c.hp.loopCount > 0 { // last layer of the tiny loop model sits in the core
+			cuts = [][]int{{0, n}, {0, c.hp.loopStart, n}}
+		}
 		c.Close()
-		for _, cut := range [][]int{{0, n}, {0, n - 1, n}} {
+		for _, cut := range cuts {
 			var parts []*Chunk
 			for i := range cut[1:] {
 				parts = append(parts, load(t, path, cut[i], cut[i+1]))

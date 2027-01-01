@@ -89,7 +89,7 @@ func (c *Chunk) newState(seats int) (state, error) {
 	layers := c.stateful()
 	n := len(layers)
 	st := state{conv: make([]tensor, n), ssm: make([]tensor, n), open: make([]tensor, n), pk: make([]tensor, n), pv: make([]tensor, n), pgb: make([]tensor, n)}
-	if c.nAttn == n && c.nQSA == 0 {
+	if c.nAttn == n && c.nQSA == 0 && !c.hp.inkling {
 		return st, nil
 	}
 	hp, W := c.hp, i64(c.window)
@@ -102,6 +102,9 @@ func (c *Chunk) newState(seats int) (state, error) {
 	}
 	f32 := func(ne ...C.int64_t) tensor { return typed(C.GGML_TYPE_F32, ne...) }
 	for i, L := range layers {
+		if hp.inkling {
+			st.conv[i] = f32(i64(hp.nConv-1), i64(hp.sconvCh))
+		}
 		if L.recurrent {
 			st.conv[i] = f32(i64(hp.convK-1), i64(hp.convDim()))
 			st.ssm[i] = f32(i64(hp.sV), i64(hp.sV), i64(hp.hV))
@@ -139,7 +142,10 @@ func (st *state) tensors() []tensor {
 	var out []tensor
 	for i := range st.conv {
 		if st.conv[i] != nil {
-			out = append(out, st.conv[i], st.ssm[i])
+			out = append(out, st.conv[i])
+			if st.ssm[i] != nil {
+				out = append(out, st.ssm[i])
+			}
 		}
 	}
 	if st.pleConv != nil {

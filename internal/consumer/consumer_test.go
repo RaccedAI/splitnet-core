@@ -686,6 +686,7 @@ func await(t *testing.T, msgs <-chan *wire.Msg) *wire.Msg {
 // ring plays the bridge of a consumer that is the whole model, so that every session is a ring of one stage.
 type ring struct {
 	t      *testing.T
+	c      *Consumer
 	wc     *wire.Conn
 	msgs   <-chan *wire.Msg
 	window int // what its assignments say the path keeps pending
@@ -693,8 +694,8 @@ type ring struct {
 
 func newRing(t *testing.T, cfg Config) *ring {
 	cfg.Info, cfg.MaxSessions, cfg.MaxPos, cfg.MaxBatch = fakeInfo(0, 24), 8, 1<<16, 8
-	wc, msgs := bridgedWith(t, cfg)
-	return &ring{t, wc, msgs, cfg.Window}
+	c, wc, msgs := bridgedC(t, cfg)
+	return &ring{t, c, wc, msgs, cfg.Window}
 }
 
 // assign makes the stage take a run of the session, and returns its answer.
@@ -874,9 +875,9 @@ func TestFirstStageCut(t *testing.T) {
 // Ending the most recently used session must not let its replacement evict the older, still running session.
 func TestEndHoldsSlotUntilRelease(t *testing.T) {
 	eng := &fakeEngine{gate: make(chan struct{}, 1)}
-	_, wc, msgs := bridgedC(t, Config{Engine: eng, Info: fakeInfo(0, 24), MaxSessions: 2, KeepSessions: 1, MaxPos: 1024})
+	c, wc, msgs := bridgedC(t, Config{Engine: eng, Info: fakeInfo(0, 24), MaxSessions: 2, KeepSessions: 1, MaxPos: 1024})
 	t.Cleanup(func() { close(eng.gate) })
-	r := &ring{t, wc, msgs, 0}
+	r := &ring{t, c, wc, msgs, 0}
 	eng.gate <- struct{}{}
 	r.generate(1, 0, 0, nil, []int32{1, 2}, 1)
 	if a := r.assign(2, 0, 0, nil, 1); a.Err != "" || a.Busy {

@@ -120,7 +120,7 @@ func TestDraftsTogether(t *testing.T) {
 			r.feed(uint64(i+1), 0, 0, p)
 		}
 		waitFor(t, "the first pass", func() bool { return d.entered.Load() == 1 })
-		time.Sleep(20 * time.Millisecond) // the other sessions' first passes queue behind it
+		waitFor(t, "the other sessions' first passes", func() bool { return len(r.c.jobs) == 3 })
 		close(d.gate)
 		got := make([][]int32, len(prompts))
 		for left := len(prompts); left > 0; {

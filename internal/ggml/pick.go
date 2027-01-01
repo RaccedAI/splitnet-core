@@ -22,19 +22,6 @@ func pickRow(logits []float32, resident func(e int) bool, bias float32, off []fl
 		return l
 	}
 	k := len(ids)
-	type cand struct {
-		key, logit float32
-		id         int32
-	}
-	better := func(a, b cand) bool {
-		switch {
-		case a.key != b.key:
-			return a.key > b.key
-		case a.logit != b.logit:
-			return a.logit > b.logit
-		}
-		return a.id < b.id
-	}
 	top := make([]cand, 0, k)
 	best := float32(-math.MaxFloat32) // the largest logit of all, for the weights
 	for e := range logits {
@@ -44,28 +31,18 @@ func pickRow(logits []float32, resident func(e int) bool, bias float32, off []fl
 		if bias != 0 && resident(e) {
 			c.key += bias
 		}
-		if len(top) == k && !better(c, top[k-1]) {
-			continue
-		}
-		if len(top) < k {
-			top = append(top, c)
-		} else {
-			top[k-1] = c
-		}
-		for i := len(top) - 1; i > 0 && better(top[i], top[i-1]); i-- {
-			top[i], top[i-1] = top[i-1], top[i]
-		}
+		top = insertTop(top, c, k)
 	}
 	// by their own logit now: the bias chooses the experts, not their order or weights
 	for i := 1; i < len(top); i++ {
-		for j := i; j > 0 && (top[j].logit > top[j-1].logit || top[j].logit == top[j-1].logit && top[j].id < top[j-1].id); j-- {
+		for j := i; j > 0 && (top[j].tie > top[j-1].tie || top[j].tie == top[j-1].tie && top[j].id < top[j-1].id); j-- {
 			top[j], top[j-1] = top[j-1], top[j]
 		}
 	}
 	var sum float64
 	for i, c := range top {
 		ids[i] = c.id
-		p := math.Exp(float64(c.logit - best))
+		p := math.Exp(float64(c.tie - best))
 		w[i] = float32(p) // for now: its share of the whole softmax, times that softmax's sum
 		sum += p
 	}
@@ -88,4 +65,78 @@ func pickRow(logits []float32, resident func(e int) bool, bias float32, off []fl
 	for i := range top {
 		w[i] = float32(float64(w[i]) / div * float64(scale))
 	}
+}
+
+func sigmoid32(x float32) float32 {
+	return float32(1 / (1 + math.Exp(-float64(x))))
+}
+
+// pickRowSigmoid is pickRow for Inkling-2's sigmoid router: selection uses sigmoid plus the model's expert bias, and
+// the host bias leans in log-probability space, as Qwen's does on logits. A short expBias is ignored past its end.
+func pickRowSigmoid(logits []float32, resident func(e int) bool, bias float32, off []float32, scale float32, ids []int32, w []float32, expBias []float32) {
+	k := len(ids)
+	top := make([]cand, 0, k)
+	for e, l := range logits {
+		if off != nil {
+			l += off[e]
+		}
+		p := float32(0)
+		if l == l {
+			p = sigmoid32(l)
+		}
+		sel := p
+		if expBias != nil && e < len(expBias) {
+			sel += expBias[e]
+		}
+		key := sel
+		if bias != 0 && resident(e) && sel > 0 {
+			// -expert-bias is a log-probability nudge: a resident is picked in place of another when its score is
+			// at least exp(-bias) of the other's, as SetExpertBias documents. Adding bias to the sigmoid itself
+			// would pin every pick to whatever is already on the GPU.
+			key = sel * float32(math.Exp(float64(bias)))
+		}
+		top = insertTop(top, cand{key, p, int32(e)}, k)
+	}
+	var sum float64
+	for i, c := range top {
+		ids[i], w[i] = c.id, c.tie
+		sum += float64(c.tie)
+	}
+	sum += 1e-20 // llama.cpp inkling2: weights / (sum + 1e-20)
+	if scale == 0 {
+		scale = 1
+	}
+	for i := range top {
+		w[i] = float32(float64(w[i]) / sum * float64(scale))
+	}
+}
+
+type cand struct {
+	key, tie float32
+	id       int32
+}
+
+func better(a, b cand) bool {
+	switch {
+	case a.key != b.key:
+		return a.key > b.key
+	case a.tie != b.tie:
+		return a.tie > b.tie
+	}
+	return a.id < b.id
+}
+
+func insertTop(top []cand, c cand, k int) []cand {
+	if len(top) == k && !better(c, top[k-1]) {
+		return top
+	}
+	if len(top) < k {
+		top = append(top, c)
+	} else {
+		top[k-1] = c
+	}
+	for i := len(top) - 1; i > 0 && better(top[i], top[i-1]); i-- {
+		top[i], top[i-1] = top[i-1], top[i]
+	}
+	return top
 }

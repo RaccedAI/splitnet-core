@@ -112,3 +112,30 @@ func TestPickRowSteered(t *testing.T) {
 		}
 	}
 }
+
+func TestPickRowSigmoid(t *testing.T) {
+	logits := []float32{1, 3, 2, 0}
+	ids, w := make([]int32, 2), make([]float32, 2)
+	pickRowSigmoid(logits, func(int) bool { return false }, 0, nil, 0, ids, w, nil)
+	if !reflect.DeepEqual(ids, []int32{1, 2}) {
+		t.Fatalf("picked %v, want [1 2]", ids)
+	}
+	p1, p2 := float64(sigmoid32(3)), float64(sigmoid32(2))
+	if math.Abs(float64(w[0])-p1/(p1+p2)) > 1e-6 || math.Abs(float64(w[1])-p2/(p1+p2)) > 1e-6 {
+		t.Errorf("weights %v", w)
+	}
+	// A short expert bias must not panic, and a bias of 1 is a mild resident nudge: a resident at 0.1 does not
+	// pass a non-resident at 0.9, while a huge bias still picks only what is there.
+	short := []float32{0.01}
+	pickRowSigmoid(logits, func(int) bool { return false }, 0, nil, 0, ids, w, short)
+	residentLow := []float32{-2.2, 2.2} // sigmoid ~0.1 and ~0.9
+	on0 := func(e int) bool { return e == 0 }
+	pickRowSigmoid(residentLow, on0, 1, nil, 0, ids[:1], w[:1], nil)
+	if ids[0] != 1 {
+		t.Errorf("bias 1 picked resident %d over a much stronger non-resident", ids[0])
+	}
+	pickRowSigmoid(residentLow, on0, 100, nil, 0, ids[:1], w[:1], nil)
+	if ids[0] != 0 {
+		t.Errorf("bias 100 picked %d, want the resident", ids[0])
+	}
+}

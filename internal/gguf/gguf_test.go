@@ -10,9 +10,11 @@ import (
 
 // The random tiny qwen4exp of internal/ggml/testdata/tiny_qwen4exp.py and its split copy (see internal/ggml's tests).
 const (
-	dense     = "../../models/Qwen3.5-0.8B-Q4_K_M/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
-	tiny      = "../../models/tiny-qwen4exp/tiny-qwen4exp.gguf"
-	tinySplit = "../../models/tiny-qwen4exp-split/tiny-qwen4exp-00003-of-00004.gguf"
+	dense       = "../../models/Qwen3.5-0.8B-Q4_K_M/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf"
+	tiny        = "../../models/tiny-qwen4exp/tiny-qwen4exp.gguf"
+	tinySplit   = "../../models/tiny-qwen4exp-split/tiny-qwen4exp-00003-of-00004.gguf"
+	tinyInk     = "../../models/tiny-inkling2/tiny-inkling2.gguf"
+	tinyInkLoop = "../../models/tiny-inkling2-loop/tiny-inkling2-loop.gguf"
 )
 
 // TestChunk writes three chunk files of the tiny model and reads them back: each holds the tensors Keep picks for its
@@ -94,6 +96,49 @@ func TestChunk(t *testing.T) {
 	}
 }
 
+func TestInkling2Open(t *testing.T) {
+	if _, err := os.Stat(tinyInk); err != nil {
+		t.Skip("needs " + tinyInk)
+	}
+	f, err := Open(tinyInk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.Arch != "inkling2" || f.NLayers != 6 || f.Hidden != 64*3 || f.Vocab != 280 || f.Experts != 8 || f.ExpertsUsed != 2 {
+		t.Fatalf("read arch %s layers %d hidden %d vocab %d experts %d/%d", f.Arch, f.NLayers, f.Hidden, f.Vocab, f.Experts, f.ExpertsUsed)
+	}
+}
+
+func TestInkling2LoopOpen(t *testing.T) {
+	if _, err := os.Stat(tinyInkLoop); err != nil {
+		t.Skip("needs " + tinyInkLoop)
+	}
+	f, err := Open(tinyInkLoop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.Arch != "inkling2_loop" || f.NLayers != 6 || f.Hidden != 64*4 || f.Vocab != 280 || f.Experts != 8 || f.ExpertsUsed != 2 {
+		t.Fatalf("read arch %s layers %d hidden %d vocab %d experts %d/%d", f.Arch, f.NLayers, f.Hidden, f.Vocab, f.Experts, f.ExpertsUsed)
+	}
+	if err := f.CheckRange(0, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.CheckRange(3, 6); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.CheckRange(0, 4); err == nil {
+		t.Error("a range that splits the inkling2_loop core was accepted")
+	}
+	if err := f.CheckRange(3, 5); err == nil {
+		t.Error("a partial inkling2_loop core was accepted")
+	}
+	if err := f.CheckRange(0, 6); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestTruncated checks that a cut-off file is an error, not a panic.
 func TestTruncated(t *testing.T) {
 	b, err := os.ReadFile(tiny)
@@ -158,6 +203,8 @@ func TestKeepScales(t *testing.T) {
 		{"blk.3.ffn_gate_exps.scale", 2, 5, true}, {"blk.3.ffn_gate_exps.input_scale", 2, 5, true}, {"blk.3.ffn_gate_exps.scale", 5, 8, false},
 		{"output.scale", 5, 8, true}, {"output.input_scale", 0, 5, false}, {"token_embd.scale", 0, 2, true}, {"token_embd.scale", 2, 8, false},
 		{"output_hc_down.scale", 5, 8, true}, {"per_layer_token_embd.scale", 0, 2, true}, {"per_layer_token_embd.scale", 2, 8, false},
+		{"token_embd_norm.weight", 0, 2, true}, {"token_embd_norm.weight", 2, 8, false},
+		{"output_res_query.weight", 5, 8, true}, {"output_res_query.weight", 0, 5, false},
 	} {
 		if got := Keep(c.name, c.l0, c.l1, 8, false, 1); got != c.want {
 			t.Errorf("layers [%d,%d) keep %s: %v, want %v", c.l0, c.l1, c.name, got, c.want)

@@ -17,6 +17,25 @@ func TestLoadTemplate(t *testing.T) {
 			}
 		})
 	}
+	t.Run("inkling2", func(t *testing.T) {
+		dir := "../../models/Inkling-2-Mini"
+		if _, err := os.Stat(filepath.Join(dir, "chat_template.jinja")); err != nil {
+			t.Skip("no chat template at " + dir)
+		}
+		want := Template{Effort: true, Inkling2: true}
+		if got, err := LoadTemplate(dir); err != nil || got != want {
+			t.Errorf("LoadTemplate = %+v, %v; want %+v", got, err, want)
+		}
+	})
+}
+
+func TestParseTemplateInkling2(t *testing.T) {
+	if got := ParseTemplate("Thinking effort level:"); !got.Inkling2 {
+		t.Errorf("Inkling-2 template missed: %+v", got)
+	}
+	if got := ParseTemplate("<|content_thinking|>"); got.Inkling2 {
+		t.Errorf("<|content_thinking|> alone counted as Inkling-2: %+v", got)
+	}
 }
 
 // Without chat_template.jinja the template comes from tokenizer_config.json, as HF reads it. A file name with a "/"

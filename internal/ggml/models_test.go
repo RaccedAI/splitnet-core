@@ -71,6 +71,9 @@ var models = []struct{ name, path, refs, env string }{
 	{"tiny-qwen4exp", "../../models/tiny-qwen4exp/tiny-qwen4exp.gguf", "testdata/llamacpp-tiny-qwen4exp.json", ""},
 	{"tiny-qwen4exp-split", "../../models/tiny-qwen4exp-split/tiny-qwen4exp-00002-of-00004.gguf", "testdata/llamacpp-tiny-qwen4exp.json", ""},
 	{"tiny-qwen4exp-merged", "../../models/tiny-qwen4exp-merged/tiny-qwen4exp-merged.gguf", "testdata/llamacpp-tiny-qwen4exp-merged.json", ""},
+	{"tiny-inkling2", "../../models/tiny-inkling2/tiny-inkling2.gguf", "testdata/llamacpp-tiny-inkling2.json", ""},
+	{"tiny-inkling2-split", "../../models/tiny-inkling2-split/tiny-inkling2-00002-of-00002.gguf", "testdata/llamacpp-tiny-inkling2.json", ""},
+	{"tiny-inkling2-loop", "../../models/tiny-inkling2-loop/tiny-inkling2-loop.gguf", "testdata/llamacpp-tiny-inkling2-loop.json", ""},
 	{"Qwen4", "../../models/Qwen4-35B-A3B-Q2_K/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf", "testdata/llamacpp-qwen4-35b-a3b.json", "SPLITMESH_TEST_QWEN4"},
 }
 
@@ -140,6 +143,12 @@ func forModels(t *testing.T, f func(t *testing.T, path string, refs []refCase, t
 	}
 	for _, m := range models {
 		t.Run(m.name, func(t *testing.T) {
+			if strings.Contains(m.path, "inkling2") && (strings.HasPrefix(t.Name(), "TestWindow") || strings.Contains(t.Name(), "Window")) {
+				t.Skip("inkling2 keeps no pending rows in base support")
+			}
+			if strings.Contains(m.path, "inkling2") && strings.Contains(t.Name(), "TestKVType") {
+				t.Skip("inkling2 q8 KV is later work")
+			}
 			if m.env != "" && os.Getenv(m.env) == "" {
 				t.Skip("set " + m.env + "=1 to run it")
 			}
@@ -166,6 +175,28 @@ func load(t *testing.T, path string, l0, l1 int) *Chunk {
 	}
 	t.Cleanup(c.Close)
 	return c
+}
+
+// splitCuts is parts contiguous ranges of n layers. Equal cuts, unless loop is set: then [loopStart, loopEnd) stays
+// on one chunk, and a model with no coda splits the prelude so three ranges still tile it.
+func splitCuts(n, loopStart, loopEnd int, loop bool, parts int) [][2]int {
+	if !loop {
+		cuts := make([][2]int, parts)
+		for i := 0; i < parts; i++ {
+			cuts[i] = [2]int{i * n / parts, (i + 1) * n / parts}
+		}
+		return cuts
+	}
+	switch parts {
+	case 2:
+		return [][2]int{{0, loopStart}, {loopStart, n}}
+	case 3:
+		if loopEnd < n {
+			return [][2]int{{0, loopStart}, {loopStart, loopEnd}, {loopEnd, n}}
+		}
+		return [][2]int{{0, max(1, loopStart/2)}, {max(1, loopStart/2), loopStart}, {loopStart, n}}
+	}
+	return [][2]int{{0, n}}
 }
 
 // between, when a test sets it, stands for the wire between two chunks in run: it gets the hidden states one chunk
@@ -306,12 +337,12 @@ func TestSplit(t *testing.T) {
 	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
 		whole := load(t, path, -1, -1)
 		n := whole.NLayers()
+		cuts := splitCuts(n, whole.hp.loopStart, whole.hp.loopEnd, whole.hp.loopCount > 0, 3)
 		want := make([][]float32, len(refs))
 		for i, rc := range refs {
 			want[i] = run(t, []*Chunk{whole}, rc.Tokens, rc.Pass)
 		}
 		whole.Close()
-		cuts := [][2]int{{0, n / 3}, {n / 3, 2 * n / 3}, {2 * n / 3, n}}
 		check := func(from string, parts []*Chunk) {
 			for i, rc := range refs {
 				got := run(t, parts, rc.Tokens, rc.Pass)
@@ -377,8 +408,10 @@ func TestPaged(t *testing.T) {
 		for i, rc := range refs {
 			want[i] = run(t, []*Chunk{whole}, rc.Tokens, min(rc.Pass, slots/K))
 		}
+		two := splitCuts(n, whole.hp.loopStart, whole.hp.loopEnd, whole.hp.loopCount > 0, 2)
 		whole.Close()
-		for _, cuts := range [][][2]int{{{0, n}}, {{0, n / 2}, {n / 2, n}}} {
+		cuts := [][][2]int{{{0, n}}, two}
+		for _, cuts := range cuts {
 			var parts []*Chunk
 			for _, r := range cuts {
 				all := load(t, path, r[0], r[1]) // for the size of its experts
@@ -583,8 +616,9 @@ func TestBatch(t *testing.T) {
 	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
 		whole := load(t, path, -1, -1)
 		n := whole.NLayers()
+		cuts := splitCuts(n, whole.hp.loopStart, whole.hp.loopEnd, whole.hp.loopCount > 0, 2)
 		whole.Close() // so the model takes the device once
-		parts := []*Chunk{load(t, path, 0, n/2), load(t, path, n/2, n)}
+		parts := []*Chunk{load(t, path, cuts[0][0], cuts[0][1]), load(t, path, cuts[1][0], cuts[1][1])}
 		sessions := func() [][]*Session {
 			ss := make([][]*Session, 2)
 			for j := range ss {
@@ -764,7 +798,7 @@ func TestMarkRewind(t *testing.T) {
 		s := session()
 		feed(s, toks[:m])
 		mk := mark(t, s)
-		if (c.nAttn < len(c.layers)) != (mk.Bytes() > 0) {
+		if (c.nAttn < len(c.layers) || c.hp.inkling) != (mk.Bytes() > 0) {
 			t.Fatalf("a mark of %d bytes, with %d of %d layers attention", mk.Bytes(), c.nAttn, len(c.layers))
 		}
 		a := feed(s, toks[m:n])
@@ -1176,7 +1210,10 @@ func TestInnerMark(t *testing.T) {
 			state := func(st *state, s *Session) (out []float32) {
 				for i := range st.conv {
 					if st.conv[i] != nil {
-						out = append(append(out, getOutput[float32](st.conv[i])...), getOutput[float32](st.ssm[i])...)
+						out = append(out, getOutput[float32](st.conv[i])...)
+						if st.ssm[i] != nil { // inkling2 keeps short-conv history and no gated-delta-net state
+							out = append(out, getOutput[float32](st.ssm[i])...)
+						}
 					}
 					switch d := c.hp.idxDim; {
 					case st.open[i] == nil:

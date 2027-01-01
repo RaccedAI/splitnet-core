@@ -107,9 +107,9 @@ func TestPrefixAndCopies(t *testing.T) {
 // A copy counts as a session more: at MaxSessions the stage is Busy. Kept sessions make room for it in the memory
 // budget, but never its source: a copy that only the source's room would fit is refused, and the source stays.
 func TestCopyLimits(t *testing.T) {
-	wc, msgs := bridgedWith(t, Config{Engine: &fakeEngine{memory: true}, Info: fakeInfo(0, 24), MaxSessions: 2, MaxPos: 1 << 16,
+	c, wc, msgs := bridgedC(t, Config{Engine: &fakeEngine{memory: true}, Info: fakeInfo(0, 24), MaxSessions: 2, MaxPos: 1 << 16,
 		MaxBatch: 8, KeepSessions: 4, MaxKVBytes: 25})
-	r := &ring{t, wc, msgs, 0}
+	r := &ring{t, c, wc, msgs, 0}
 	prompt := []int32{3, 1, 4, 1, 5, 9, 2, 6, 5, 3}
 	r.runAs(wire.Assign{Session: 1, Prefix: 6}, prompt, 3)
 	r.runAs(wire.Assign{Session: 2}, prompt[:9], 3)

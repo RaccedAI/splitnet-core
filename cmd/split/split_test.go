@@ -20,10 +20,18 @@ import (
 const tinyLayers = 6
 
 var tiny = filepath.Join("..", "..", "models", "tiny-qwen4exp")
+var tinyLoop = filepath.Join("..", "..", "models", "tiny-inkling2-loop")
 
 func needTiny(t *testing.T) {
 	t.Helper()
 	if _, err := os.Stat(filepath.Join(tiny, "tiny-qwen4exp.gguf")); err != nil {
+		t.Skipf("model not present: %v", err)
+	}
+}
+
+func needTinyLoop(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(tinyLoop, "tiny-inkling2-loop.gguf")); err != nil {
 		t.Skipf("model not present: %v", err)
 	}
 }
@@ -167,6 +175,43 @@ func TestSplitGGUF(t *testing.T) {
 	}
 	if _, err := os.Stat(bad); err == nil {
 		t.Error("the output dir was created")
+	}
+}
+
+// Equal thirds of the tiny loop model cut its core [3,6). Those ranges are refused before anything is written;
+// prelude plus whole core, 0:3,3:6, is accepted. -check does the same checks and writes nothing.
+func TestSplitInkling2Loop(t *testing.T) {
+	needTinyLoop(t)
+	out := filepath.Join(t.TempDir(), "chunks")
+	if err := run(context.Background(), io.Discard, config{Model: tinyLoop, Out: out, N: 3}); err == nil || !strings.Contains(err.Error(), "core") {
+		t.Fatalf("run -n 3: %v, want a core error", err)
+	}
+	if _, err := os.Stat(out); err == nil {
+		t.Fatal("the output dir was created")
+	}
+	checkOut := filepath.Join(t.TempDir(), "chunks")
+	if err := run(context.Background(), io.Discard, config{Model: tinyLoop, Out: checkOut, N: 3, Check: true}); err == nil || !strings.Contains(err.Error(), "core") {
+		t.Fatalf("run -n 3 -check: %v, want a core error", err)
+	}
+	if _, err := os.Stat(checkOut); err == nil {
+		t.Fatal("-check created the output dir")
+	}
+	ok := t.TempDir()
+	if err := run(context.Background(), io.Discard, config{Model: tinyLoop, Out: ok, Ranges: "0:3,3:6", Check: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(context.Background(), io.Discard, config{Model: tinyLoop, Out: ok, Ranges: "0:3,3:6"}); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range []layerRange{{0, 3}, {3, 6}} {
+		f, err := gguf.Open(filepath.Join(ok, fmt.Sprintf("chunk%d", i+1), "model.gguf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.Layer0 != r.a || f.Layer1 != r.b {
+			t.Errorf("chunk%d holds layers [%d,%d), want [%d,%d)", i+1, f.Layer0, f.Layer1, r.a, r.b)
+		}
+		f.Close()
 	}
 }
 

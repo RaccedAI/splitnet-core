@@ -27,9 +27,18 @@ type layer struct {
 	ple                        *pleWeights
 	qsa                        bool // qwen4exp: sparse attention, with the indexer's projections and norms below
 	idxQ, idxK, idxQN, idxKN   tensor
-	i                          int         // the layer's place in its chunk; the MTP head's block comes after the last
-	page                       *pagedLayer // its routed experts, when only some of them are on the device
-	mtp                        bool        // the MTP head's block: no layer of the model, so nothing counts or pages its experts
+	// inkling2
+	swa                                              bool
+	attnGate, qClip, sinkProj, rel, relBias, relClip tensor
+	kConv, vConv, postConv, ffnConv                  tensor
+	qInp, kInp, vInp, kConvProj, vConvProj           tensor
+	attnResQ, ffnResQ, expBias, ffnNorm              tensor
+	msgQuery                                         tensor      // inkling2_loop: cross-pass message queries, [embd, 4]
+	ctrlDown, ctrlGain, ctrlForget                   [4]tensor   // inkling2_loop: Q, K, V, FFN controllers
+	phys                                             int         // the physical layer this visit reads
+	i                                                int         // the layer's place in its chunk; the MTP head's block comes after the last
+	page                                             *pagedLayer // its routed experts, when only some of them are on the device
+	mtp                                              bool        // the MTP head's block: no layer of the model, so nothing counts or pages its experts
 }
 
 // Chunk is layers [Layer0, Layer1) of a GGUF model with their weights on the device, plus the token embedding on the
@@ -41,6 +50,7 @@ type Chunk struct {
 	buf            C.ggml_backend_buffer_t
 	embed, norm    tensor
 	output         tensor
+	tokNorm, resQ  tensor     // inkling2: embedding RMSNorm and the output AttnRes query
 	hcHead         hcMixer    // qwen4exp: the final stream mixer, in place of the output norm
 	ple            *hostTable // qwen4exp: the n-gram embedding table, on the host of the chunk with the PLE layer
 	layers         []layer
@@ -67,7 +77,12 @@ func (c *Chunk) NLayers() int { return c.hp.nLayer }
 
 // Hidden is the width of a token's hidden state between chunks: the embedding size, times the stream count for a
 // model with hyper-connections.
-func (c *Chunk) Hidden() int    { return c.hp.embd * max(1, c.hp.hc) }
+func (c *Chunk) Hidden() int {
+	if c.hp.inkling && c.hp.attnRes > 0 {
+		return c.hp.embd * (1 + c.hp.visits()/c.hp.attnRes)
+	}
+	return c.hp.embd * max(1, c.hp.hc)
+}
 func (c *Chunk) Vocab() int     { return c.hp.vocab }
 func (c *Chunk) HasEmbed() bool { return c.Layer0 == 0 }
 func (c *Chunk) HasHead() bool  { return c.Layer1 == c.hp.nLayer }
@@ -165,6 +180,9 @@ func (bd *binder) layer(hp *hparams, il int, recurrent, qsa, ple bool) layer {
 	get, opt := bd.get, bd.opt
 	p := fmt.Sprintf("blk.%d.", il)
 	L := layer{recurrent: recurrent}
+	if hp.inkling {
+		return bd.inkling(hp, il, L, p)
+	}
 	if hp.hc > 0 {
 		L.hcAttn, L.hcFFN = bd.layerMixer(p+"hc_attn"), bd.layerMixer(p+"hc_ffn")
 	} else {
@@ -220,6 +238,9 @@ func (c *Chunk) bind(tied bool) error {
 	if c.HasEmbed() || (tied && c.HasHead()) {
 		c.embed = bd.get("token_embd.weight")
 	}
+	if c.HasEmbed() && c.hp.inkling {
+		c.tokNorm = bd.get("token_embd_norm.weight")
+	}
 	if c.HasHead() {
 		c.output = c.embed
 		if !tied {
@@ -230,15 +251,49 @@ func (c *Chunk) bind(tied bool) error {
 		} else {
 			c.norm = bd.get("output_norm.weight")
 		}
+		if c.hp.inkling {
+			c.resQ = bd.get("output_res_query.weight")
+		}
 	}
+	phys := make([]layer, 0, c.Layer1-c.Layer0)
 	for il := c.Layer0; il < c.Layer1; il++ {
 		L := bd.layer(&c.hp, il, c.hp.recurrent[il], c.hp.qsa != nil && c.hp.qsa[il], il == c.hp.ple)
+		L.phys = il
+		phys = append(phys, L)
+	}
+	add := func(L layer) {
 		c.addCaches(&L)
 		L.i = len(c.layers)
 		c.layers = append(c.layers, L)
 	}
+	core0, core1 := max(c.hp.loopStart, c.Layer0), min(c.hp.loopEnd, c.Layer1)
+	if c.hp.loopCount == 0 || core0 >= core1 {
+		for _, L := range phys {
+			add(L)
+		}
+	} else {
+		start, end := core0-c.Layer0, core1-c.Layer0
+		for _, L := range phys[:start] {
+			add(L)
+		}
+		for pass := 0; pass < c.hp.loopCount; pass++ {
+			for _, L := range phys[start:end] {
+				add(L)
+			}
+		}
+		for _, L := range phys[end:] {
+			add(L)
+		}
+	}
 	if bd.missing != "" {
 		return fmt.Errorf("missing tensor %s", bd.missing)
+	}
+	if c.hp.inkling {
+		for i := range c.layers {
+			if b := c.layers[i].expBias; b != nil && int(C.ggml_nelements(b)) != c.hp.nExpert {
+				return fmt.Errorf("blk.%d.exp_probs_b.bias has %d values, want %d", c.layers[i].phys, C.ggml_nelements(b), c.hp.nExpert)
+			}
+		}
 	}
 	return c.bindScales(c.ctx)
 }
