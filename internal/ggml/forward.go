@@ -374,7 +374,7 @@ func (c *Chunk) kvLen(s *Session, n int) int {
 // forwardInParts runs a step of more tokens than a pass carries as passes of at most m, one after another; the one
 // that reaches the step's mark takes it.
 func (c *Chunk) forwardInParts(st Step, m int) ([]Result, error) {
-	h, out := c.Hidden(), Result{}
+	h, out := c.Hop(), Result{}
 	for i := 0; i < st.T; i += m {
 		j := min(i+m, st.T)
 		part := Step{S: st.S, T: j - i, Head: st.Head && j == st.T, TopK: st.TopK, MaxID: st.MaxID, Quiet: st.Quiet || st.Head && j < st.T}

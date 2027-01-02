@@ -9,7 +9,7 @@ import (
 
 func loadDraft(t *testing.T, path, dspark string, l0, l1, w int, taps []int) *Chunk {
 	t.Helper()
-	c, err := Load(path, Options{Layer0: l0, Layer1: l1, MaxPos: 4096, Window: w, MTP: dspark, Taps: taps})
+	c, err := Load(path, Options{Layer0: l0, Layer1: l1, MaxPos: 4096, MaxRows: 4, Window: w, MTP: dspark, Taps: taps})
 	if err != nil {
 		t.Fatal(err)
 	}
