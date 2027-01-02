@@ -282,7 +282,7 @@ func (f *File) Close() {
 }
 
 // Keep reports whether tensor name belongs to the chunk of layers [l0, l1) of an nlayers-layer model: the layers' own
-// tensors, the token embedding on the first chunk (and on the last when the head is tied to it), the head on the last,
+// tensors, the token embedding on the first chunk and on the last (DSpark borrows it on the head), the head on the last,
 // and the PLE n-gram table on the chunk with the PLE layer (ple, -1 for none). A weight's scales, which an NVFP4
 // conversion may carry beside it as <name>.scale and <name>.input_scale, go where <name>.weight goes. Anything else is
 // left out, the MTP layers past nlayers among them.
@@ -295,9 +295,9 @@ func Keep(name string, l0, l1, nlayers int, tied bool, ple int) bool {
 	}
 	switch {
 	case name == "token_embd.weight":
-		return l0 == 0 || (tied && l1 == nlayers)
+		return l0 == 0 || l1 == nlayers
 	case name == "token_embd_norm.weight":
-		return l0 == 0
+		return l0 == 0 || l1 == nlayers
 	case name == "output_norm.weight" || name == "output.weight" || name == "output_res_query.weight" || strings.HasPrefix(name, "output_hc_"):
 		return l1 == nlayers
 	case name == "per_layer_token_embd.weight":
