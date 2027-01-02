@@ -69,15 +69,15 @@ func main() {
 		"e.g. 0.5, so that tokens pick fewer experts that must be loaded; 100 loads none. A token's output then depends on which experts "+
 		"were there (default 0: the router's own picks)")
 	draft := flag.Int("draft", 0, "tokens to guess after each sampled one, 0 to 7 (default 3 where the model's MTP head, an mtp-*.gguf "+
-		"file, is beside the model or -mtp names one, else 0: none; -draft 0 turns these guesses off). The consumer with the output layer "+
-		"makes the guesses, with the model's MTP head, and sends them on with the token; every consumer then runs them in one pass, of "+
+		"file, or DSpark drafter, a dspark-*.gguf file, is beside the model or -mtp names one, else 0: none; -draft 0 turns these guesses off). The consumer with the output layer "+
+		"makes the guesses, with the model's MTP head or DSpark drafter, and sends them on with the token; every consumer then runs them in one pass, of "+
 		"which the session keeps the tokens that were right. So every consumer of a session's path needs the flag: it has them keep a pass "+
 		"of up to that many rows and one more pending")
 	beside := flag.Int("draft-beside", 0, "-draft: the most tokens to guess while other sessions are answered beside this one (default: as "+
 		"many as -draft on a CUDA device, else 1; -draft-beside 0: none then). Their steps share its GPU passes and run as many rows as it "+
 		"does, so every guess costs each of them a row: little beside what a pass costs on a card, as much as a token of its own on an M1")
-	flag.StringVar(&o.MTP, "mtp", "", "-draft, on the consumer with the output layer: the model's MTP head, a GGUF file (default: the one "+
-		"mtp-*.gguf file beside the model, as the model's repo names it)")
+	flag.StringVar(&o.MTP, "mtp", "", "-draft, on the consumer with the output layer: the model's MTP head or DSpark drafter, a GGUF file (default: the one "+
+		"mtp-*.gguf or dspark-*.gguf file beside the model, as the model's repo names it)")
 	lookup := flag.Int("lookup", 0, "tokens to guess after each sampled one, 0 to 7, from the session's own text: where its last tokens "+
 		"stood before, in the prompt or the answer, the consumer with the output layer guesses what followed them there, which is right "+
 		"for as long as an answer repeats, as an edited function repeats its prompt. After a run of 16 such tokens these guesses go "+
@@ -135,7 +135,7 @@ func main() {
 		log.Fatal("-draft-ahead takes 0 or 1, and goes with -lookup: its windows are of the guesses that one looks up")
 	}
 	if *draft > 0 && !draftSet {
-		log.Printf("-draft %d by default: the model's MTP head is beside it (-draft 0 turns its guesses off)", *draft)
+		log.Printf("-draft %d by default: the model's MTP head or DSpark drafter is beside it (-draft 0 turns its guesses off)", *draft)
 	}
 	if *lookup > 0 && !lookupSet {
 		log.Printf("-lookup %d by default: guesses from a session's own text, where it repeats (-lookup 0 turns them off)", *lookup)

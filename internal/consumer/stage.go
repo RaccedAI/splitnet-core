@@ -97,6 +97,15 @@ type stage struct {
 	alost   int // those of them it took back: the window before them was not right to its end, or their first token was wrong
 }
 
+// hop is the floats of one hidden-state row on this path: Info.Hidden, plus one embedding row for each DSpark tap.
+func (st *stage) hop() int {
+	h := st.c.cfg.Info.Hidden
+	if n := len(st.a.Taps); n > 0 && st.c.cfg.Info.Embd > 0 {
+		return h + n*st.c.cfg.Info.Embd
+	}
+	return h
+}
+
 // maxDrafts is the most guesses a head sends after a token: a window holds no more rows.
 const maxDrafts = 7
 
@@ -369,7 +378,7 @@ func (st *stage) take(in inFrame) error {
 			}
 		}
 	case !a.First && f.Kind == wire.KindHidden && f.T > 0:
-		if p.x, p.T = wire.HiddenOf(f.Enc, f.Payload, f.T, st.c.cfg.Info.Hidden), f.T; p.x == nil {
+		if p.x, p.T = wire.HiddenOf(f.Enc, f.Payload, f.T, st.hop()), f.T; p.x == nil {
 			return fmt.Errorf("a frame of %d bytes in encoding %d, which is not %d rows of hidden states", len(f.Payload), f.Enc, f.T)
 		}
 	default:
@@ -445,7 +454,7 @@ func (st *stage) pass(in inFrame, p pass, last bool) error {
 		return st.close(res.req, append(hops, rec), last, p.rows)
 	}
 	out := wire.Frame{Kind: wire.KindHidden, Last: last, Ahead: f.Ahead, Turn: st.turn, Session: a.Session, Pos: p.pos, T: p.T}
-	out.Enc, out.Payload = wire.Hidden(a.Enc, res.req.Hidden, st.c.cfg.Info.Hidden)
+	out.Enc, out.Payload = wire.Hidden(a.Enc, res.req.Hidden, st.hop())
 	rec.Out, rec.Send = uint32(len(out.Payload)), time.Now().UnixNano()
 	out.Hops = append(hops, rec)
 	if a.First { // under way until the head says it has been round, with next or with its token

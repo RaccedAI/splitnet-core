@@ -95,7 +95,8 @@ Metal does not run flash attention with indexed relative bias. Other
 Inkling-2 ops stay on the GPU. llama.cpp on the same ggml does the same.
 Mini splits around the loop core: a chunk that holds any of layers 6–17
 holds all of them. Equal `split -n` and `run.sh` ranges that cut the core
-are refused.
+are refused. `-lookup` and `-draft` work on Inkling-2; a `dspark-*.gguf`
+beside the model is the DSpark drafter, and split hops carry its tap rows.
 
 ## Network overview
 
@@ -146,11 +147,15 @@ bin/pull -rev main -out chunks/chunk1 Qwen/Qwen4-35B-A3B \
 ```
 
 On **B**, build the tools with `./build.sh` using the same prerequisites
-as above, then pull the last 20 layers with that same `-rev`:
+as above, then pull the last 20 layers and the MTP head with that same
+`-rev`. The last slice holds the output layer. A consumer with
+`mtp-*.gguf` beside the model drafts by default:
 
 ```bash
 bin/pull -rev main -layers 2/2 -out chunks/chunk2 ggml-org/Qwen4-35B-A3B-GGUF \
   'Qwen4-35B-A3B-Q2_K-*.gguf'
+bin/pull -rev main -out chunks/chunk2 ggml-org/Qwen4-35B-A3B-GGUF \
+  mtp-Qwen4-35B-A3B-Q4_0.gguf
 ```
 
 ### 2. Start the bridge, server and first consumer on A

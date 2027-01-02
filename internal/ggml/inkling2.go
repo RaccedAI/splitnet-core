@@ -11,7 +11,10 @@ package ggml
 */
 import "C"
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 func (hp *hparams) nBlocks() int { return hp.visits() / hp.attnRes }
 
@@ -77,16 +80,19 @@ func (b *builder) buildInkling2(x tensor) tensor {
 	} else {
 		cur, blocks = b.unpackAttnRes(x)
 	}
+	b.noteTap(hp.visitsBefore(c.Layer0), cur)
 	holdsCore := hp.loopCount > 0 && c.Layer0 <= hp.loopStart && c.Layer1 >= hp.loopEnd
 	if !holdsCore {
 		for i := range c.layers {
 			cur, blocks = b.inklingLayer(i, cur, blocks, nil)
+			b.noteTap(hp.visitsBefore(c.Layer0)+i+1, cur)
 		}
 	} else {
 		visit := 0
 		run := func(messages tensor) {
 			cur, blocks = b.inklingLayer(visit, cur, blocks, messages)
 			visit++
+			b.noteTap(hp.visitsBefore(c.Layer0)+visit, cur)
 		}
 		for il := c.Layer0; il < hp.loopStart; il++ {
 			run(nil)
@@ -117,11 +123,15 @@ func (b *builder) buildInkling2(x tensor) tensor {
 		return nil
 	}
 	if !b.head {
-		return b.packAttnRes(b.wanted(cur, 1), blocks)
+		return b.packHop(b.packAttnRes(cur, blocks))
 	}
 	cur = b.mixQuery(b.attnResMix(blocks, cur, c.resQ), 0)
-	cur = b.norm(b.wanted(cur, 1), c.norm)
-	cur = b.mm(c.output, cur)
+	cur = b.norm(cur, c.norm)
+	b.noteTap(hp.visits(), cur)
+	if b.c.dspark != nil {
+		b.injectDSpark()
+	}
+	cur = b.mm(c.output, b.wanted(cur, 1))
 	C.ggml_prec_set_acc(cur, C.GGML_PREC_F32)
 	if hp.logitCap != 0 {
 		cur = C.ggml_scale(b.ctx, C.ggml_tanh(b.ctx, C.ggml_scale(b.ctx, cur, C.float(1/hp.logitCap))), C.float(hp.logitCap))
@@ -142,6 +152,38 @@ func (b *builder) unpackAttnRes(x tensor) (tensor, []tensor) {
 		blocks[i] = C.ggml_cont(b.ctx, C.ggml_view_2d(b.ctx, x, D, T, x.nb[1], C.size_t(i+1)*C.size_t(D)*x.nb[0]))
 	}
 	return cur, blocks
+}
+
+// noteTap records cur as the residual of visit v, when this chunk captures that tap.
+func (b *builder) noteTap(v int, cur tensor) {
+	if i := slices.Index(b.c.taps, v); i >= 0 {
+		if b.tap == nil {
+			b.tap = make([]tensor, len(b.c.taps))
+		}
+		b.tap[i] = C.ggml_cont(b.ctx, cur)
+	}
+}
+
+// packHop appends the tap rows this chunk holds to the packed residual.
+func (b *builder) packHop(h tensor) tensor {
+	if len(b.c.taps) == 0 {
+		return h
+	}
+	parts := []tensor{h}
+	D, T := i64(b.c.hp.embd), i64(b.T)
+	for i := range b.c.taps {
+		if b.tap != nil && b.tap[i] != nil {
+			parts = append(parts, b.wanted(b.tap[i], 1))
+			continue
+		}
+		if b.xin != nil { // a tap an earlier chunk already filled
+			off := C.size_t(b.c.Hidden()+i*b.c.hp.embd) * b.xin.nb[0]
+			parts = append(parts, C.ggml_cont(b.ctx, C.ggml_view_2d(b.ctx, b.xin, D, T, b.xin.nb[1], off)))
+			continue
+		}
+		parts = append(parts, C.ggml_scale(b.ctx, C.ggml_view_2d(b.ctx, h, D, T, h.nb[1], 0), 0))
+	}
+	return C.ggml_reshape_2d(b.ctx, b.cat(parts, 0), i64(b.c.Hop()), T)
 }
 
 func (b *builder) packAttnRes(cur tensor, blocks []tensor) tensor {
@@ -308,22 +350,47 @@ func (b *builder) mixQuery(mixed tensor, q int) tensor {
 func (b *builder) shortConv(cur, weight, dynamic tensor, li, offset int) tensor {
 	ctx, hp := b.ctx, &b.c.hp
 	nConv, CHs := i64(hp.nConv), cur.ne[0]
+	nc, W := nConv-1, i64(b.c.window)
 	var outs []tensor
 	for _, g := range b.groups {
 		for _, ln := range g.lanes {
 			Tl := i64(ln.T)
 			x := C.ggml_view_2d(ctx, cur, CHs, Tl, cur.nb[1], C.size_t(ln.t0)*cur.nb[1])
-			hist := C.ggml_cont(ctx, C.ggml_view_2d(ctx, ln.S.conv[li], nConv-1, CHs, ln.S.conv[li].nb[1], C.size_t(offset)*ln.S.conv[li].nb[1]))
-			in := C.ggml_concat(ctx, hist, C.ggml_cont(ctx, C.ggml_transpose(ctx, x)), 0) // [nConv-1+T, C]
+			var in, cols tensor
 			keep := func(at int64, to tensor) {
-				b.expand(C.ggml_cpy(ctx, C.ggml_view_2d(ctx, in, nConv-1, CHs, in.nb[1], C.size_t(at)*in.nb[0]),
-					C.ggml_view_2d(ctx, to, nConv-1, CHs, to.nb[1], C.size_t(offset)*to.nb[1])))
+				if W == 0 {
+					b.expand(C.ggml_cpy(ctx, C.ggml_view_2d(ctx, in, nc, CHs, in.nb[1], C.size_t(at)*in.nb[0]),
+						C.ggml_view_2d(ctx, to, nc, CHs, to.nb[1], C.size_t(offset)*to.nb[1])))
+					return
+				}
+				src := C.ggml_view_2d(ctx, cols, CHs, nc, cols.nb[1], C.size_t(at)*cols.nb[1])
+				dst := C.ggml_view_2d(ctx, to, CHs, nc, to.nb[1], C.size_t(offset)*C.ggml_element_size(to))
+				b.expand(C.ggml_cpy(ctx, src, dst))
 			}
-			if ln.mk != nil { // the history after MarkAt rows, for a mark inside the pass
-				keep(int64(ln.MarkAt), ln.mk.conv[li])
+			if W == 0 {
+				hist := C.ggml_cont(ctx, C.ggml_view_2d(ctx, ln.S.conv[li], nc, CHs, ln.S.conv[li].nb[1], C.size_t(offset)*ln.S.conv[li].nb[1]))
+				in = C.ggml_concat(ctx, hist, C.ggml_cont(ctx, C.ggml_transpose(ctx, x)), 0) // [nConv-1+T, C]
+				if ln.mk != nil {                                                            // the history after MarkAt rows, for a mark inside the pass
+					keep(int64(ln.MarkAt), ln.mk.conv[li])
+				}
+				keep(int64(Tl), ln.S.conv[li])
+			} else {
+				// columns: the history behind the pending rows this lane keeps, then this pass's rows
+				slice := C.ggml_cont(ctx, C.ggml_view_2d(ctx, ln.S.conv[li], CHs, nc+W, ln.S.conv[li].nb[1], C.size_t(offset)*C.ggml_element_size(ln.S.conv[li])))
+				hist := C.ggml_reshape_2d(ctx, C.ggml_get_rows(ctx, slice, g.repCols), CHs, nc)
+				cols = C.ggml_concat(ctx, hist, x, 1) // [C, nConv-1+T]
+				in = C.ggml_cont(ctx, C.ggml_transpose(ctx, cols))
+				if ln.mk != nil {
+					keep(int64(ln.MarkAt), ln.mk.conv[li])
+				}
+				if g.window {
+					dst := C.ggml_view_2d(ctx, ln.S.conv[li], CHs, cols.ne[1], ln.S.conv[li].nb[1], C.size_t(offset)*C.ggml_element_size(ln.S.conv[li]))
+					b.expand(C.ggml_cpy(ctx, cols, dst))
+				} else {
+					keep(int64(Tl), ln.S.conv[li])
+				}
 			}
-			keep(int64(Tl), ln.S.conv[li])
-			out := C.ggml_ssm_conv(ctx, C.ggml_reshape_3d(ctx, in, nConv-1+Tl, CHs, 1), weight)
+			out := C.ggml_ssm_conv(ctx, C.ggml_reshape_3d(ctx, in, nc+Tl, CHs, 1), weight)
 			out = C.ggml_reshape_2d(ctx, out, CHs, Tl)
 			if dynamic != nil {
 				dyn := C.ggml_view_2d(ctx, dynamic, dynamic.ne[0], Tl, dynamic.nb[1], C.size_t(ln.t0)*dynamic.nb[1])

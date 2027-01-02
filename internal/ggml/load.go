@@ -123,10 +123,7 @@ func Load(path string, o Options) (*Chunk, error) {
 	if hp.nCtxOrig > 0 {
 		maxPos = min(maxPos, hp.nCtxOrig)
 	}
-	if hp.inkling {
-		o.Window = 0 // base inkling2 keeps no pending rows: short-conv rollback is later work
-	}
-	c := &Chunk{Layer0: layer0, Layer1: layer1, hp: hp, maxPos: maxPos, kvType: C.GGML_TYPE_F16, window: o.Window, kvLimit: o.KVBytes}
+	c := &Chunk{Layer0: layer0, Layer1: layer1, hp: hp, maxPos: maxPos, kvType: C.GGML_TYPE_F16, window: o.Window, kvLimit: o.KVBytes, taps: slices.Clone(o.Taps)}
 	if hp.kpool > 0 && 256%hp.kpool != 0 { // a session's run starts at a multiple of 256 rows, its pooled keys at a whole block
 		return nil, fmt.Errorf("%s: sparse attention with blocks of %d positions: the caches take blocks that divide 256", path, hp.kpool)
 	}
@@ -147,7 +144,11 @@ func Load(path string, o Options) (*Chunk, error) {
 		for i := C.int64_t(0); i < C.gguf_get_n_tensors(s.g); i++ {
 			name := C.GoString(C.gguf_get_tensor_name(s.g, i))
 			// the PLE table stays on the host: see mapTable
-			if name != "per_layer_token_embd.weight" && gguf.Keep(name, layer0, layer1, hp.nLayer, tied, hp.ple) {
+			keep := gguf.Keep(name, layer0, layer1, hp.nLayer, tied, hp.ple)
+			if hp.inkling && layer1 == hp.nLayer && o.MTP != "" && (name == "token_embd.weight" || name == "token_embd_norm.weight") {
+				keep = true // DSpark borrows the target embedding on the head
+			}
+			if name != "per_layer_token_embd.weight" && keep {
 				names = append(names, name)
 			}
 		}
@@ -197,9 +198,9 @@ func Load(path string, o Options) (*Chunk, error) {
 		}
 	}
 	if o.MTP != "" {
-		if err := c.loadMTP(o.MTP); err != nil {
+		if err := c.loadDraft(o.MTP); err != nil {
 			c.Close()
-			return nil, fmt.Errorf("the MTP head %s: %w", o.MTP, err)
+			return nil, fmt.Errorf("the draft head %s: %w", o.MTP, err)
 		}
 	}
 	if c.rowed = c.rowedDevice() && !hp.inkling; !c.rowed {

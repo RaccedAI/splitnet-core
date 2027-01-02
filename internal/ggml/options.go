@@ -43,10 +43,11 @@ type Options struct {
 	// its drafts of the tokens after it, of which a later pass keeps as many as were right (Session.Rollback). 0, the
 	// default, keeps none pending, and the chunk builds the graphs of one that never heard of windows.
 	Window int
-	// MTP names the model's MTP head, the GGUF file its repo publishes as mtp-*.gguf: the token embedding, the output
-	// layer and one more block, which guesses the token after next from the last block's output and the next token.
+	// MTP names the model's drafter: a qwen4exp MTP head (mtp-*.gguf) or an Inkling-2 DSpark sidecar (dspark-*.gguf).
 	// A chunk with the output layer and a Window drafts with it (Chunk.Draft). "" loads none.
 	MTP string
+	// Taps are the DSpark visit IDs this chunk captures and, on a hop, carries beside the packed residual. Empty: none.
+	Taps []int
 }
 
 // MaxWindow is the most rows a window holds: ggml keeps the experts' matmul on its kernel for single rows up to it.

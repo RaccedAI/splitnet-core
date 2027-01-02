@@ -10,8 +10,8 @@ import (
 )
 
 // defaultDraft is -draft when the command line does not set it: 3 guesses on a consumer that loads its weights, where
-// the model's MTP head is beside the model (mtp-*.gguf) or -mtp names one; else none. A model without a head cannot
-// draft with one: its windows are -lookup's.
+// the model's MTP head (mtp-*.gguf) or DSpark drafter (dspark-*.gguf) is beside the model or -mtp names one; else none.
+// A model without a head cannot draft with one: its windows are -lookup's.
 func defaultDraft(model, mtp string, seed bool) int {
 	if seed {
 		return 0
@@ -20,6 +20,9 @@ func defaultDraft(model, mtp string, seed bool) int {
 		return 3
 	}
 	if head, err := gguf.FindMTP(model); err == nil && head != "" {
+		return 3
+	}
+	if head, err := gguf.FindDSpark(model); err == nil && head != "" {
 		return 3
 	}
 	return 0

@@ -143,9 +143,6 @@ func forModels(t *testing.T, f func(t *testing.T, path string, refs []refCase, t
 	}
 	for _, m := range models {
 		t.Run(m.name, func(t *testing.T) {
-			if strings.Contains(m.path, "inkling2") && (strings.HasPrefix(t.Name(), "TestWindow") || strings.Contains(t.Name(), "Window")) {
-				t.Skip("inkling2 keeps no pending rows in base support")
-			}
 			if strings.Contains(m.path, "inkling2") && strings.Contains(t.Name(), "TestKVType") {
 				t.Skip("inkling2 q8 KV is later work")
 			}

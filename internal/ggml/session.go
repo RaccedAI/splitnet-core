@@ -27,7 +27,7 @@ import (
 type state struct {
 	ctx     *C.struct_ggml_context
 	buf     C.ggml_backend_buffer_t
-	conv    []tensor // per chunk layer, recurrent ones: [convK-1, convDim]; with a window [convDim, convK-1+W], columns
+	conv    []tensor // per chunk layer: Qwen [convK-1, convDim], Inkling-2 [nConv-1, sconvCh]; with a window columns [dim, hist+W]
 	ssm     []tensor // per chunk layer, recurrent ones: [sV, sV, hV]
 	open    []tensor // per chunk layer, sparse attention ones: the raw indexer keys of the block that is not complete, idxType [idxDim, kpool]; with a window those of the last ringRows positions, [idxDim, ringRows]
 	pleConv tensor   // qwen4exp: the PLE conv's input history, [(pleConvK-1)*pleNgram, hc*embd]; with a window [hc*embd, that+W], columns
@@ -64,6 +64,14 @@ type Session struct {
 	tail0     []int32
 
 	spare saved // its state as Save last found it
+
+	dCtx   *C.struct_ggml_context
+	dBuf   C.ggml_backend_buffer_t
+	dk, dv []tensor // DSpark draft caches, [headDim, nKV, dCap]
+	dCap   int
+	frnn   tensor // DSpark f_rnn rows of the last 16 positions, [embd, 16]
+	fCtx   *C.struct_ggml_context
+	fBuf   C.ggml_backend_buffer_t
 }
 
 // saved is a session's state as Save found it: a copy of every tensor of the state, the inputs of the rows pending
@@ -104,6 +112,9 @@ func (c *Chunk) newState(seats int) (state, error) {
 	for i, L := range layers {
 		if hp.inkling {
 			st.conv[i] = f32(i64(hp.nConv-1), i64(hp.sconvCh))
+			if W > 0 {
+				st.conv[i] = f32(i64(hp.sconvCh), i64(hp.nConv-1)+W)
+			}
 		}
 		if L.recurrent {
 			st.conv[i] = f32(i64(hp.convK-1), i64(hp.convDim()))
@@ -482,6 +493,7 @@ func (s *Session) freeKV() {
 		C.ggml_free(s.kvCtx)
 	}
 	s.kvCtx, s.kvCap = nil, 0
+	s.freeDraft()
 }
 
 // rawRows is how many raw indexer keys a cache of n positions holds, in a chunk with sparse attention layers or not.
@@ -508,6 +520,9 @@ func kvCapFor(need, have, limit int) int {
 // are none, every session moves to a larger pool. On an error the session and the pool are as they were.
 func (s *Session) growKV(need int) error {
 	c := s.c
+	if err := s.growDraft(need); err != nil {
+		return err
+	}
 	if c.nAttn == 0 || need <= s.kvCap {
 		return nil
 	}

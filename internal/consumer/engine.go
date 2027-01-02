@@ -79,6 +79,12 @@ type Engine interface {
 	Rollback(s Session, pos int) error
 }
 
+// Tapper is an engine that captures DSpark visit taps and carries them on the hidden hop.
+type Tapper interface {
+	SetTaps(taps []int)
+	Hop() int
+}
+
 // Drafter is what an Engine whose chunk has the model's MTP head offers besides: guesses of sessions' next tokens,
 // which cost a fraction of a pass. The consumer calls it from the goroutine that calls Forward, between two passes.
 type Drafter interface {
