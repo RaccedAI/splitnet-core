@@ -47,7 +47,7 @@ with GPU support. For the optional web UI, use Node.js 26+ with yarn.
 [ggml](https://github.com/ggml-org/ggml) with `-DGGML_CUDA=ON`.
 
 Check that `pkg-config --modversion ggml` prints a version (tested with
-1.2.0). Without `ggml`, you can share model files but can't run the model.
+1.4.0). Without `ggml`, you can share model files but can't run the model.
 
 From the repository root, download the weights and tokenizer into the same
 directory. By default, `run.sh` binds the server, bridge and consumer links
@@ -90,7 +90,7 @@ Supported hosts:
 - Linux with an NVIDIA GPU and CUDA
 - Any of those machines without ggml, as a file seeder only
 
-On Apple silicon, Inkling-2 attention currently runs on the CPU: ggml 1.2.0
+On Apple silicon, Inkling-2 attention currently runs on the CPU: ggml 1.4.0
 Metal does not run flash attention with indexed relative bias. Other
 Inkling-2 ops stay on the GPU. llama.cpp on the same ggml does the same.
 Mini splits around the loop core: a chunk that holds any of layers 6–17

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds this host's GitHub Release zip: dist/splitnet-<tag>-<os>-<arch>.zip
 # with bridge, consumer, server, split, pull, the web UI and LICENSE.
-# Needs Go, yarn, zip, and ggml 1.2.0 where pkg-config finds it.
+# Needs Go, yarn, zip, and ggml 1.4.0 where pkg-config finds it.
 # The consumer links that ggml; the machine that runs it needs ggml too.
 # A cmake-built Mac ggml records @rpath install names, so the consumer is
 # rewritten to Homebrew's ggml paths (`brew install ggml` on Apple silicon).

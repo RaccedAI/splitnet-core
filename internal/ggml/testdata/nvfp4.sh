@@ -12,7 +12,7 @@
 #                                in F32, times their scales, which is what a product on the NVFP4 file should see
 #   Qwen3.5-0.8B-nvfp4/          the trained Qwen3.5-0.8B, its matrices requantized from the Q4_K_M file's values and
 #                                its token table as it was: without scales, and with one a matrix (-tensor)
-# About 2.5 GB in all. Needs ggml 1.2.0 (pkg-config), the tiny models (internal/ggml/testdata/tiny_qwen4exp.py) and,
+# About 2.5 GB in all. Needs ggml 1.4.0 (pkg-config), the tiny models (internal/ggml/testdata/tiny_qwen4exp.py) and,
 # for the last folder, models/Qwen3.5-0.8B-Q4_K_M (skipped without it).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

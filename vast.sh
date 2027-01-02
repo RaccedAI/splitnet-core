@@ -5,8 +5,8 @@
 # The model is one the bridge hosts or seeds (go run ./cmd/pull -bridge $BRIDGE -list shows the ids): instance i pulls chunk
 # i mod N + 1 of its N chunks through the bridge and hosts it, so 3 chunks go 1,2,3,1 on 4 instances, 1,2,3,1,2,3,1,2 on 8.
 # GPUs: the Tesla V100S on offer first, then Tesla V100 32GB (the same Volta chip) for the rest, cheapest first.
-# Each instance builds ggml v1.2.0 for its GPU with the image's CUDA 12.4 (CUDA 13 dropped Volta), which takes some
-# minutes (the engine needs ggml 1.1.0 or newer; 1.2.0 has not been built on a V100 yet), and then bin/consumer and
+# Each instance builds ggml v1.4.0 for its GPU with the image's CUDA 12.4 (CUDA 13 dropped Volta), which takes some
+# minutes (the engine needs ggml 1.1.0 or newer; 1.4.0 has not been built on a V100 yet), and then bin/consumer and
 # bin/pull from this checkout's go.mod, cmd/ and internal/ (uncommitted changes included) with the local Go version.
 # Its key is new, so the bridge sees it twice: first a pull request for its chunk,
 # which you approve in a server's UI (it waits up to 30 min), then a consumer request, which run leaves pending.
@@ -82,10 +82,10 @@ export PATH=/usr/local/go/bin:/usr/local/cuda/bin:$PATH # nvcc is not on the PAT
 if ! pkg-config --exists ggml 2> /dev/null; then # the README's Linux recipe; 70 is Volta, the only chip rented here
   { command -v cmake && command -v pkg-config; } > /dev/null ||
     { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -yqq cmake pkg-config; }
-  curl -fsSL https://github.com/ggml-org/ggml/archive/refs/tags/v1.2.0.tar.gz | tar -xz
-  cmake -S ggml-1.2.0 -B ggml-1.2.0/build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
-  cmake --build ggml-1.2.0/build -j "$(nproc)"
-  cmake --install ggml-1.2.0/build # into /usr/local
+  curl -fsSL https://github.com/ggml-org/ggml/archive/refs/tags/v1.4.0.tar.gz | tar -xz
+  cmake -S ggml-1.4.0 -B ggml-1.4.0/build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
+  cmake --build ggml-1.4.0/build -j "$(nproc)"
+  cmake --install ggml-1.4.0/build # into /usr/local
   ldconfig
 fi
 go build -tags ggml -o bin/ ./cmd/consumer ./cmd/pull

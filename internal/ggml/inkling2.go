@@ -271,7 +271,7 @@ func (b *builder) inklingAttn(i int, L *layer, qIn, kIn, vIn tensor) tensor {
 	biasTbl := C.ggml_pad(ctx, L.relBias, 0, 1, 0, 0)
 	bias := b.mm(biasTbl, C.ggml_reshape_2d(ctx, C.ggml_cont(ctx, r), i64(hp.nRel), i64(H*T)))
 	bias = C.ggml_reshape_3d(ctx, bias, bias.ne[0], i64(H), i64(T))
-	// ggml 1.2.0 FA reads sinks[head] only, so per-query sinks go into the bias and FA gets zeros
+	// ggml 1.4.0 FA reads sinks[head] only, so per-query sinks go into the bias and FA gets zeros
 	bias = C.ggml_sub(ctx, bias, sinks)
 	sinks = C.ggml_scale(ctx, sinks, 0)
 

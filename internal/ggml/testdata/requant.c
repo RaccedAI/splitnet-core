@@ -21,7 +21,7 @@
 // --keep-tables leaves the token tables and the output matrix as they were, so that a copy differs from its model in
 // the NVFP4 matrices alone.
 //
-// Built against ggml 1.2.0:  cc -O2 requant.c $(pkg-config --cflags --libs ggml) -lggml-base -lm -o requant
+// Built against ggml 1.4.0:  cc -O2 requant.c $(pkg-config --cflags --libs ggml) -lggml-base -lm -o requant
 #include <ggml.h>
 #include <gguf.h>
 #include <math.h>
