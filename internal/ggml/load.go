@@ -131,7 +131,7 @@ func Load(path string, o Options) (*Chunk, error) {
 		return nil, fmt.Errorf("%s: a window of %d rows: it holds 2 to %d, and an MTP head needs one", path, o.Window, MaxWindow)
 	}
 	switch {
-	case o.KV == "q8_0" && hp.headDim%32 == 0 && !hp.inkling: // a head's keys are whole blocks of the type; inkling2 q8 is later work
+	case o.KV == "q8_0" && hp.headDim%32 == 0: // a head's keys are whole blocks of the type
 		c.kvType = C.GGML_TYPE_Q8_0
 	case o.KV != "":
 		return nil, fmt.Errorf("%s: no KV cache of type %q for heads of %d values (q8_0 takes a multiple of 32)", path, o.KV, hp.headDim)

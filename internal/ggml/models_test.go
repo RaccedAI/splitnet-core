@@ -143,9 +143,6 @@ func forModels(t *testing.T, f func(t *testing.T, path string, refs []refCase, t
 	}
 	for _, m := range models {
 		t.Run(m.name, func(t *testing.T) {
-			if strings.Contains(m.path, "inkling2") && strings.Contains(t.Name(), "TestKVType") {
-				t.Skip("inkling2 q8 KV is later work")
-			}
 			if m.env != "" && os.Getenv(m.env) == "" {
 				t.Skip("set " + m.env + "=1 to run it")
 			}
@@ -1311,9 +1308,10 @@ func TestLargePass(t *testing.T) {
 // TestKVType runs the long prompt on an 8-bit cache (Options.KV): a position takes less memory, the next token's
 // distribution is within drift of the float16 cache's (a logit moves by 0.03 to 0.07 on the small models and 0.6 on
 // the 35B-A3B, whose long prompt has a routing choice that is a near-tie; on an RTX PRO 6000 Blackwell by up to 1.2,
-// and the distribution by 0.005 nats at most) with, on Metal, the same next token (on CUDA the random tiny model's
-// near-ties fall either way), and a cache that grows on the way gives the logits of one grown beforehand, bit for
-// bit: the rows it held are copied whole.
+// and the distribution by 0.005 nats at most) with, on Metal, the same next token unless that float16 winner leads
+// the 8-bit pick by no more than the logits moved (on CUDA the random tiny model's near-ties fall either way), and a
+// cache that grows on the way gives the logits of one grown beforehand, bit for bit: the rows it held are copied
+// whole. The tiny inkling2_loop long prompt moves 0.18 nats in llama.cpp as well, so that model is held to 0.25.
 func TestKVType(t *testing.T) {
 	forModels(t, func(t *testing.T, path string, refs []refCase, _ float64) {
 		toks := refs[len(refs)-1].Tokens
@@ -1329,7 +1327,13 @@ func TestKVType(t *testing.T) {
 		d := maxDiff(got, want)
 		nats := moved(want, got)
 		t.Logf("a position's caches take %d bytes, %d in float16; the logits differ by %.3g, %.3g nats", c.KVBytesPerPos(), per, d, nats)
-		if c.KVBytesPerPos() >= per || !(nats <= drift) || strings.HasPrefix(Device(), "MTL") && argmax(got) != argmax(want) {
+		bound := drift
+		if strings.Contains(path, "inkling2-loop") {
+			bound = 0.25
+		}
+		same := argmax(got) == argmax(want)
+		near := want[argmax(want)]-want[argmax(got)] <= float32(d)
+		if c.KVBytesPerPos() >= per || !(nats <= bound) || strings.HasPrefix(Device(), "MTL") && !same && !near {
 			t.Errorf("%d bytes a position (float16: %d), logits %.3g and %.3g nats from float16's (argmax %d and %d)", c.KVBytesPerPos(), per, d, nats,
 				argmax(got), argmax(want))
 		}
